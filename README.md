@@ -158,6 +158,7 @@ In the default full exposure, `call_tool` and `shape_output` are also listed, so
 By default each MCP client starts its own proxy, and each proxy starts its own copy of every backend: five editor windows mean five of each server. Set `"backendMode": "daemon"` (or `MCP_PROXY_BACKEND_MODE=daemon` in the client's MCP config) and each proxy instead attaches to the shared `mcp-cli` daemon, starting it if none is running, and relays its client's messages to a session the daemon runs for it.
 
 - **Each client keeps its own configuration.** The proxy sends its working directory and environment when it attaches, and the daemon reads that client's `servers.json` - project file included - and expands `${VAR}` references from that client's variables. Server names, `excludeTools`, exposure and the rest apply per client. `mcp-cli` commands work the same way: each is answered from the configuration of the directory and shell it ran in.
+- **Multiple isolated profiles.** Pass `--config <path>` (or `MCP_PROXY_CONFIG`) and `--daemon-dir <path>` (or `MCP_DAEMON_BASE_DIR`) to `mcp-compression-proxy` or `mcp-cli` to run separate user configurations and daemon state directories side by side while still merging each workspace's `./servers.json`.
 - **Backends are shared when they are the same.** A backend is identified by what it runs - command, arguments, working directory, environment, URL, headers and its lifecycle settings - not by its name, so clients that describe the same server share one process even under different names. A different token or `AWS_PROFILE` gives a client its own. Shell bookkeeping such as `PWD`, `SHLVL` and `*_SESSION_ID` does not count; list more with `shareIgnoreEnv`.
 - **`share` scopes it per server.** Spawned servers default to `"project"`: shared by clients in the same directory, where they run. Remote servers default to `"global"`. Use `"session"` for a stateful server, such as a browser, that must not be shared between agents, or `"global"` with `cwd` for a spawned server that does not care where it runs.
 - **Everything else is shared once:** the compression cache, saved outputs, search learning and the local model process.
@@ -233,7 +234,7 @@ Pass call JSON on stdin when shell quoting becomes awkward:
 echo '{"path":"/tmp/notes.md"}' | mcp-cli call filesystem/read_file
 ```
 
-Pass `--no-auto-start` when a command should fail instead of starting the daemon.
+Pass `--no-auto-start` when a command should fail instead of starting the daemon. Pass `--config <path>` (or `MCP_PROXY_CONFIG`) and `--daemon-dir <path>` (or `MCP_DAEMON_BASE_DIR`) to target a non-default profile config or daemon state directory.
 
 ### Large outputs
 

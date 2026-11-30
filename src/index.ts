@@ -8,7 +8,7 @@ import { BackendPool } from './mcp/backend-pool.js';
 import { CompressionCache } from './services/compression-cache.js';
 import { loadJSONServersCached } from './config/loader.js';
 import { PayloadStore } from './cli/payload-interceptor.js';
-import { getDaemonRuntimePaths } from './cli/runtime-paths.js';
+import { applyRuntimeFlags, getDaemonRuntimePaths } from './cli/runtime-paths.js';
 import { isManagedRouterConfigured } from './cli/runtime-mode.js';
 import { ModelRegistry } from './models/model-registry.js';
 import { ProxySession } from './proxy/session.js';
@@ -55,6 +55,7 @@ const TOOL_CACHE_TTL_MS = 3000;
 /** A daemon the proxy starts itself exits after this long with no client. */
 const DEFAULT_DAEMON_IDLE_SECONDS = '1800';
 
+const remainingArgs = applyRuntimeFlags(process.argv.slice(2));
 const runtimePaths = getDaemonRuntimePaths();
 const config = lastGoodConfig(loadJSONServersCached, logger);
 
@@ -123,7 +124,7 @@ async function runLocal(): Promise<void> {
     logger,
   });
 
-  if (process.argv.slice(2).includes('--clear-cache')) {
+  if (remainingArgs.includes('--clear-cache')) {
     logger.info('Clearing compression cache...');
     await compressionCache.clearAll();
     logger.info('Cache cleared successfully');
@@ -216,7 +217,7 @@ async function runLocal(): Promise<void> {
 async function main() {
   logger.info('Starting MCP Compression Proxy Server');
   const mode = process.env.MCP_PROXY_BACKEND_MODE ?? config()?.backendMode ?? 'local';
-  if (mode === 'daemon' && !process.argv.includes('--clear-cache') && (await runViaDaemon())) {
+  if (mode === 'daemon' && !remainingArgs.includes('--clear-cache') && (await runViaDaemon())) {
     return;
   }
   await runLocal();

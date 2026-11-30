@@ -16,6 +16,11 @@ import { homedir } from 'os';
 import { isDaemonRunning } from './ipc-client.js';
 import { isManagedRouterConfigured, managedRouterUnavailableMessage } from './runtime-mode.js';
 import {
+  applyRuntimeFlags,
+  getDaemonRuntimePaths,
+  type DaemonRuntimePaths,
+} from './runtime-paths.js';
+import {
   handleTools,
   handleSearch,
   handleSearchQuality,
@@ -38,12 +43,6 @@ import {
   handleDoctor,
   tailLines,
 } from './commands.js';
-
-const BASE_DIR = join(homedir(), '.mcp-compression-proxy');
-const SOCKET_PATH = join(BASE_DIR, 'daemon.sock');
-const PID_FILE = join(BASE_DIR, 'daemon.pid');
-const READY_FILE = join(BASE_DIR, 'daemon.ready');
-const LOG_FILE = join(BASE_DIR, 'daemon.log');
 
 const USAGE = `
 mcp-cli — Progressive MCP tool discovery for LLMs
@@ -84,15 +83,17 @@ Usage:
   mcp-cli help                         Show this help
 
 Options:
-  --no-auto-start    Don't auto-start daemon
+  --config <path>      Path to user servers.json (env: MCP_PROXY_CONFIG)
+  --daemon-dir <path>  Daemon state directory (env: MCP_DAEMON_BASE_DIR)
+  --no-auto-start      Don't auto-start daemon
 `.trim();
 
 /**
  * Start the daemon as a background process.
- * Forks the daemon.ts module with detached: true.
+ * Spawns the daemon.ts module with detached: true.
  */
-async function startDaemon(): Promise<boolean> {
-  if (isManagedRouterConfigured(BASE_DIR)) {
+async function startDaemon(runtimePaths: DaemonRuntimePaths): Promise<boolean> {
+  if (isManagedRouterConfigured(runtimePaths.baseDir)) {
     console.error(
       'Error: This installation uses the managed MCP router. Refusing to start a legacy daemon on the stable socket.'
     );
@@ -109,8 +110,8 @@ async function startDaemon(): Promise<boolean> {
   }
 
   // Clean up stale ready file
-  if (existsSync(READY_FILE)) {
-    unlinkSync(READY_FILE);
+  if (existsSync(runtimePaths.readyFile)) {
+    unlinkSync(runtimePaths.readyFile);
   }
 
   // spawn, not fork: fork opens an IPC channel to the child, and that channel
@@ -120,6 +121,7 @@ async function startDaemon(): Promise<boolean> {
   const child = spawn(process.execPath, [daemonScript], {
     detached: true,
     stdio: 'ignore',
+    env: process.env,
   });
 
   child.unref();
@@ -130,19 +132,19 @@ async function startDaemon(): Promise<boolean> {
   const startTime = Date.now();
 
   while (Date.now() - startTime < maxWaitMs) {
-    if (existsSync(READY_FILE)) {
+    if (existsSync(runtimePaths.readyFile)) {
       return true;
     }
     await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
   }
 
   // Fallback: check if socket is reachable
-  return isDaemonRunning(SOCKET_PATH);
+  return isDaemonRunning(runtimePaths.socketPath);
 }
 
 /** Remove the socket, PID and ready markers left behind by a dead daemon. */
-function cleanupDaemonFiles(): void {
-  for (const file of [PID_FILE, SOCKET_PATH, READY_FILE]) {
+function cleanupDaemonFiles(runtimePaths: DaemonRuntimePaths): void {
+  for (const file of [runtimePaths.pidFile, runtimePaths.socketPath, runtimePaths.readyFile]) {
     try {
       unlinkSync(file);
     } catch {
@@ -154,19 +156,19 @@ function cleanupDaemonFiles(): void {
 /**
  * Stop the daemon by sending SIGTERM and waiting for it to actually exit.
  */
-async function stopDaemon(): Promise<boolean> {
-  if (!existsSync(PID_FILE)) {
+async function stopDaemon(runtimePaths: DaemonRuntimePaths): Promise<boolean> {
+  if (!existsSync(runtimePaths.pidFile)) {
     console.log('Daemon is not running (no PID file).');
     return false;
   }
 
-  const pid = Number.parseInt(readFileSync(PID_FILE, 'utf-8').trim(), 10);
+  const pid = Number.parseInt(readFileSync(runtimePaths.pidFile, 'utf-8').trim(), 10);
 
   // A truncated or corrupt PID file yields NaN, and process.kill(NaN) throws
   // ERR_INVALID_ARG_TYPE rather than ESRCH - which would escape the handler
   // below and surface as a stack trace instead of a stale-file message.
   if (!Number.isInteger(pid) || pid <= 0) {
-    cleanupDaemonFiles();
+    cleanupDaemonFiles(runtimePaths);
     console.log('Daemon is not running (corrupt PID file cleaned up).');
     return false;
   }
@@ -175,8 +177,8 @@ async function stopDaemon(): Promise<boolean> {
   // up, the OS may have recycled the number for an unrelated process, and
   // signalling that would kill something we do not own. Only trust the PID
   // when the daemon also answers on its socket.
-  if (!(await isDaemonRunning(SOCKET_PATH))) {
-    cleanupDaemonFiles();
+  if (!(await isDaemonRunning(runtimePaths.socketPath))) {
+    cleanupDaemonFiles(runtimePaths);
     console.log('Daemon was not running (stale PID file cleaned up).');
     return false;
   }
@@ -185,7 +187,7 @@ async function stopDaemon(): Promise<boolean> {
     process.kill(pid, 'SIGTERM');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
-      cleanupDaemonFiles();
+      cleanupDaemonFiles(runtimePaths);
       console.log('Daemon was not running (stale PID file cleaned up).');
       return false;
     }
@@ -200,7 +202,7 @@ async function stopDaemon(): Promise<boolean> {
     try {
       process.kill(pid, 0);
     } catch {
-      cleanupDaemonFiles();
+      cleanupDaemonFiles(runtimePaths);
       console.log(`Daemon stopped (PID ${pid}).`);
       return true;
     }
@@ -218,32 +220,32 @@ async function stopDaemon(): Promise<boolean> {
  * differences (BSD vs GNU flags) for something this file can do itself, and a
  * dependency for it would be worse still.
  */
-async function showLogs(args: string[]): Promise<void> {
+async function showLogs(runtimePaths: DaemonRuntimePaths, args: string[]): Promise<void> {
   const follow = args.includes('-f') || args.includes('--follow');
 
   const countIndex = args.findIndex((arg) => arg === '-n' || arg === '--lines');
   const requested = countIndex === -1 ? NaN : Number.parseInt(args[countIndex + 1] ?? '', 10);
   const count = Number.isInteger(requested) && requested > 0 ? requested : 50;
 
-  if (!existsSync(LOG_FILE)) {
-    console.error(`No daemon log at ${LOG_FILE}.`);
+  if (!existsSync(runtimePaths.logFile)) {
+    console.error(`No daemon log at ${runtimePaths.logFile}.`);
     console.error('The daemon writes it on first start: mcp-cli daemon start');
     process.exit(1);
   }
 
-  console.log(tailLines(readFileSync(LOG_FILE, 'utf-8'), count));
+  console.log(tailLines(readFileSync(runtimePaths.logFile, 'utf-8'), count));
 
   if (!follow) return;
 
   // Track the offset rather than re-reading the file: a long-running daemon's
   // log is appended to constantly.
-  let offset = statSync(LOG_FILE).size;
+  let offset = statSync(runtimePaths.logFile).size;
 
   await new Promise<void>((resolve) => {
     const timer = setInterval(() => {
       let size: number;
       try {
-        size = statSync(LOG_FILE).size;
+        size = statSync(runtimePaths.logFile).size;
       } catch {
         return; // rotated out from under us; pick it up on the next tick
       }
@@ -255,7 +257,7 @@ async function showLogs(args: string[]): Promise<void> {
       }
       if (size === offset) return;
 
-      const handle = openSync(LOG_FILE, 'r');
+      const handle = openSync(runtimePaths.logFile, 'r');
       try {
         const buffer = Buffer.alloc(size - offset);
         readSync(handle, buffer, 0, buffer.length, offset);
@@ -284,11 +286,11 @@ async function showLogs(args: string[]): Promise<void> {
 /**
  * Ensure daemon is running, auto-starting if needed.
  */
-async function ensureDaemon(noAutoStart: boolean): Promise<void> {
-  const running = await isDaemonRunning(SOCKET_PATH);
+async function ensureDaemon(runtimePaths: DaemonRuntimePaths, noAutoStart: boolean): Promise<void> {
+  const running = await isDaemonRunning(runtimePaths.socketPath);
   if (running) return;
 
-  if (isManagedRouterConfigured(BASE_DIR)) {
+  if (isManagedRouterConfigured(runtimePaths.baseDir)) {
     console.error(`Error: ${managedRouterUnavailableMessage()}`);
     process.exit(1);
   }
@@ -299,7 +301,7 @@ async function ensureDaemon(noAutoStart: boolean): Promise<void> {
   }
 
   console.error('Daemon not running. Starting...');
-  const started = await startDaemon();
+  const started = await startDaemon(runtimePaths);
   if (!started) {
     console.error('Error: Failed to start daemon. Try manually: mcp-cli daemon start');
     process.exit(1);
@@ -334,7 +336,9 @@ async function readStdin(): Promise<string | null> {
 }
 
 async function main(): Promise<void> {
-  const args = process.argv.slice(2);
+  const args = applyRuntimeFlags(process.argv.slice(2));
+  const runtimePaths = getDaemonRuntimePaths();
+  const socketPath = runtimePaths.socketPath;
   const noAutoStart = args.includes('--no-auto-start');
   const filteredArgs = args.filter((a) => a !== '--no-auto-start');
 
@@ -351,17 +355,17 @@ async function main(): Promise<void> {
 
     switch (action) {
       case 'start': {
-        const running = await isDaemonRunning(SOCKET_PATH);
+        const running = await isDaemonRunning(socketPath);
         if (running) {
           console.log('Daemon is already running.');
           return;
         }
-        const started = await startDaemon();
+        const started = await startDaemon(runtimePaths);
         if (started) {
           // Get connection info
           const response = await (
             await import('./ipc-client.js')
-          ).sendRequest(SOCKET_PATH, 'daemon-status');
+          ).sendRequest(socketPath, 'daemon-status');
           if (!response.error) {
             const status = response.result as {
               pid: number;
@@ -382,15 +386,15 @@ async function main(): Promise<void> {
       }
 
       case 'stop':
-        await stopDaemon();
+        await stopDaemon(runtimePaths);
         return;
 
       case 'restart': {
         // stopDaemon() returning false just means nothing was running, which
         // is a fine state to start from.
-        await stopDaemon();
+        await stopDaemon(runtimePaths);
 
-        const started = await startDaemon();
+        const started = await startDaemon(runtimePaths);
         if (!started) {
           console.error('Failed to start daemon.');
           process.exit(1);
@@ -400,11 +404,11 @@ async function main(): Promise<void> {
       }
 
       case 'status':
-        await handleDaemonStatus(SOCKET_PATH);
+        await handleDaemonStatus(socketPath);
         return;
 
       case 'logs':
-        await showLogs(filteredArgs.slice(2));
+        await showLogs(runtimePaths, filteredArgs.slice(2));
         return;
 
       default:
@@ -439,21 +443,21 @@ async function main(): Promise<void> {
   }
 
   // All other commands require a running daemon
-  await ensureDaemon(noAutoStart);
+  await ensureDaemon(runtimePaths, noAutoStart);
 
   switch (command) {
     case 'tools':
-      await handleTools(SOCKET_PATH);
+      await handleTools(socketPath);
       break;
 
     case 'search': {
       const { rest, limit } = takeLimit(filteredArgs.slice(1));
-      await handleSearch(SOCKET_PATH, rest.join(' '), { limit });
+      await handleSearch(socketPath, rest.join(' '), { limit });
       break;
     }
 
     case 'search-quality':
-      await handleSearchQuality(SOCKET_PATH);
+      await handleSearchQuality(socketPath);
       break;
 
     case 'info':
@@ -461,7 +465,7 @@ async function main(): Promise<void> {
         console.error('Usage: mcp-cli info <server>/<tool>');
         process.exit(1);
       }
-      await handleInfo(SOCKET_PATH, filteredArgs[1]);
+      await handleInfo(socketPath, filteredArgs[1]);
       break;
 
     case 'call': {
@@ -477,19 +481,19 @@ async function main(): Promise<void> {
         if (stdinData) payload = stdinData;
       }
       if (!payload) payload = '{}';
-      await handleCall(SOCKET_PATH, rest[0], payload, shape);
+      await handleCall(socketPath, rest[0], payload, shape);
       break;
     }
 
     case 'suggest': {
       const run = filteredArgs.includes('--run');
       const { rest, limit } = takeLimit(filteredArgs.slice(1).filter((arg) => arg !== '--run'));
-      await handleSuggest(SOCKET_PATH, rest.join(' '), { run, candidates: limit });
+      await handleSuggest(socketPath, rest.join(' '), { run, candidates: limit });
       break;
     }
 
     case 'audit':
-      await handleAudit(SOCKET_PATH, { requeue: filteredArgs.includes('--requeue') });
+      await handleAudit(socketPath, { requeue: filteredArgs.includes('--requeue') });
       break;
 
     case 'describe': {
@@ -520,7 +524,7 @@ async function main(): Promise<void> {
         }
       }
 
-      await handleDescribe(SOCKET_PATH, action, {
+      await handleDescribe(socketPath, action, {
         mode: mode.value,
         limit,
         server: server.value,
@@ -532,7 +536,7 @@ async function main(): Promise<void> {
     }
 
     case 'compress':
-      await handleCompress(SOCKET_PATH, { limit: takeLimit(filteredArgs.slice(1)).limit });
+      await handleCompress(socketPath, { limit: takeLimit(filteredArgs.slice(1)).limit });
       break;
 
     case 'output': {
@@ -544,7 +548,7 @@ async function main(): Promise<void> {
       }
 
       if (action === 'shape') {
-        await handlePayloadShape(SOCKET_PATH, id, takeShapeOptions(filteredArgs.slice(3)).shape);
+        await handlePayloadShape(socketPath, id, takeShapeOptions(filteredArgs.slice(3)).shape);
         break;
       }
 
@@ -554,7 +558,7 @@ async function main(): Promise<void> {
           console.error('Usage: mcp-cli output find <payload-id> <query>');
           process.exit(1);
         }
-        await handlePayloadFind(SOCKET_PATH, id, query);
+        await handlePayloadFind(socketPath, id, query);
         break;
       }
 
@@ -563,7 +567,7 @@ async function main(): Promise<void> {
       const lengthArg = filteredArgs[4];
       const all = lengthArg === 'all';
       const length = lengthArg && !all ? Number.parseInt(lengthArg, 10) : undefined;
-      await handlePayloadRead(SOCKET_PATH, id, {
+      await handlePayloadRead(socketPath, id, {
         offset: Number.isFinite(offset) ? offset : undefined,
         length: Number.isFinite(length) ? length : undefined,
         all,
@@ -581,16 +585,16 @@ async function main(): Promise<void> {
         console.error('Usage: mcp-cli script <json>');
         process.exit(1);
       }
-      await handleScript(SOCKET_PATH, payload);
+      await handleScript(socketPath, payload);
       break;
     }
 
     case 'stats':
-      await handleStats(SOCKET_PATH);
+      await handleStats(socketPath);
       break;
 
     case 'doctor':
-      await handleDoctor(SOCKET_PATH);
+      await handleDoctor(socketPath);
       break;
 
     default:
