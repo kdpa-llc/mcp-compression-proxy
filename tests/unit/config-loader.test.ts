@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
-import { writeFileSync, unlinkSync, existsSync, mkdirSync, rmdirSync } from 'fs';
-import { join } from 'path';
+import { writeFileSync, unlinkSync, existsSync, mkdirSync, rmdirSync, rmSync, symlinkSync } from 'fs';
+import { join, resolve } from 'path';
 import { tmpdir } from 'os';
 import type { MCPServerConfig } from '../../src/types/index.js';
 import { configHomeDirectory } from '../../src/config/home-directory.js';
@@ -813,6 +813,57 @@ describe('Config Loader', () => {
 
       expect(path).toContain('.mcp-compression-proxy');
       expect(path).toContain('servers.json');
+    });
+
+    it('should honor explicit configPath, context env, and process.env MCP_PROXY_CONFIG', async () => {
+      const { getConfigPath, loadJSONServers } = await importLoader();
+      const customDir = join(testDir, 'profiles');
+      mkdirSync(customDir, { recursive: true });
+      const profileA = join(customDir, 'a.json');
+      const profileB = join(customDir, 'b.json');
+      const projectFile = join(testDir, 'servers.json');
+      const symlinkFile = join(customDir, 'linked.json');
+
+      writeFileSync(profileA, JSON.stringify({ mcpServers: [{ name: 'from-a', command: 'node' }] }));
+      writeFileSync(profileB, JSON.stringify({ mcpServers: [{ name: 'from-b', command: 'node' }] }));
+      writeFileSync(projectFile, JSON.stringify({ mcpServers: [{ name: 'from-project', command: 'node' }] }));
+      symlinkSync(projectFile, symlinkFile);
+
+      const originalEnv = process.env.MCP_PROXY_CONFIG;
+      try {
+        // Explicit context.configPath takes precedence over env and merges with project config
+        expect(getConfigPath({ configPath: ` ${profileA} ` })).toBe(resolve(profileA));
+        const withContextPath = loadJSONServers({ configPath: profileA, cwd: testDir, env: { MCP_PROXY_CONFIG: profileB } });
+        expect(withContextPath?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-a', 'from-project']);
+
+        // context.env.MCP_PROXY_CONFIG takes precedence over process.env
+        process.env.MCP_PROXY_CONFIG = profileA;
+        const withContextEnv = loadJSONServers({ cwd: testDir, env: { MCP_PROXY_CONFIG: profileB } });
+        expect(withContextEnv?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-b', 'from-project']);
+
+        // process.env.MCP_PROXY_CONFIG is used when context omits configPath and env key
+        const withProcessEnv = loadJSONServers({ cwd: testDir });
+        expect(withProcessEnv?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-a', 'from-project']);
+
+        // Deduplicates when user config points directly to project servers.json
+        const sameDirect = loadJSONServers({ configPath: projectFile, cwd: testDir });
+        expect(sameDirect?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-project']);
+
+        // Deduplicates when user config is a symlink to project servers.json
+        const sameSymlink = loadJSONServers({ configPath: symlinkFile, cwd: testDir });
+        expect(sameSymlink?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-project']);
+
+        // Handles missing user config file gracefully when comparing against project config
+        const missingUser = loadJSONServers({ configPath: join(customDir, 'missing.json'), cwd: testDir });
+        expect(missingUser?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-project']);
+      } finally {
+        if (originalEnv === undefined) {
+          delete process.env.MCP_PROXY_CONFIG;
+        } else {
+          process.env.MCP_PROXY_CONFIG = originalEnv;
+        }
+        rmSync(customDir, { recursive: true, force: true });
+      }
     });
   });
 });

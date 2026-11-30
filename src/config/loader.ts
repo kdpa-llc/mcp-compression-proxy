@@ -1,5 +1,5 @@
-import { readFileSync, existsSync, statSync } from 'fs';
-import { join } from 'path';
+import { readFileSync, existsSync, statSync, realpathSync } from 'fs';
+import { join, resolve } from 'path';
 import { configHomeDirectory } from './home-directory.js';
 import type { MCPServerConfig } from '../types/index.js';
 import {
@@ -216,16 +216,40 @@ export interface ConfigContext {
   cwd?: string;
   /** Variables `${VAR}` references expand from. */
   env?: NodeJS.ProcessEnv;
+  /** Explicit user-level servers.json path (overrides MCP_PROXY_CONFIG and default). */
+  configPath?: string;
+}
+
+function resolveUserConfigPath(context: ConfigContext): string {
+  const explicit =
+    context.configPath?.trim() ||
+    context.env?.MCP_PROXY_CONFIG?.trim() ||
+    process.env.MCP_PROXY_CONFIG?.trim();
+  if (explicit) {
+    return resolve(context.cwd ?? process.cwd(), explicit);
+  }
+  return join(homedir(), '.mcp-compression-proxy', 'servers.json');
+}
+
+function isSameConfigFile(firstPath: string, secondPath: string): boolean {
+  if (resolve(firstPath) === resolve(secondPath)) {
+    return true;
+  }
+  try {
+    return realpathSync(firstPath) === realpathSync(secondPath);
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Get config file paths
- * User-level: ~/.mcp-compression-proxy/servers.json
+ * User-level: context.configPath, MCP_PROXY_CONFIG, or ~/.mcp-compression-proxy/servers.json
  * Project-level: ./servers.json
  */
 function getConfigPaths(context: ConfigContext): { user: string; project: string } {
   return {
-    user: join(homedir(), '.mcp-compression-proxy', 'servers.json'),
+    user: resolveUserConfigPath(context),
     project: join(context.cwd ?? process.cwd(), 'servers.json'),
   };
 }
@@ -364,8 +388,10 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     console.error(`[Config] No user-level config found at: ${paths.user}`);
   }
 
-  // Step 2: Load project-level config and append
-  const projectConfig = loadJSONConfig(paths.project, env);
+  // Step 2: Load project-level config and append (unless it points to the same file as user config)
+  const projectConfig = isSameConfigFile(paths.user, paths.project)
+    ? null
+    : loadJSONConfig(paths.project, env);
   if (projectConfig) {
     hasAnyConfig = true;
     console.error(`[Config] Loaded project-level configuration from: ${paths.project}`);
@@ -597,8 +623,8 @@ export function clearConfigCache(): void {
  * Get the path that would be used for config
  * (for migration script purposes)
  */
-export function getConfigPath(): string {
-  return join(homedir(), '.mcp-compression-proxy', 'servers.json');
+export function getConfigPath(context: ConfigContext = {}): string {
+  return resolveUserConfigPath(context);
 }
 
 /**

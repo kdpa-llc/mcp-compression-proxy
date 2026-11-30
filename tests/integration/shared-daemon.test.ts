@@ -137,3 +137,109 @@ describe('proxy in backendMode "daemon" without a usable daemon', () => {
     }
   }, 60_000);
 });
+
+describe('isolated profiles via --config and --daemon-dir', () => {
+  let root: string;
+  let stateA: string;
+  let stateB: string;
+  let configA: string;
+  let configB: string;
+  let projectDir: string;
+  let baseEnv: NodeJS.ProcessEnv;
+  const clients: Client[] = [];
+
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), 'mcpp-'));
+    stateA = join(root, 'st-a');
+    stateB = join(root, 'st-b');
+    projectDir = join(root, 'proj');
+    mkdirSync(projectDir, { recursive: true });
+    configA = join(root, 'a.json');
+    configB = join(root, 'b.json');
+
+    writeFileSync(
+      configA,
+      JSON.stringify({
+        backendMode: 'daemon',
+        mcpServers: [{ name: 'alpha', command: process.execPath, args: [mockServer] }],
+      })
+    );
+    writeFileSync(
+      configB,
+      JSON.stringify({
+        backendMode: 'daemon',
+        mcpServers: [{ name: 'beta', command: process.execPath, args: [mockServer] }],
+      })
+    );
+    writeFileSync(
+      join(projectDir, 'servers.json'),
+      JSON.stringify({
+        mcpServers: [{ name: 'proj', command: process.execPath, args: [mockServer] }],
+      })
+    );
+    baseEnv = { ...testProcessEnv(root), LOG_LEVEL: 'error' };
+  });
+
+  afterAll(async () => {
+    await Promise.allSettled(clients.map((client) => client.close()));
+    for (const dir of [stateA, stateB]) {
+      if (existsSync(join(dir, 'daemon.pid'))) {
+        await runCli(baseEnv, ['--daemon-dir', dir, 'daemon', 'stop']);
+      }
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('isolates profile daemons while merging project servers.json and supporting mcp-cli --daemon-dir', async () => {
+    const clientA = new Client({ name: 'profile-a', version: '1.0.0' }, { capabilities: {} });
+    await clientA.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [proxyPath, '--config', configA, '--daemon-dir', stateA],
+        cwd: projectDir,
+        env: baseEnv as Record<string, string>,
+      })
+    );
+    clients.push(clientA);
+
+    const clientB = new Client({ name: 'profile-b', version: '1.0.0' }, { capabilities: {} });
+    await clientB.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [proxyPath, '--config', configB, '--daemon-dir', stateB],
+        cwd: projectDir,
+        env: baseEnv as Record<string, string>,
+      })
+    );
+    clients.push(clientB);
+
+    const toolsA = (await clientA.listTools()).tools.map((t) => t.name);
+    const toolsB = (await clientB.listTools()).tools.map((t) => t.name);
+
+    expect(toolsA).toContain('alpha__tool_000');
+    expect(toolsA).toContain('proj__tool_000');
+    expect(toolsA).not.toContain('beta__tool_000');
+
+    expect(toolsB).toContain('beta__tool_000');
+    expect(toolsB).toContain('proj__tool_000');
+    expect(toolsB).not.toContain('alpha__tool_000');
+
+    expect(existsSync(join(stateA, 'daemon.sock'))).toBe(true);
+    expect(existsSync(join(stateB, 'daemon.sock'))).toBe(true);
+    expect(existsSync(join(root, '.mcp-compression-proxy', 'daemon.sock'))).toBe(false);
+
+    const statusA = await runCli(baseEnv, ['--daemon-dir', stateA, 'daemon', 'status']);
+    expect(statusA.code).toBe(0);
+    expect(statusA.stdout).toContain('1 MCP session(s) attached');
+
+    const doctorA = await runCli(baseEnv, [
+      '--daemon-dir',
+      stateA,
+      '--config',
+      configA,
+      'doctor',
+    ]);
+    expect(doctorA.code).toBe(0);
+    expect(doctorA.stdout).toContain('Loaded 1 server(s)');
+  }, 60_000);
+});
