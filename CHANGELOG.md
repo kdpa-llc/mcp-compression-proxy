@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.4.0](https://github.com/kdpa-llc/mcp-compression-proxy/compare/v1.3.5...v1.4.0) (2026-11-30)
+
+### Features
+
+* add --config and --daemon-dir support for isolated proxy and CLI profiles ([#83](https://github.com/kdpa-llc/mcp-compression-proxy/issues/83)) ([ae3b5cb](https://github.com/kdpa-llc/mcp-compression-proxy/commit/ae3b5cb6d19b8f6cf29f5cb22961a1ca6d8cc1a0))
+
 ## [1.3.5](https://github.com/kdpa-llc/mcp-compression-proxy/compare/v1.3.4...v1.3.5) (2026-11-09)
 
 ### Bug Fixes
