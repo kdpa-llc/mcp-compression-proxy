@@ -368,6 +368,30 @@ describe('PayloadInterceptor', () => {
       }
     });
 
+    it('counts what other processes stored towards the limit, but no media', () => {
+      const directory = mkdtempSync(join(tmpdir(), 'mcp-shared-payload-test-'));
+      const options = { directory, maxEntries: 2 };
+      const [ours, theirs] = [new PayloadStore(options), new PayloadStore(options)];
+      const age = (path: string, seconds: number) => {
+        const then = Date.now() / 1000 - seconds;
+        utimesSync(path, then, then);
+      };
+      try {
+        const { path: picture } = ours.saveMedia(Buffer.from('picture').toString('base64'), 'image/png');
+        age(picture, 30);
+        const oldest = theirs.capture('stored by another process', 1).reference!;
+        age(oldest.path, 20);
+        const older = ours.capture('first data', 1).reference!;
+        age(older.path, 10);
+
+        const newest = ours.capture('second data', 1).reference!;
+        const kept = [picture, oldest.path, older.path, newest.path].map((path) => existsSync(path));
+        expect(kept).toEqual([true, false, true, true]);
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
     it('lets a new daemon generation read payloads written by the old one', () => {
       const directory = mkdtempSync(join(tmpdir(), 'mcp-shared-payload-test-'));
       const writer = new PayloadStore({
