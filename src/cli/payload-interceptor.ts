@@ -157,10 +157,16 @@ export class PayloadStore {
     const directory = this.getPayloadDir();
     for (const filename of readdirSync(directory)) {
       const match = filename.match(/^mcp_output_([a-f0-9]{16,64})\.txt$/);
-      if (!match || this.entries.has(match[1])) continue;
+      if (!match) continue;
       const path = join(directory, filename);
       try {
         const stat = statSync(path);
+        const known = this.entries.get(match[1]);
+        if (known) {
+          // Another process sharing the directory may have handed it out again.
+          known.createdAt = stat.mtimeMs;
+          continue;
+        }
         this.entries.set(match[1], {
           id: match[1],
           path,

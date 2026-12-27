@@ -344,6 +344,30 @@ describe('PayloadInterceptor', () => {
       }
     });
 
+    it('does not evict one that another process has just handed out again', () => {
+      const directory = mkdtempSync(join(tmpdir(), 'mcp-shared-payload-test-'));
+      const options = { directory, maxEntries: 2 };
+      const [ours, theirs] = [new PayloadStore(options), new PayloadStore(options)];
+      jest.useFakeTimers({ now: Date.now() - 10_000 });
+      try {
+        const notice = theirs.capture('the same notice', 1).reference!;
+        utimesSync(notice.path, new Date(), new Date());
+        expect(ours.read(notice.id).content).toBe('the same notice');
+        jest.advanceTimersByTime(1000);
+        const older = ours.capture('first data', 1).reference!;
+        utimesSync(older.path, new Date(), new Date());
+        jest.advanceTimersByTime(1000);
+
+        theirs.capture('the same notice', 1);
+        ours.capture('second data', 1);
+        expect(theirs.read(notice.id).content).toBe('the same notice');
+        expect(() => ours.read(older.id)).toThrow('not found');
+      } finally {
+        jest.useRealTimers();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
     it('lets a new daemon generation read payloads written by the old one', () => {
       const directory = mkdtempSync(join(tmpdir(), 'mcp-shared-payload-test-'));
       const writer = new PayloadStore({
