@@ -188,7 +188,15 @@ async function runLocal(): Promise<void> {
     process.exit(0);
   };
 
-  // When the client disconnects, take the backend servers down with us.
+  // When the client disconnects, take the backend servers down with us. The
+  // stdio transport does not notice the end of its input, which is all that a
+  // client that crashed leaves behind, and running backends keep this process
+  // alive.
+  for (const event of ['end', 'close'] as const) {
+    process.stdin.once(event, () => {
+      void shutdown('client disconnected');
+    });
+  }
   session.server.onclose = () => {
     void shutdown('client disconnected');
   };

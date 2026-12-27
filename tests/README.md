@@ -76,7 +76,8 @@ tests/
 │   ├── tool-catalog.test.ts               # Paging, caching, exclusion, slow and changing servers
 │   ├── tool-search.test.ts                # BM25, fusion, usage learning
 │   └── version.test.ts                    # Fails if version drifts
-├── integration/            # Integration tests for module interactions (13 files)
+├── integration/            # Integration tests for module interactions (14 files)
+│   ├── client-gone.test.ts                   # The proxy exits when its client just disappears
 │   ├── cli-daemon-lifecycle.test.ts          # ⭐ Drives the built mcp-cli binary
 │   ├── cli-search.test.ts                    # Search, exclusion, shaping, suggest, describe, install-skill
 │   ├── lazy-mode.test.ts                     # Native proxy with toolExposure: lazy
