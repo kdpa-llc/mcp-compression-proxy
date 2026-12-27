@@ -16,7 +16,6 @@ import { matchesIgnorePattern } from '../config/loader.js';
 import { DEFAULT_PAYLOAD_THRESHOLD } from '../cli/payload-interceptor.js';
 import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
 import { CallCancelledError } from '../mcp/client-manager.js';
-import { unavailableServers } from '../mcp/server-health.js';
 import type { CatalogTool } from '../mcp/tool-catalog.js';
 import { callToolWithAuthRecovery, type CallOptions } from '../mcp/tool-call-executor.js';
 import type { LocalModel } from '../models/local-model.js';
@@ -121,6 +120,9 @@ export class ProxySession {
   private readonly search: ToolSearch;
   private readonly metaTools: MetaTools;
   private readonly pageSize: number;
+  /** The tools the client last listed, per server; undefined until it asks. */
+  private shown: Map<string, string> | undefined;
+  private stopWatching: (() => void) | undefined;
 
   constructor(
     private readonly view: ProxyView,
@@ -129,7 +131,7 @@ export class ProxySession {
   ) {
     const { logger, compressionCache, payloadStore } = services;
 
-    this.server = new Server({ name: SERVER_NAME, version: VERSION }, { capabilities: { tools: {} } });
+    this.server = new Server({ name: SERVER_NAME, version: VERSION }, { capabilities: { tools: { listChanged: true } } });
     this.sessions = new SessionManager(logger);
     this.stats = new StatsService(logger, view.backends, compressionCache, this.sessions, () =>
       view.config()
@@ -155,7 +157,7 @@ export class ProxySession {
       search: this.search,
       searchLimit: () => view.config()?.search?.limit,
       usage: this.usage,
-      unavailable: () => unavailableServers(view.backends.getServerStatuses()),
+      unavailable: () => view.catalog.unavailable(),
       compression: {
         getCompressedDescription: (server, tool, original) =>
           compressionCache.getCompressedDescription(server, tool, original),
@@ -195,6 +197,7 @@ export class ProxySession {
   /** Close the client connection and drop this session's state. Backends stay up. */
   async close(): Promise<void> {
     this.sessions.destroy();
+    this.stopWatching?.();
     try {
       await this.server.close();
     } catch (error) {
@@ -337,6 +340,61 @@ export class ProxySession {
     );
   }
 
+  /**
+   * What a client's tool list depends on, per server and, under '', on its
+   * configuration. Compressions and coverage are left out: they change on
+   * their own all the time, and a client that lists again rebuilds the prompt
+   * it had cached.
+   */
+  private listed(tools: CatalogTool[]): Map<string, string> {
+    const config = this.view.config();
+    const lazy = config?.toolExposure === 'lazy';
+    const listed = new Map<string, string>([
+      [
+        '',
+        JSON.stringify([
+          config?.toolExposure,
+          config?.excludePatterns,
+          config?.noCompressPatterns,
+          config?.compressionFallbackBehavior,
+        ]),
+      ],
+    ]);
+    for (const { serverName, ...tool } of tools) {
+      const name = `${serverName}__${tool.toolName}`;
+      if (lazy && !matchesIgnorePattern(name, config.pinnedTools ?? [])) continue;
+      listed.set(serverName, `${listed.get(serverName) ?? ''}${JSON.stringify(tool)}\n`);
+    }
+    return listed;
+  }
+
+  /**
+   * Have the client list its tools again if they differ from what it was
+   * shown. Those of a server that is out of reach do not count as gone: it is
+   * usually back soon, and calls to it reconnect.
+   */
+  private announceChanges(tools: CatalogTool[]): boolean {
+    const shown = this.shown as Map<string, string>;
+    const listed = this.listed(tools);
+    for (const { server } of this.view.catalog.unavailable()) {
+      const last = shown.get(server);
+      if (last !== undefined) listed.set(server, last);
+    }
+    this.shown = listed;
+    if (shown.size === listed.size && [...listed].every(([server, value]) => shown.get(server) === value)) {
+      return false;
+    }
+    this.requestRelisting();
+    return true;
+  }
+
+  private requestRelisting(): void {
+    this.services.logger.info('The tools changed; asking the client to list them again');
+    this.server
+      .sendToolListChanged()
+      .catch((error) => this.services.logger.debug({ error }, 'Could not announce changed tools'));
+  }
+
   /** List backend tools plus the proxy's own, as this client's config asks. */
   private async listTools(cursor: string | undefined): Promise<ListToolsResult> {
     const { logger, compressionCache } = this.services;
@@ -347,6 +405,10 @@ export class ProxySession {
     const backendTools = await this.backendTools();
     const liveStats = this.stats.formatCoverage(this.stats.computeCoverage(backendTools));
     const policy = this.displayPolicy();
+    if (cursor === undefined) {
+      this.shown = this.listed(backendTools);
+      this.stopWatching ??= this.view.catalog.onChange((tools) => this.announceChanges(tools));
+    }
 
     const aggregatedTools: Tool[] = backendTools.map((tool) => {
       const isExpanded = this.sessions.isToolExpanded(

@@ -139,9 +139,9 @@ async function runLocal(): Promise<void> {
     );
   }
 
-  // Connect backend servers BEFORE connecting to the client, so all tools are
-  // available when it first asks. The view keeps following servers.json
-  // afterwards - also when there was none yet at startup.
+  // Start the backend servers BEFORE connecting to the client; its first
+  // tools/list waits for those still connecting. The view keeps following
+  // servers.json afterwards - also when there was none yet at startup.
   const view = new ClientView(
     pool,
     models,
@@ -149,8 +149,7 @@ async function runLocal(): Promise<void> {
     { id: 'local', cwd: process.cwd(), env: process.env },
     { catalogTtlMs: TOOL_CACHE_TTL_MS, loadConfig: loadJSONServersCached }
   );
-  await view.ready;
-  logger.info('Backend MCP servers initialization complete');
+  await view.current();
 
   const session = new ProxySession(
     view,

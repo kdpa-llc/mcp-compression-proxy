@@ -147,6 +147,13 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   `excludeTools` matches; a call path that bypasses it would let a hidden
   tool run again. List tools through `ToolCatalog`, which follows
   `tools/list` cursors; a bare `client.listTools()` reads only page one.
+- **No server may hold up another.** Connections start in the background
+  (`MCPClientManager.install`); only work on a server waits for it. Code that
+  asks every server needs a limit per server, like `ToolCatalog.list()`, and
+  should name the ones it left out (`ToolCatalog.unavailable()`).
+- **Tell a client about changed tools only when what it lists differs.** Listing
+  again rebuilds the client's cached prompt, so `ProxySession` compares first
+  and ignores compression state and servers that are merely out of reach.
 - **A tool result is reduced to text only by `src/services/result-content.ts`.**
   Picking out `type: 'text'` items by hand silently drops embedded files,
   images and structured content.

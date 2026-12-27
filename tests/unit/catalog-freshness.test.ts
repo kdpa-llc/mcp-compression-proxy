@@ -54,7 +54,7 @@ function fixture() {
         .mockResolvedValue({ tools: [tool(version, version !== 'new')] })
     );
   const manager = {
-    reconcile: jest.fn(async (servers: MCPServerConfig[]) => {
+    install: jest.fn(async (servers: MCPServerConfig[]) => {
       await reconcileWait;
       current = servers;
     }),
@@ -72,11 +72,15 @@ function fixture() {
       }
     ),
     disconnectAll: jest.fn(async () => undefined),
+    connected: async () => undefined,
+    getToolsRevision: () => 1,
+    onToolsChanged: () => () => undefined,
+    getServerStatuses: () => [],
   };
   const pool = new BackendPool(logger, { manager: manager as unknown as MCPClientManager });
   const make = (id: string) => {
     const access = pool.client({ id, cwd: '/catalog-fixture', env: {} });
-    return { access, catalog: new ToolCatalog(access, logger, 60_000) };
+    return { access, catalog: new ToolCatalog(access, logger, { ttlMs: 60_000 }) };
   };
   return {
     pool,
@@ -248,9 +252,9 @@ describe('catalog freshness across backend configuration changes', () => {
     const a = f.make('a');
     await a.access.apply(config([server('old')]));
     await a.catalog.list();
-    f.manager.reconcile.mockRejectedValueOnce(new Error('apply failed'));
+    f.manager.install.mockRejectedValueOnce(new Error('apply failed'));
     // Replacement also queues retirement reconciliation; reject all work in this apply.
-    f.manager.reconcile.mockRejectedValueOnce(new Error('apply failed'));
+    f.manager.install.mockRejectedValueOnce(new Error('apply failed'));
     await expect(a.access.apply(config([server('new')]))).rejects.toThrow('apply failed');
     await expect(a.catalog.list()).rejects.toThrow('apply failed');
     await a.access.apply(config([server('new')]));
@@ -352,7 +356,7 @@ describe('catalog freshness across backend configuration changes', () => {
     await a.access.apply(config([server('old')]));
     const started = deferred<void>();
     const delayed = deferred<void>();
-    f.manager.reconcile.mockImplementationOnce(async () => {
+    f.manager.install.mockImplementationOnce(async () => {
       started.resolve();
       return delayed.promise;
     });

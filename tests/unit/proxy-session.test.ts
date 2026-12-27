@@ -1,7 +1,12 @@
 import { describe, it, expect, jest, afterEach } from '@jest/globals';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { CreateMessageRequestSchema, type CallToolResult, type Tool } from '@modelcontextprotocol/sdk/types.js';
+import {
+  CreateMessageRequestSchema,
+  ToolListChangedNotificationSchema,
+  type CallToolResult,
+  type Tool,
+} from '@modelcontextprotocol/sdk/types.js';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -79,8 +84,9 @@ describe('ProxySession', () => {
           noCompressPatterns: [],
           ...options.config,
         };
+    const catalog = new ToolCatalog(backends, logger, { ttlMs: 0 });
     const session = new ProxySession(
-      { config: () => config, backends, catalog: new ToolCatalog(backends, logger, 0), cwd: dir },
+      { config: () => config, backends, catalog, cwd: dir },
       {
         logger,
         payloadStore: payloads,
@@ -122,8 +128,113 @@ describe('ProxySession', () => {
     const setConfig = (next: Partial<NonNullable<ConfigResult>>) => {
       config = { ...(config as NonNullable<ConfigResult>), ...next };
     };
-    return { client, session, cache, payloads, backends, dir, persistence, logger, call, setConfig };
+    return { client, session, cache, payloads, backends, dir, persistence, logger, call, setConfig, catalog };
   }
+
+  describe('announcing changed tools', () => {
+    async function watching(options: StartOptions = {}) {
+      const servers: Record<string, Tool[]> = {
+        docs: [tool('read', 'Read.')],
+        web: [tool('open', 'Open.')],
+      };
+      const started = await start({ servers, ...options });
+      let look: (() => void) | undefined;
+      let revision = 0;
+      Object.assign(started.backends, {
+        getToolsRevision: () => revision,
+        onToolsChanged: (listener: () => void) => {
+          look = listener;
+          return () => {
+            look = undefined;
+          };
+        },
+      });
+      const down = new Set<string>();
+      const { withClient } = started.backends;
+      started.backends.withClient = (server, operation) =>
+        down.has(server) ? Promise.reject(new Error('down')) : withClient(server, operation);
+      let announced = 0;
+      started.client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+        announced += 1;
+      });
+      /** Signal a change, let the session look, and count what it announced. */
+      const signal = async () => {
+        const before = announced;
+        const looked = new Promise<void>((resolve) => {
+          const stop = started.catalog.onChange(() => {
+            stop();
+            resolve();
+            return true; // keeps the next look as quick as this one
+          });
+        });
+        revision += 1;
+        look?.();
+        await looked;
+        await started.client.ping();
+        return announced - before;
+      };
+      return { ...started, servers, down, signal, watched: () => look !== undefined };
+    }
+
+    it('asks for a new listing when the tools differ from what the client was shown', async () => {
+      const { client, servers, signal, watched } = await watching();
+      expect(watched()).toBe(false);
+      await client.listTools();
+      expect(watched()).toBe(true);
+      expect(await signal()).toBe(0);
+
+      servers.docs = [tool('read', 'Read a file.')];
+      expect(await signal()).toBe(1);
+      // Announced once; whether to list again is the client's business.
+      expect(await signal()).toBe(0);
+      servers.extra = [tool('new', 'New.')];
+      expect(await signal()).toBe(1);
+      delete servers.extra;
+      expect(await signal()).toBe(1);
+    });
+
+    it('does not take the tools of a server out of reach for gone', async () => {
+      const { client, down, servers, signal } = await watching();
+      await client.listTools();
+      down.add('web');
+      expect(await signal()).toBe(0);
+      down.delete('web');
+      expect(await signal()).toBe(0);
+
+      // Missing from what the client was shown: news once it is back.
+      down.add('web');
+      await client.listTools();
+      expect(await signal()).toBe(0);
+      down.delete('web');
+      expect(await signal()).toBe(1);
+      delete servers.web;
+      expect(await signal()).toBe(1);
+    });
+
+    it('goes by what this client lists: its exposure, pinned tools and display settings', async () => {
+      const { client, servers, setConfig, signal } = await watching({
+        config: { toolExposure: 'lazy', pinnedTools: ['docs__*'] },
+      });
+      await client.listTools();
+      servers.web = [tool('open', 'Open a page.')];
+      expect(await signal()).toBe(0);
+      servers.docs = [tool('read', 'Read a file.')];
+      expect(await signal()).toBe(1);
+      setConfig({ pinnedTools: undefined });
+      expect(await signal()).toBe(1);
+      setConfig({ toolExposure: 'full' });
+      expect(await signal()).toBe(1);
+    });
+
+    it('survives a client that has gone', async () => {
+      const { client, session, servers, signal, logger } = await watching();
+      await client.listTools();
+      jest.spyOn(session.server, 'sendToolListChanged').mockRejectedValueOnce(new Error('Not connected'));
+      servers.docs = [];
+      expect(await signal()).toBe(0);
+      expect(logger.debug).toHaveBeenCalledWith(expect.anything(), 'Could not announce changed tools');
+    });
+  });
 
   describe('native search limits', () => {
     const searchServers = {
@@ -162,11 +273,12 @@ describe('ProxySession', () => {
     });
 
     it('names servers it could not search', async () => {
-      const { call, backends } = await start({ servers: searchServers });
-      backends.getServerStatuses = () => [
-        { name: 'fixture', connected: true, state: 'ready' },
-        { name: 'github', connected: false, state: 'failed', lastError: 'connect ECONNREFUSED' },
-      ];
+      const { call, backends } = await start({ servers: { ...searchServers, github: [] } });
+      const { withClient } = backends;
+      backends.withClient = (server, operation) =>
+        server === 'github'
+          ? Promise.reject(new Error('connect ECONNREFUSED'))
+          : withClient(server, operation);
       const found = JSON.parse(textOf(await call(`${P}search_tools`, { query: 'match' })));
       expect(found.unavailable).toEqual([{ server: 'github', error: 'connect ECONNREFUSED' }]);
     });
@@ -691,7 +803,7 @@ describe('ProxySession', () => {
         {
           config: () => null,
           backends,
-          catalog: new ToolCatalog(backends, logger, 0),
+          catalog: new ToolCatalog(backends, logger, { ttlMs: 0 }),
           cwd: tmpdir(),
         },
         {

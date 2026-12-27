@@ -400,7 +400,7 @@ it('builds the default CLI view with the daemon settings', async () => {
       cwd: fixture.project,
       env: fixture.env,
     });
-    await view.view.ready;
+    await view.view.connected();
     expect(view.threshold()).toBe(10_000);
     expect(view.policy()).toEqual({ noCompressPatterns: [], fallbackBehavior: 'original' });
     expect(view.view.backends.getAuthFailureConfirmer()).toBeUndefined();
@@ -411,7 +411,7 @@ it('builds the default CLI view with the daemon settings', async () => {
       cwd: fixture.home,
       env: fixture.env,
     });
-    await empty.view.ready;
+    await empty.view.connected();
     expect(empty.view.config()).toBeNull();
     expect(empty.policy()).toEqual({ noCompressPatterns: [], fallbackBehavior: 'original' });
     empty.close();

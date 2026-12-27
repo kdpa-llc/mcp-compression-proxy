@@ -1013,6 +1013,22 @@ describe('CLI commands', () => {
       expect(stdoutLines.some(l => l.includes('No servers.json found'))).toBe(true);
     });
 
+    it('tells a server that is still starting from one that is down', async () => {
+      mockLoadConfig.mockReturnValue(null);
+      const servers = [
+        { name: 'slow', connected: false, state: 'starting' },
+        { name: 'idle', connected: false, state: 'closed' },
+        { name: 'down', connected: false, state: 'failed', lastError: 'refused' },
+      ];
+      mockSendRequest.mockResolvedValue({ id: '1', result: { pid: 1, servers } });
+
+      await expect(handleDoctor(SOCKET)).rejects.toThrow('process.exit(1)');
+
+      expect(stdoutLines).toEqual(
+        expect.arrayContaining(['  ✗ slow: still starting', '  ✗ idle: not connected', '  ✗ down: refused'])
+      );
+    });
+
     it('passes when every configured server is connected', async () => {
       mockLoadConfig.mockReturnValue({
         servers: [{ name: 'fs', command: 'node' }],

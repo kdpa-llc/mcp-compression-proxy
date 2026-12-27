@@ -3,6 +3,7 @@ import type { Logger } from 'pino';
 import type { MCPClientManager } from '../../src/mcp/client-manager.js';
 import type { CompressionPersistence } from '../../src/services/compression-persistence.js';
 import { CompressionCache } from '../../src/services/compression-cache.js';
+import { LIST_WAIT_MS } from '../../src/mcp/tool-catalog.js';
 import { SessionManager } from '../../src/services/session-manager.js';
 import { StatsService } from '../../src/services/stats-service.js';
 import { fakeBackends, tool } from '../helpers/fake-backends.js';
@@ -180,5 +181,24 @@ describe('StatsService', () => {
     const stats = await service.getStats();
     expect(stats.servers[0]).toMatchObject({ name: 'gh', toolsTotal: 2, toolsCompressed: 1 });
     expect(stats.summary.originalChars).toBe('Search code everywhere.'.length);
+  });
+
+  it('reports a server that does not answer without waiting for it forever', async () => {
+    jest.useFakeTimers();
+    try {
+      const backends = fakeBackends({ up: [tool('read', 'Read.')], hung: [] });
+      const { withClient } = backends;
+      backends.withClient = (server, operation) =>
+        server === 'hung' ? new Promise(() => undefined) : withClient(server, operation);
+      const service = new StatsService(mockLogger, backends, cache, sessionManager, () => null);
+      const pending = service.getStats();
+      await jest.advanceTimersByTimeAsync(LIST_WAIT_MS);
+      expect((await pending).servers).toMatchObject([
+        { name: 'up', connected: true, toolsTotal: 1 },
+        { name: 'hung', connected: false, error: 'it has not answered yet' },
+      ]);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

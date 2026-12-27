@@ -1,8 +1,7 @@
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { PayloadStore } from '../cli/payload-interceptor.js';
 import type { CallOptions } from '../mcp/tool-call-executor.js';
-import type { UnavailableServer } from '../mcp/server-health.js';
-import type { CatalogTool } from '../mcp/tool-catalog.js';
+import type { CatalogTool, UnavailableServer } from '../mcp/tool-catalog.js';
 import type { ModelBackend } from '../models/types.js';
 import type { ToolSearch } from '../search/tool-search.js';
 import type { UsageLog } from '../search/usage-log.js';

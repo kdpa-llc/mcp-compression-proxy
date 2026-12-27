@@ -546,6 +546,8 @@ describe('SessionHost', () => {
     });
     socket.destroy();
     await attaching;
+    // Destroying a socket tells its listeners a moment later.
+    await new Promise((resolve) => setImmediate(resolve));
     expect(host.size).toBe(0);
     expect(fixture.pool.statuses().every((status) => status.holders === 0)).toBe(true);
   }, 20000);

@@ -33,6 +33,7 @@ tests/
 ├── __mocks__/              # Mock implementations and test helpers
 │   ├── mcp-mocks.ts        # Mock MCP clients and utilities
 │   ├── single-tool-server.js  # Minimal real MCP server for subprocess tests
+│   ├── growing-server.js      # Gains a tool per call, and announces it
 │   ├── multi-tool-server.js   # N tools; paginates, carries annotations, echoes JSON, answers late
 │   └── fake-model-bridge.js   # Stand-in for python/needle_bridge.py
 ├── fixtures/
@@ -58,6 +59,7 @@ tests/
 │   ├── file-exchange.test.ts
 │   ├── ignore-patterns.test.ts
 │   ├── live-coverage.test.ts              # Coverage stats and formatting
+│   ├── logger.test.ts                     # Errors that say something in the log
 │   ├── local-model.test.ts                # Needle bridge client, embedding index
 │   ├── meta-tools.test.ts                 # search/get/call/suggest/shape/audit tools
 │   ├── openai-compressor.test.ts          # Compressor endpoint
@@ -67,16 +69,18 @@ tests/
 │   ├── result-content.test.ts             # Every kind of tool result as text
 │   ├── serve-requests.test.ts             # The daemon's side of an mcp-cli connection
 │   ├── session-manager.test.ts
+│   ├── settled-within.test.ts             # Waiting with a limit
 │   ├── shaped-call.test.ts
 │   ├── stats-service.test.ts
 │   ├── tool-call-executor.test.ts         # Auth recovery, exclusion
-│   ├── tool-catalog.test.ts               # Paging, caching, exclusion
+│   ├── tool-catalog.test.ts               # Paging, caching, exclusion, slow and changing servers
 │   ├── tool-search.test.ts                # BM25, fusion, usage learning
 │   └── version.test.ts                    # Fails if version drifts
-├── integration/            # Integration tests for module interactions (11 files)
+├── integration/            # Integration tests for module interactions (13 files)
 │   ├── cli-daemon-lifecycle.test.ts          # ⭐ Drives the built mcp-cli binary
 │   ├── cli-search.test.ts                    # Search, exclusion, shaping, suggest, describe, install-skill
 │   ├── lazy-mode.test.ts                     # Native proxy with toolExposure: lazy
+│   ├── live-tools.test.ts                    # tools/list_changed, from a server and from servers.json
 │   ├── compression-session-integration.test.ts
 │   ├── comprehensive-nocompress.test.ts      # ⭐ Complete noCompress workflow
 │   ├── nocompress-pattern-matching.test.ts  # Pattern matching validation

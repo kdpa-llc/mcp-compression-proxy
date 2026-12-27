@@ -2,7 +2,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'fs';
 import { dirname, join, relative } from 'path';
 import { NO_TIMEOUT, sendRequest, isDaemonRunning } from './ipc-client.js';
 import { loadJSONServers } from '../config/loader.js';
-import type { UnavailableServer } from '../mcp/server-health.js';
+import type { UnavailableServer } from '../mcp/tool-catalog.js';
 import type { ServerStatus, ToolEntry, ToolInfoResult } from '../types/index.js';
 import type { SearchQuality } from '../search/usage-log.js';
 
@@ -636,14 +636,15 @@ export async function handleDoctor(socketPath: string): Promise<void> {
 
   const status = response.result as {
     pid: number;
-    servers: Array<{ name: string; connected: boolean; lastError?: string }>;
+    servers: Array<Pick<ServerStatus, 'name' | 'connected' | 'state' | 'lastError'>>;
   };
 
   for (const server of status.servers) {
     if (server.connected) {
       console.log(`  ✓ ${server.name}`);
     } else {
-      console.log(`  ✗ ${server.name}: ${server.lastError || 'not connected'}`);
+      const waiting = server.state === 'starting' ? 'still starting' : 'not connected';
+      console.log(`  ✗ ${server.name}: ${server.lastError || waiting}`);
       healthy = false;
     }
   }

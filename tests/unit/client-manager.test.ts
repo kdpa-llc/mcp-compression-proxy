@@ -1451,6 +1451,67 @@ describe('MCPClientManager', () => {
       expect(clientManager.getClient('b')).toBeUndefined();
     });
 
+    it('should be in place while an added server is still connecting, and drop it if removed', async () => {
+      const constructor = await clientConstructor();
+      const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+      let fail!: (error: Error) => void;
+      constructor.mockImplementation(() => ({
+        ...freshClient(),
+        connect: jest.fn(
+          () =>
+            new Promise<void>((_resolve, reject) => {
+              fail = reject;
+            })
+        ),
+      }));
+      const close = jest.fn(async () => fail(new Error('Connection closed')));
+      (StdioClientTransport as unknown as jest.Mock).mockImplementation(() => ({ close }));
+
+      await clientManager.install([serverA]);
+      expect(clientManager.getServerStatuses()).toMatchObject([{ name: 'a', state: 'starting' }]);
+      await clientManager.install([]);
+      expect(close).toHaveBeenCalled();
+      await clientManager.connected();
+      expect(clientManager.getServerStatuses()).toEqual([]);
+      expect(mockLogger.error).not.toHaveBeenCalled();
+
+      // The same on the way out, even if the server resists.
+      close.mockImplementationOnce(async () => {
+        fail(new Error('Connection closed'));
+        throw new Error('kill failed');
+      });
+      await clientManager.install([serverA]);
+      await clientManager.disconnectAll();
+      expect(mockLogger.debug).toHaveBeenCalledWith(
+        expect.objectContaining({ server: 'a' }),
+        'Error abandoning a connection'
+      );
+      (StdioClientTransport as unknown as jest.Mock).mockReset();
+    });
+
+    it("should tell listeners when a server's tools may have changed", async () => {
+      const constructor = await clientConstructor();
+      const client = freshClient();
+      constructor.mockImplementation(() => client);
+      const changed: string[] = [];
+      const stop = clientManager.onToolsChanged((name) => changed.push(name));
+
+      await clientManager.initializeServers([serverA]);
+      expect(changed).toEqual(['a']);
+      const connected = clientManager.getToolsRevision('a');
+
+      await client.fallbackNotificationHandler?.({ method: 'notifications/resources/list_changed' });
+      expect(clientManager.getToolsRevision('a')).toBe(connected);
+      await client.fallbackNotificationHandler?.({ method: 'notifications/tools/list_changed' });
+      expect(clientManager.getToolsRevision('a')).not.toBe(connected);
+      expect(changed).toEqual(['a', 'a']);
+
+      stop();
+      await client.fallbackNotificationHandler?.({ method: 'notifications/tools/list_changed' });
+      expect(changed).toHaveLength(2);
+      expect(clientManager.getToolsRevision('nope')).toBeUndefined();
+    });
+
     it('should drop a removed server even when its close fails', async () => {
       const constructor = await clientConstructor();
       constructor.mockImplementation(() => ({

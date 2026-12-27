@@ -61,7 +61,7 @@ describe('waiting for a backend call', () => {
     const backends = await backend(handler);
     const payloadStore = new PayloadStore();
     const session = new ProxySession(
-      { config: () => null, backends, catalog: new ToolCatalog(backends, logger, 0), cwd: '/' },
+      { config: () => null, backends, catalog: new ToolCatalog(backends, logger, { ttlMs: 0 }), cwd: '/' },
       {
         logger,
         payloadStore,

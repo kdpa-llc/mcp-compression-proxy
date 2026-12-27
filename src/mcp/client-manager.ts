@@ -58,6 +58,8 @@ interface ServerSlot {
   current?: ManagedConnection;
   draining: Set<ManagedConnection>;
   connectPromise?: Promise<ManagedConnection>;
+  /** The transport of the connection being made. */
+  connecting?: Transport;
   nextGeneration: number;
   lastAttemptAt?: number;
   lastSuccessAt?: number;
@@ -69,6 +71,8 @@ interface ServerSlot {
   reconnectAttempt: number;
   reconnectTimer?: ReturnType<typeof setTimeout>;
   disposed: boolean;
+  /** See MCPClientManager.getToolsRevision. */
+  toolsRevision: number;
 }
 
 export interface ManagedClientContext {
@@ -230,6 +234,8 @@ export class MCPClientManager {
   private shuttingDown = false;
   private excludePatterns: string[] = [];
   private catalogRevision = 0;
+  private toolsRevisions = 0;
+  private readonly toolsListeners = new Set<(serverName: string) => void>();
   private authFailureConfirmer: AuthFailureConfirmer | undefined;
 
   constructor(logger: Logger) {
@@ -313,36 +319,12 @@ export class MCPClientManager {
     this.logger.info({ count: servers.length }, 'Initializing MCP servers');
     this.catalogRevision += 1;
 
-    const slots = servers.map((server) => {
-      const config = this.resolveConfig(
-        server,
-        defaultTimeout,
-        defaultInheritEnv,
-        lifecycleDefaults
+    for (const server of servers) {
+      this.openSlot(
+        this.resolveConfig(server, defaultTimeout, defaultInheritEnv, lifecycleDefaults)
       );
-      const slot: ServerSlot = {
-        config,
-        draining: new Set(),
-        nextGeneration: 0,
-        consecutiveFailures: 0,
-        recycleCount: 0,
-        authInvalidations: 0,
-        reconnectAttempt: 0,
-        disposed: false,
-      };
-      this.slots.set(config.name, slot);
-      return slot;
-    });
-
-    await Promise.allSettled(
-      slots.map(async (slot) => {
-        try {
-          await this.ensureConnection(slot);
-        } catch (error) {
-          this.logger.error({ server: slot.config.name, error }, 'Failed to connect to MCP server');
-        }
-      })
-    );
+    }
+    await this.connected();
 
     const connectedCount = Array.from(this.slots.values()).filter(
       (slot) => slot.current?.state === 'ready'
@@ -352,6 +334,31 @@ export class MCPClientManager {
       { connected: connectedCount, total: servers.length },
       'MCP servers initialization complete'
     );
+  }
+
+  /** Add a server and start connecting to it. */
+  private openSlot(config: ResolvedServerConfig): void {
+    const slot: ServerSlot = {
+      config,
+      draining: new Set(),
+      nextGeneration: 0,
+      consecutiveFailures: 0,
+      recycleCount: 0,
+      authInvalidations: 0,
+      reconnectAttempt: 0,
+      disposed: false,
+      toolsRevision: ++this.toolsRevisions,
+    };
+    this.slots.set(config.name, slot);
+    this.ensureConnection(slot).catch((error) => {
+      if (slot.disposed) return; // removed before it connected
+      this.logger.error({ server: config.name, error }, 'Failed to connect to MCP server');
+    });
+  }
+
+  /** Settles once no connection to these servers, or to any, is being made. */
+  async connected(serverNames: string[] = [...this.slots.keys()]): Promise<void> {
+    await Promise.allSettled(serverNames.map((name) => this.slots.get(name)?.connectPromise));
   }
 
   private async createConnection(slot: ServerSlot): Promise<ManagedConnection> {
@@ -385,8 +392,13 @@ export class MCPClientManager {
     // from getServerStatuses() and looked like it had never been configured.
     let transport: Transport | undefined;
 
+    client.fallbackNotificationHandler = async ({ method }) => {
+      if (method === 'notifications/tools/list_changed') this.toolsMayHaveChanged(slot);
+    };
+
     try {
       transport = this.buildTransport(config);
+      slot.connecting = transport;
 
       const connectPromise = client.connect(transport);
       connectPromise.catch(() => {});
@@ -475,6 +487,21 @@ export class MCPClientManager {
 
       this.recordFailure(slot, errorMessage);
       throw error;
+    } finally {
+      slot.connecting = undefined;
+    }
+  }
+
+  /**
+   * Stop a connection still being made. Left alone it would close itself in
+   * the end, but not if this process exits first: a server that hangs while
+   * starting would then outlive it.
+   */
+  private async abandonConnect(slot: ServerSlot): Promise<void> {
+    try {
+      await slot.connecting?.close();
+    } catch (error) {
+      this.logger.debug({ server: slot.config.name, error }, 'Error abandoning a connection');
     }
   }
 
@@ -576,14 +603,22 @@ export class MCPClientManager {
     }
   }
 
+  /** `install`, and wait until the new servers have connected or failed to. */
+  async reconcile(...change: Parameters<MCPClientManager['install']>): Promise<void> {
+    await this.install(...change);
+    await this.connected();
+  }
+
   /**
    * Bring the live connections in line with a freshly loaded server list.
    *
-   * Servers that vanished or changed are torn down, servers that appeared are
-   * connected, and everything untouched keeps its existing connection - an
-   * edit to one entry must not interrupt the other backends.
+   * Servers that vanished or changed are torn down, servers that appeared
+   * start connecting, and everything untouched keeps its existing connection -
+   * an edit to one entry must not interrupt the other backends. Resolves
+   * without waiting for the new connections: one server that hangs must not
+   * hold up the rest.
    */
-  async reconcile(
+  async install(
     servers: MCPServerConfig[],
     defaultTimeout?: number,
     defaultInheritEnv?: boolean | string[],
@@ -632,29 +667,9 @@ export class MCPClientManager {
     }
 
     const toConnect = new Set([...added, ...changed]);
-
-    await Promise.allSettled(
-      Array.from(desired.values())
-        .filter((config) => toConnect.has(config.name))
-        .map(async (config) => {
-          const slot: ServerSlot = {
-            config,
-            draining: new Set(),
-            nextGeneration: 0,
-            consecutiveFailures: 0,
-            recycleCount: 0,
-            authInvalidations: 0,
-            reconnectAttempt: 0,
-            disposed: false,
-          };
-          this.slots.set(config.name, slot);
-          try {
-            await this.ensureConnection(slot);
-          } catch (error) {
-            this.logger.error({ server: config.name, error }, 'Failed to connect to MCP server');
-          }
-        })
-    );
+    for (const config of desired.values()) {
+      if (toConnect.has(config.name)) this.openSlot(config);
+    }
     // Reads during teardown may have seen a temporarily incomplete set.
     this.catalogRevision += 1;
   }
@@ -685,8 +700,9 @@ export class MCPClientManager {
       slot.current = undefined;
     }
 
-    await Promise.allSettled(
-      Array.from(connections).map(async (connection) => {
+    await Promise.allSettled([
+      this.abandonConnect(slot),
+      ...Array.from(connections).map(async (connection) => {
         connection.intentionalClose = true;
         connection.connected = false;
         connection.state = 'closed';
@@ -701,8 +717,8 @@ export class MCPClientManager {
         } finally {
           slot.draining.delete(connection);
         }
-      })
-    );
+      }),
+    ]);
   }
 
   private lifecycleDefaultsFromConfig(
@@ -813,6 +829,7 @@ export class MCPClientManager {
         throw new Error('MCP client manager no longer wants this connection');
       }
       slot.current = connection;
+      this.toolsMayHaveChanged(slot);
       return connection;
     });
     slot.connectPromise = connectPromise;
@@ -1067,6 +1084,25 @@ export class MCPClientManager {
     return this.catalogRevision;
   }
 
+  /**
+   * A number that changes whenever a server's tools may have: it said so, or
+   * it was connected anew. A listing read at the current one is good.
+   */
+  getToolsRevision(serverName: string): number | undefined {
+    return this.slots.get(serverName)?.toolsRevision;
+  }
+
+  /** Be told the name of each server whose tools may have changed. */
+  onToolsChanged(listener: (serverName: string) => void): () => void {
+    this.toolsListeners.add(listener);
+    return () => this.toolsListeners.delete(listener);
+  }
+
+  private toolsMayHaveChanged(slot: ServerSlot): void {
+    slot.toolsRevision = ++this.toolsRevisions;
+    for (const listener of this.toolsListeners) listener(slot.config.name);
+  }
+
   getAuthRecoveryPolicy(serverName: string): {
     authErrorPatterns: string[];
     authRetryTools: string[];
@@ -1154,6 +1190,7 @@ export class MCPClientManager {
     for (const slot of slots) {
       slot.disposed = true;
       this.cancelReconnect(slot);
+      disconnectPromises.push(this.abandonConnect(slot));
       const connections = new Set<ManagedConnection>(slot.draining);
       if (slot.current) {
         connections.add(slot.current);

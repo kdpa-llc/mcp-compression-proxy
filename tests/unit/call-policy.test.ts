@@ -60,7 +60,7 @@ describe('call policy at dispatch', () => {
       {
         config: () => ({ servers: [], excludePatterns: exclude, noCompressPatterns: [] }),
         backends,
-        catalog: new ToolCatalog(backends, logger, 0),
+        catalog: new ToolCatalog(backends, logger, { ttlMs: 0 }),
         cwd: dir,
       },
       {

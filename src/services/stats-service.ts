@@ -1,11 +1,12 @@
 import type { Logger } from 'pino';
 import type { BackendAccess } from '../mcp/backend-access.js';
-import type { ConnectionLifecycleState } from '../types/index.js';
+import type { ConnectionLifecycleState, ServerStatus } from '../types/index.js';
 import type { CompressionCache } from './compression-cache.js';
 import type { SessionManager } from './session-manager.js';
 import type { ConfigResult } from '../config/loader.js';
 import { matchesIgnorePattern, loadJSONServersCached } from '../config/loader.js';
-import { listAllTools } from '../mcp/tool-catalog.js';
+import { LIST_WAIT_MS, listAllTools } from '../mcp/tool-catalog.js';
+import { settledWithin } from '../utils/settled-within.js';
 
 type DetailLevel = 'summary' | 'full';
 
@@ -134,14 +135,15 @@ export class StatsService {
       throw new Error(`Server '${serverFilter}' is not configured or not initialized`);
     }
 
-    const serverStats: ServerToolStats[] = [];
-
-    for (const status of targetStatuses) {
+    const statsOf = async (status: ServerStatus): Promise<ServerToolStats> => {
       try {
-        const result = await this.clientManager.withClient(
-          status.name,
-          async ({ client }) => listAllTools(client)
+        const listing = this.clientManager.withClient(status.name, async ({ client }) =>
+          listAllTools(client)
         );
+        if (!(await settledWithin(listing, LIST_WAIT_MS))) {
+          throw new Error('it has not answered yet');
+        }
+        const result = await listing;
         const filtered = result.filter(
           (tool) => !matchesIgnorePattern(`${status.name}__${tool.name}`, excludePatterns)
         );
@@ -172,7 +174,7 @@ export class StatsService {
         const toolsUncompressed = Math.max(toolsTotal - toolsCompressed, 0);
         const estimatedTokensSaved = this.calculateTokensSaved(originalChars, compressedChars);
 
-        serverStats.push({
+        return {
           name: status.name,
           connected: true,
           state: 'ready',
@@ -184,12 +186,12 @@ export class StatsService {
           originalChars,
           compressedChars,
           estimatedTokensSaved,
-        });
+        };
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Unknown error';
         this.logger.warn({ server: status.name, error: message }, 'Failed to list tools for stats');
 
-        serverStats.push({
+        return {
           name: status.name,
           connected: false,
           state: this.clientManager.getServerStatuses()
@@ -203,9 +205,10 @@ export class StatsService {
           originalChars: 0,
           compressedChars: 0,
           estimatedTokensSaved: 0,
-        });
+        };
       }
-    }
+    };
+    const serverStats = await Promise.all(targetStatuses.map(statsOf));
 
     const aggregateTotalTools = serverStats.reduce((sum, s) => sum + s.toolsTotal, 0);
     const aggregateCompressed = serverStats.reduce((sum, s) => sum + s.toolsCompressed, 0);

@@ -186,6 +186,8 @@ Exact savings depend on the number of servers, their schema sizes, and which too
 - **Complete results:** Embedded files, images, links and structured content all reach the caller, as text or as a saved file where only text can be shown.
 - **Cancellation and progress:** Stopping a call stops it at the backend, and the backend's progress reports reach the client.
 - **Warm, replaceable connections:** Reuse backend processes while draining old generations without interrupting active calls.
+- **Independent servers:** One that is slow, down or hung is named and left out; the others answer as usual.
+- **Live tool lists:** Clients are told (`tools/list_changed`) when a server's tools or `servers.json` change, or when a slow server is ready.
 - **Authentication recovery:** Reconnect after configured authentication failures and retry only tools explicitly marked safe.
 - **Declarative call chains:** Run dependent MCP calls with JSON Pointer references and no arbitrary shell or JavaScript execution.
 - **Operational visibility:** Inspect live server state, connection age, active calls, retries, failures, and compression coverage.
@@ -388,6 +390,8 @@ Local servers inherit the proxy's environment by default. Set `inheritEnv` to `f
 | `search.learnFromUsage`       | `false`      | Record which result was used, to rank it higher next time          |
 | `model`                       | none         | Optional [local model](#-optional-local-model)                     |
 | `compressor`                  | none         | [OpenAI-compatible endpoint](#compressor-endpoint) for compression |
+
+A listing or search waits up to 10 seconds for a server that has not answered yet, then goes on without it and picks it up once it does. Give a server that needs longer to start its own `timeout`, and listings wait that long instead.
 
 `callTimeout` may also be set per server, and `mcp-cli call` and `mcp-cli script` take `--timeout SECONDS` for one command. Each progress report from the backend starts the limit again, so a long job that reports what it is doing is not cut off. When the limit passes, the client cancels, or an `mcp-cli` command is interrupted, the backend is told to stop. Clients have limits of their own, which this does not extend.
 

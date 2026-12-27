@@ -29,5 +29,7 @@ export interface BackendAccess {
    * Undefined, or absent, leaves the default to the caller.
    */
   getCallTimeout?(serverName: string): number | undefined;
+  /** This client's own `timeout` for a server, in seconds, when it set one. */
+  getConnectTimeout?(serverName: string): number | undefined;
   getServerStatuses(): ServerStatus[];
 }

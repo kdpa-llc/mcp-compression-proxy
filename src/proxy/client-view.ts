@@ -1,8 +1,9 @@
 import type { Logger } from 'pino';
 import { createConfigLoader, type ConfigResult } from '../config/loader.js';
 import type { BackendPool, ClientContext, PooledBackends } from '../mcp/backend-pool.js';
-import { ToolCatalog } from '../mcp/tool-catalog.js';
+import { LIST_WAIT_MS, ToolCatalog } from '../mcp/tool-catalog.js';
 import type { ModelRegistry } from '../models/model-registry.js';
+import { settledWithin } from '../utils/settled-within.js';
 import { lastGoodConfig, type ProxyView } from './view.js';
 
 export interface ClientViewOptions {
@@ -13,6 +14,13 @@ export interface ClientViewOptions {
   /** Read the config some other way; by default it comes from the client's directory and environment. */
   loadConfig?: () => ConfigResult;
 }
+
+/**
+ * How long tools listed earlier are served while their backend is asked again.
+ * Agents search every few turns, longer apart than a listing stays fresh, and
+ * would otherwise wait for every backend each time.
+ */
+const CATALOG_STALE_MS = 300_000;
 
 /**
  * A client's view over a backend pool: the configuration its own directory
@@ -28,7 +36,7 @@ export class ClientView implements ProxyView {
   private configError: string | undefined;
   private applied: ConfigResult;
   /** Settles once the backends have connected or failed to; never rejects. */
-  readonly ready: Promise<void>;
+  private connecting: Promise<void>;
 
   constructor(
     pool: BackendPool,
@@ -48,26 +56,40 @@ export class ClientView implements ProxyView {
     this.backends = pool.client(context, {
       authConfirmer: () => models.authConfirmer(this.config()?.model),
     });
-    this.catalog = new ToolCatalog(this.backends, logger, options.catalogTtlMs ?? 3000);
+    this.catalog = new ToolCatalog(this.backends, logger, {
+      ttlMs: options.catalogTtlMs,
+      staleMs: CATALOG_STALE_MS,
+    });
     this.applied = this.config();
-    this.ready = this.backends
-      .apply(this.applied)
-      .catch((error) => logger.error({ error }, 'Error during backend server initialization'))
-      .then(() => this.backends.watch(this.config, options.watchIntervalMs));
+    this.connecting = this.apply();
+    this.backends.watch(this.config, options.watchIntervalMs);
   }
 
   /**
-   * Settles once the backends are those of the config files as they are now.
-   * The watcher gets there within seconds; a command run right after an edit
-   * should not be answered from before it.
+   * Settles once the backends are those of the config files as they are now,
+   * connected or not: whoever needs one waits for that one. The watcher gets
+   * there within seconds; a command run right after an edit should not be
+   * answered from before it.
    */
   async current(): Promise<void> {
-    await this.ready;
     const config = this.config();
-    if (config === this.applied) return;
-    this.applied = config;
-    await this.backends
-      .apply(config)
+    if (config !== this.applied) {
+      this.applied = config;
+      this.connecting = this.apply();
+    }
+    // A failure is logged by apply(), and by whoever then lists the tools.
+    await this.backends.waitForCatalogReady().catch(() => undefined);
+  }
+
+  /** `current`, with the time backends usually need to connect. */
+  async connected(waitMs = LIST_WAIT_MS): Promise<void> {
+    await this.current();
+    await settledWithin(this.connecting, waitMs);
+  }
+
+  private apply(): Promise<void> {
+    return this.backends
+      .apply(this.applied)
       .catch((error) => this.logger.error({ error }, 'Failed to apply backend server configuration'));
   }
 

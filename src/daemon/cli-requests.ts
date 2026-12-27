@@ -3,7 +3,7 @@ import { DEFAULT_PAYLOAD_THRESHOLD } from '../cli/payload-interceptor.js';
 import { matchesIgnorePattern } from '../config/loader.js';
 import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
 import { CallCancelledError } from '../mcp/client-manager.js';
-import { unavailableServers, type UnavailableServer } from '../mcp/server-health.js';
+import type { UnavailableServer } from '../mcp/tool-catalog.js';
 import { VOLATILE_ENV, type BackendPool, type ClientContext } from '../mcp/backend-pool.js';
 import { callToolWithAuthRecovery, type CallOptions } from '../mcp/tool-call-executor.js';
 import type { LocalModel } from '../models/local-model.js';
@@ -219,7 +219,7 @@ export class CliRequests {
     }
 
     const cli = this.options.views.get(request.context ?? this.options.fallbackContext);
-    await cli.view.current();
+    await (status ? cli.view.connected() : cli.view.current());
     if (status) {
       // The servers of the shell that asked; the whole pool is in `backends`.
       const servers = cli.view.backends.getServerStatuses();
@@ -454,7 +454,7 @@ export class CliRequests {
   }
 
   private unavailable(cli: CliView): { unavailable?: UnavailableServer[] } {
-    const unavailable = unavailableServers(cli.view.backends.getServerStatuses());
+    const unavailable = cli.view.catalog.unavailable();
     return unavailable.length > 0 ? { unavailable } : {};
   }
 
