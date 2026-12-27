@@ -42,6 +42,7 @@ import {
   mayStartDaemon,
   tailLines,
   unknownCommand,
+  commandHelp,
 } from '../../src/cli/commands.js';
 import { loadJSONServers } from '../../src/config/loader.js';
 
@@ -155,6 +156,24 @@ describe('CLI commands', () => {
       "Unknown command: serach. Did you mean 'search'? `mcp-cli help` lists them all."
     );
     expect(unknownCommand('xyz', usage)).toBe('Unknown command: xyz. `mcp-cli help` lists them all.');
+  });
+
+  it('picks the lines about one command out of the help', () => {
+    const usage = [
+      'Usage:',
+      '  mcp-cli daemon start   Start it',
+      '  mcp-cli call <x>       Run it',
+      '                         with JSON',
+      '  mcp-cli daemon stop    Stop it',
+      '',
+      'Options:',
+    ].join('\n');
+    expect(commandHelp('daemon', usage)).toBe(
+      'Usage:\n  mcp-cli daemon start   Start it\n  mcp-cli daemon stop    Stop it'
+    );
+    expect(commandHelp('call', usage)).toBe('Usage:\n  mcp-cli call <x>       Run it\n                         with JSON');
+    expect(commandHelp('nope', usage)).toBeUndefined();
+    expect(commandHelp(undefined, usage)).toBeUndefined();
   });
 
   // ── option parsing ──────────────────────────────────────────────────────────
@@ -308,9 +327,26 @@ describe('CLI commands', () => {
       expect(output).toContain('read_file');
     });
 
-    it('exits with 1 when serverTool has no slash', async () => {
-      await expect(handleInfo(SOCKET, 'notool')).rejects.toThrow('process.exit(1)');
-      expect(exitCode).toBe(1);
+    it('lists the tools of a server given without a tool', async () => {
+      mockSendRequest.mockResolvedValue({
+        id: '1',
+        result: { tools: [{ tool: 'read_file', server: 'fs', description: 'Read' }], count: 1 },
+      });
+
+      await handleInfo(SOCKET, 'fs');
+
+      expect(mockSendRequest).toHaveBeenCalledWith(SOCKET, 'tools', { server: 'fs' });
+      expect(stdoutLines.join('\n')).toContain('fs/read_file');
+    });
+
+    it('shows only that server, also when an older daemon answers with all of them', async () => {
+      const tools = ['fs', 'git'].map((server) => ({ tool: 'read', server, description: 'Read' }));
+      mockSendRequest.mockResolvedValue({ id: '1', result: { tools, count: 2 } });
+
+      await handleInfo(SOCKET, 'git');
+      expect(stdoutLines.join('\n')).toMatch(/^git\/read .*\n\n\(1 tool from 1 server\)$/);
+      await handleTools(SOCKET, 'nope');
+      expect(stdoutLines.at(-1)).toBe('No tools found.');
     });
 
     it('exits with 1 on error response', async () => {
@@ -722,7 +758,7 @@ describe('CLI commands', () => {
     it('exits with 1 for invalid JSON payload', async () => {
       await expect(handleCall(SOCKET, 'fs/read_file', 'not-json')).rejects.toThrow('process.exit(1)');
       expect(exitCode).toBe(1);
-      expect(stderrLines.some(l => l.includes('Invalid JSON'))).toBe(true);
+      expect(stderrLines).toEqual([expect.stringMatching(/Invalid JSON payload\. Unexpected token.*single quotes/)]);
     });
 
     it.each(['"a string"', '[]', '0'])('exits with 1 for a non-object JSON payload: %s', async (payload) => {
@@ -1076,8 +1112,24 @@ describe('CLI commands', () => {
       expect(stdoutLines.at(-1)).toContain('All checks passed');
     });
 
+    it.each([
+      [[], 'No servers in it yet. Add one under "mcpServers"'],
+      [[{ name: 'off', command: 'node', enabled: false }], 'All servers are disabled.'],
+    ])('does not call a configuration without servers to run healthy', async (servers, said) => {
+      mockLoadConfig.mockReturnValue({ servers, excludePatterns: [], noCompressPatterns: [] });
+
+      await expect(handleDoctor(SOCKET)).rejects.toThrow('process.exit(1)');
+
+      expect(stdoutLines.join('\n')).toContain(said);
+      expect(mockSendRequest).not.toHaveBeenCalled();
+    });
+
     it('tells a server that is still starting from one that is down', async () => {
-      mockLoadConfig.mockReturnValue({ servers: [], excludePatterns: [], noCompressPatterns: [] });
+      mockLoadConfig.mockReturnValue({
+        servers: [{ name: 'slow', command: 'node' }],
+        excludePatterns: [],
+        noCompressPatterns: [],
+      });
       const servers = [
         { name: 'slow', connected: false, state: 'starting' },
         { name: 'idle', connected: false, state: 'closed' },

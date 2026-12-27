@@ -233,6 +233,7 @@ flowchart TD
 | `mcp-cli daemon status`                              | Show daemon and connection lifecycle state         |
 | `mcp-cli daemon logs [-n N] [-f]`                    | Read or follow daemon logs                         |
 | `mcp-cli daemon restart`                             | Restart the local daemon                           |
+| `mcp-cli help [command]`                             | All commands, or one of them                       |
 
 Pass call JSON on stdin when shell quoting becomes awkward:
 

@@ -91,18 +91,31 @@ export function mayStartDaemon(): boolean {
   }
 }
 
+/** What the parser found, and the usual reason: a shell that took the quotes away. */
+function jsonMistake(error: unknown): string {
+  return `${(error as SyntaxError).message}. Put the JSON in single quotes, or send it on stdin.`;
+}
+
 function count(number: number, what: string): string {
   return `${number} ${what}${number === 1 ? '' : 's'}`;
 }
 
 /** Said instead of "nothing found" to someone who has yet to add a server. */
-const NO_SERVERS = 'No MCP servers are configured here. `mcp-cli doctor` says which file to create.';
+const NO_SERVERS = 'No MCP servers are configured here. `mcp-cli doctor` says where to add one.';
 
 /** What is wrong with a command the help does not name; undefined for one it does. */
 export function unknownCommand(command: string, usage: string): string | undefined {
   const commands = new Set([...usage.matchAll(/^ *mcp-cli ([a-z-]+)/gm)].map(([, name]) => name));
   if (commands.has(command)) return undefined;
   return `Unknown command: ${command}.${didYouMean(command, [...commands])} \`mcp-cli help\` lists them all.`;
+}
+
+/** The lines of the help about one command; undefined when it names no such command. */
+export function commandHelp(command: string | undefined, usage: string): string | undefined {
+  if (!command) return undefined;
+  const entries = usage.split(/\n(?= *mcp-cli )|\n\n/);
+  const about = entries.filter((entry) => /^ *mcp-cli ([a-z-]+)/.exec(entry)?.[1] === command);
+  return about.length > 0 ? ['Usage:', ...about].join('\n') : undefined;
 }
 
 /**
@@ -118,20 +131,21 @@ export async function handleTools(socketPath: string, server?: string): Promise<
 
   const result = response.result as {
     tools: ToolEntry[];
-    count: number;
     servers?: number;
     unavailable?: UnavailableServer[];
   };
   warnUnavailable(result.unavailable);
-  if (result.count === 0) {
+  // A daemon started by an earlier version lists all of them regardless.
+  const tools = result.tools.filter((tool) => server === undefined || tool.server === server);
+  if (tools.length === 0) {
     console.log(result.servers === 0 ? NO_SERVERS : 'No tools found.');
     return;
   }
-  console.log(formatToolList(result.tools));
+  console.log(formatToolList(tools));
 
   // Summary line
-  const serverCount = new Set(result.tools.map((t) => t.server)).size;
-  console.log(`\n(${count(result.count, 'tool')} from ${count(serverCount, 'server')})`);
+  const serverCount = new Set(tools.map((t) => t.server)).size;
+  console.log(`\n(${count(tools.length, 'tool')} from ${count(serverCount, 'server')})`);
 }
 
 /**
@@ -214,14 +228,12 @@ export async function handleSearchQuality(socketPath: string): Promise<void> {
 }
 
 /**
- * mcp-cli info <server>/<tool> — get full schema for a single tool
+ * mcp-cli info <server>/<tool> — get full schema for a single tool. With only
+ * a server, list its tools: that is what names the one to ask about.
  */
 export async function handleInfo(socketPath: string, serverTool: string): Promise<void> {
   const slashIndex = serverTool.indexOf('/');
-  if (slashIndex === -1) {
-    console.error('Usage: mcp-cli info <server>/<tool>');
-    process.exit(1);
-  }
+  if (slashIndex === -1) return handleTools(socketPath, serverTool);
 
   const server = serverTool.slice(0, slashIndex);
   const tool = serverTool.slice(slashIndex + 1);
@@ -300,8 +312,8 @@ export async function handleCall(
   if (jsonPayload) {
     try {
       args = JSON.parse(jsonPayload);
-    } catch {
-      console.error('Error: Invalid JSON payload');
+    } catch (error) {
+      console.error(`Error: Invalid JSON payload. ${jsonMistake(error)}`);
       process.exit(1);
     }
   }
@@ -549,8 +561,8 @@ export async function handleScript(
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonPayload);
-  } catch {
-    console.error('Error: Invalid JSON script');
+  } catch (error) {
+    console.error(`Error: Invalid JSON script. ${jsonMistake(error)}`);
     process.exit(1);
   }
 
@@ -658,6 +670,11 @@ export async function handleDoctor(socketPath: string): Promise<void> {
     console.log(`    noCompressTools: ${config.noCompressPatterns.join(', ')}`);
   }
   for (const warning of warnings) console.log(`  ! ${warning}`);
+  if (configuredServers.length === 0) {
+    console.log(`  ✗ ${disabled ? 'All servers are disabled.' : 'No servers in it yet. Add one under "mcpServers", for example:'}`);
+    if (!disabled) console.log(`      ${EXAMPLE_CONFIG}`);
+    process.exit(1);
+  }
 
   console.log('\nBackends');
 

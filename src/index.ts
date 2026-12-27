@@ -11,6 +11,7 @@ import { PayloadStore } from './cli/payload-interceptor.js';
 import { applyRuntimeFlags, getDaemonRuntimePaths } from './cli/runtime-paths.js';
 import { isManagedRouterConfigured } from './cli/runtime-mode.js';
 import { ModelRegistry } from './models/model-registry.js';
+import { answerInsteadOfStarting, unknownOptions } from './proxy/command-line.js';
 import { refuseOwnProxy } from './proxy/own-backend.js';
 import { ProxySession } from './proxy/session.js';
 import { ClientView } from './proxy/client-view.js';
@@ -225,7 +226,17 @@ async function runLocal(): Promise<void> {
 }
 
 async function main() {
+  const answer = answerInsteadOfStarting(remainingArgs);
+  if (answer) {
+    console.log(answer);
+    return;
+  }
   logger.info('Starting MCP Compression Proxy Server');
+  const unknown = unknownOptions(remainingArgs);
+  if (unknown.length > 0) logger.warn({ options: unknown }, 'Ignoring unknown options; see --help');
+  if (process.stdin.isTTY) {
+    logger.info('Waiting for an MCP client on stdin. This program is started by one; see --help');
+  }
   if (!remainingArgs.includes('--clear-cache') && (await refuseOwnProxy(process.stdin, process.stdout))) {
     logger.error('Not started: servers.json lists the proxy itself');
     process.exit(0);

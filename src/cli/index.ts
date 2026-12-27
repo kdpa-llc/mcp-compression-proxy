@@ -20,9 +20,12 @@ import {
   getDaemonRuntimePaths,
   type DaemonRuntimePaths,
 } from './runtime-paths.js';
+import { asksForHelp, asksForVersion } from '../proxy/command-line.js';
+import { VERSION } from '../version.js';
 import {
   handleTools,
   unknownCommand,
+  commandHelp,
   handleSearch,
   handleSearchQuality,
   takeLimit,
@@ -85,7 +88,8 @@ Usage:
   mcp-cli daemon restart               Restart the daemon
   mcp-cli daemon status                Show daemon status
   mcp-cli daemon logs [-n N] [-f]      Show daemon logs (default: last 50)
-  mcp-cli help                         Show this help
+  mcp-cli help [command]               Show this help, or that of one command
+  mcp-cli version                      Show the version
 
 Options:
   --config <path>      Path to user servers.json (env: MCP_PROXY_CONFIG)
@@ -349,8 +353,16 @@ async function main(): Promise<void> {
 
   const command = filteredArgs[0];
 
-  if (!command || command === 'help' || command === '--help' || command === '-h') {
-    console.log(USAGE);
+  if (!command || command === 'help' || asksForHelp(command)) {
+    console.log(commandHelp(filteredArgs[1], USAGE) ?? USAGE);
+    return;
+  }
+  if (command === 'version' || asksForVersion(command)) {
+    console.log(VERSION);
+    return;
+  }
+  if (asksForHelp(filteredArgs[1])) {
+    console.log(commandHelp(command, USAGE) ?? USAGE);
     return;
   }
 
