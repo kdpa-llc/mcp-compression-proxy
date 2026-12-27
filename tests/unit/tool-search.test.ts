@@ -64,6 +64,32 @@ describe('Bm25Index', () => {
     expect(new Bm25Index([{ id: 'a', name: 'a', text: 'b' }]).search('the of')).toEqual([]);
     expect(new Bm25Index([{ id: 'a', name: 'a', text: 'b' }]).size).toBe(1);
   });
+
+  it('is reused while nothing differs, and updated to exactly what a new one would be', () => {
+    const documents = Array.from({ length: 30 }, (_, i) => ({
+      id: `s/tool_${i}`,
+      name: `read file ${i % 7}`,
+      text: `reads ${i % 5} files from a directory ${i}`,
+    }));
+    const index = new Bm25Index(documents);
+    expect(index.update(documents.map((document) => ({ ...document })))).toBe(index);
+
+    const changes = [
+      documents.slice(1),
+      [...documents].reverse(),
+      documents.map((document, i) => (i === 3 ? { ...document, text: 'deletes a directory' } : document)),
+      documents.map((document, i) => (i === 3 ? { ...document, name: 'delete' } : document)),
+      [...documents, { id: 's/new', name: 'read', text: 'directory' }],
+      [],
+    ];
+    for (const changed of changes) {
+      const updated = index.update(changed);
+      expect(updated).not.toBe(index);
+      for (const query of ['read files', 'directory 3', 'delete']) {
+        expect(updated.search(query)).toEqual(new Bm25Index(changed).search(query));
+      }
+    }
+  });
 });
 
 describe('ToolSearch', () => {

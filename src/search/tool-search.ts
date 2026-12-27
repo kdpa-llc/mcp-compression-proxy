@@ -1,5 +1,5 @@
 import type { CatalogTool } from '../mcp/tool-catalog.js';
-import { Bm25Index } from './bm25.js';
+import { alphabetical, Bm25Index } from './bm25.js';
 import { splitWords } from './text.js';
 import { toolKey, type UsageLog } from './usage-log.js';
 
@@ -57,6 +57,11 @@ function normalise(text: string): string {
  * candidates and reorder them.
  */
 export class ToolSearch {
+  /** Kept from one search to the next: a catalog rarely changes in between. */
+  private index = new Bm25Index([]);
+  /** Tool names as a query is compared with them, by tool key. */
+  private names = new Map<string, { name: string; full: string }>();
+
   constructor(
     private readonly catalog: { list(): Promise<CatalogTool[]> },
     private readonly compression: {
@@ -86,16 +91,9 @@ export class ToolSearch {
       fused.set(key, (fused.get(key) ?? 0) + weight / (RRF_K + rank));
     };
 
-    const index = new Bm25Index(
-      tools.map((tool) => ({
-        id: toolKey(tool.serverName, tool.toolName),
-        name: `${tool.serverName} ${tool.toolName} ${tool.title ?? ''}`,
-        text: `${tool.description ?? ''} ${
-          this.compression.getCompressedDescription(tool.serverName, tool.toolName, tool.description) ?? ''
-        }`,
-      }))
-    );
-    index.search(query).forEach((hit, rank) => add(hit.id, WEIGHTS.lexical, rank + 1));
+    this.reindex(tools);
+    this.index.search(query).forEach((hit, rank) => add(hit.id, WEIGHTS.lexical, rank + 1));
+    const names = this.names;
 
     const semantic = await this.options.semantic?.score(query, tools).catch(() => undefined);
     if (semantic && semantic.size > 0) {
@@ -119,9 +117,7 @@ export class ToolSearch {
     // the descriptions say. Substring matches keep the old search's recall.
     const needle = normalise(query);
     if (needle) {
-      for (const [key, tool] of byKey) {
-        const name = normalise(tool.toolName);
-        const full = normalise(`${tool.serverName} ${tool.toolName}`);
+      for (const [key, { name, full }] of names) {
         if (name === needle || full === needle) {
           add(key, 10, 0);
         } else if (full.includes(needle)) {
@@ -132,7 +128,7 @@ export class ToolSearch {
 
     const ranked = [...fused]
       .filter(([key]) => byKey.has(key))
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+      .sort((a, b) => b[1] - a[1] || alphabetical(a[0], b[0]));
 
     const hits = ranked.slice(0, Math.max(1, limit)).map(([key, score]) => {
       const tool = byKey.get(key) as CatalogTool;
@@ -156,5 +152,26 @@ export class ToolSearch {
     }
 
     return { hits, total: ranked.length, signals };
+  }
+
+  /** Bring the index in line with these tools and their descriptions. */
+  private reindex(tools: CatalogTool[]): void {
+    const index = this.index.update(
+      tools.map((tool) => ({
+        id: toolKey(tool.serverName, tool.toolName),
+        name: `${tool.serverName} ${tool.toolName} ${tool.title ?? ''}`,
+        text: `${tool.description ?? ''} ${
+          this.compression.getCompressedDescription(tool.serverName, tool.toolName, tool.description) ?? ''
+        }`,
+      }))
+    );
+    if (index === this.index) return;
+    this.index = index;
+    this.names = new Map(
+      tools.map(({ serverName, toolName }) => [
+        toolKey(serverName, toolName),
+        { name: normalise(toolName), full: normalise(`${serverName} ${toolName}`) },
+      ])
+    );
   }
 }
