@@ -179,6 +179,37 @@ describe('runCallScript', () => {
     expect(execute).toHaveBeenLastCalledWith('s', 'use', { id: 7, text: 'Found 1' });
   });
 
+  it('goes on after any kind of failed step only when the step says so', async () => {
+    const execute = jest.fn(async (_s: string, tool: string, _args: Record<string, unknown>) => {
+      if (tool === 'throws') throw new Error('refused');
+      return { output: tool, isError: tool === 'fails' };
+    });
+    const failures = [
+      { id: 'reference', server: 's', tool: 'echo', arguments: { $ref: 'none' } },
+      { id: 'thrown', server: 's', tool: 'throws' },
+      { id: 'returned', server: 's', tool: 'fails' },
+    ];
+    const last = {
+      id: 'last',
+      server: 's',
+      tool: 'echo',
+      arguments: { seen: { $ref: 'thrown' }, kept: { $ref: 'returned' } },
+    };
+    const run = await runCallScript(
+      [...failures.map((step) => ({ ...step, continueOnError: true })), last],
+      execute,
+      new PayloadStore()
+    );
+    expect(run.stoppedAt).toBeUndefined();
+    expect(run.steps.map(({ isError }) => isError)).toEqual([true, true, true, false]);
+    expect(execute).toHaveBeenLastCalledWith('s', 'echo', { seen: 'refused', kept: 'fails' });
+
+    for (const step of failures) {
+      const stopped = await runCallScript([step, { ...last, arguments: {} }], execute, new PayloadStore());
+      expect(stopped).toMatchObject({ stoppedAt: step.id, steps: [{ isError: true }] });
+    }
+  });
+
   it('stops when cancelled, whatever continueOnError says', async () => {
     const steps = ['a', 'b'].map((id) => ({ id, server: 's', tool: 't', continueOnError: true }));
     const controller = new AbortController();

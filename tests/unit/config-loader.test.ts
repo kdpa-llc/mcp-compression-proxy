@@ -258,6 +258,28 @@ describe('Config Loader', () => {
       expect(() => loadJSONServers()).toThrow('Invalid server configuration');
     });
 
+    it('names the settings that deviate from the default', async () => {
+      const lines: string[] = [];
+      const config = {
+        mcpServers: [{ name: 'x', command: 'node' }],
+        authErrorPatterns: ['login page', 'expired'],
+        authRetryTools: ['Search'],
+        compressionFallbackBehavior: 'blank',
+        inheritEnv: ['PATH'],
+      };
+      writeFileSync(join(testDir, 'servers.json'), JSON.stringify(config));
+      const { loadJSONServers } = await importLoader();
+      loadJSONServers({ log: (line: string) => lines.push(line) });
+      expect(lines).toEqual(
+        expect.arrayContaining([
+          '[Config] Authentication error patterns configured: 2',
+          '[Config] Authentication retry-safe tools configured: 1',
+          '[Config] Compression fallback behavior: blank',
+          '[Config] Environment inheritance: allowlist (PATH)',
+        ])
+      );
+    });
+
     it('says what it found without repeating secrets', async () => {
       const lines: string[] = [];
       const failure = async (config: unknown): Promise<string> => {

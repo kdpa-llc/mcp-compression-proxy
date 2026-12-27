@@ -12,6 +12,7 @@ import {
   rmSync,
   unlinkSync,
   statSync,
+  symlinkSync,
   utimesSync,
 } from 'fs';
 import { dirname, join } from 'path';
@@ -277,6 +278,25 @@ describe('PayloadInterceptor', () => {
 
       expect(paths.map((path) => existsSync(path))).toEqual([false, true, true]);
       expect(store.read(payload.id).content).toBe('kept payload');
+      store.destroy();
+    });
+
+    it('tells letter case apart in a search only when asked to', () => {
+      const store = new PayloadStore();
+      const { id } = store.capture('Needle needle', 1).reference!;
+      expect(store.find(id, 'needle').matches).toHaveLength(2);
+      expect(store.find(id, 'needle', { caseSensitive: true }).matches).toHaveLength(1);
+      store.destroy();
+    });
+
+    it('makes room for media while another process removes some', () => {
+      const store = new PayloadStore({ maxEntries: 1 });
+      const save = (text: string) =>
+        store.saveMedia(Buffer.from(text).toString('base64'), 'image/png').path;
+      const first = save('one');
+      // Listed, but gone by the time it is looked at.
+      symlinkSync(join(dirname(first), 'removed'), join(dirname(first), 'mcp_media_removed.png'));
+      expect(existsSync(save('two'))).toBe(true);
       store.destroy();
     });
 

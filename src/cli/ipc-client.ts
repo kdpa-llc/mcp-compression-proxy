@@ -50,11 +50,9 @@ export async function sendRequest(
       timeoutMs === NO_TIMEOUT
         ? undefined
         : setTimeout(() => {
-            if (!settled) {
-              settled = true;
-              socket.destroy();
-              reject(new Error(`Request timed out after ${timeoutMs}ms`));
-            }
+            settled = true;
+            socket.destroy();
+            reject(new Error(`Request timed out after ${timeoutMs}ms`));
           }, timeoutMs);
 
     socket.on('connect', () => {

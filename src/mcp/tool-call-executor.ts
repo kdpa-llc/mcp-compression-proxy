@@ -1,6 +1,7 @@
 import {
   CallToolResultSchema,
   ErrorCode,
+  McpError,
   type CallToolResult,
   type Progress,
 } from '@modelcontextprotocol/sdk/types.js';
@@ -146,8 +147,8 @@ function callTimeoutMs(manager: CallBackends, serverName: string, options: CallO
  * error carries the limit set here.
  */
 function describeTimeout(error: unknown, serverName: string, toolName: string, timeoutMs: number): unknown {
-  const { code, data } = (error ?? {}) as { code?: unknown; data?: { timeout?: unknown } };
-  if (code !== ErrorCode.RequestTimeout || data?.timeout !== timeoutMs) return error;
+  if (!(error instanceof McpError) || error.code !== ErrorCode.RequestTimeout) return error;
+  if ((error.data as { timeout?: unknown } | undefined)?.timeout !== timeoutMs) return error;
   return new Error(
     `Tool '${serverName}__${toolName}' sent no result or progress for ${timeoutMs / 1000}s and was cancelled. ` +
       'It may still have taken effect. Raise callTimeout in servers.json if it needs longer.',

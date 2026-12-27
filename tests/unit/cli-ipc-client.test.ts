@@ -119,6 +119,14 @@ describe('IPC Client', () => {
       );
     });
 
+    it('rejects an answer that is not JSON', async () => {
+      server = net.createServer((socket) => {
+        socket.once('data', () => socket.write('oops\n'));
+      });
+      await new Promise<void>((resolve) => server!.listen(socketPath, () => resolve()));
+      await expect(sendRequest(socketPath, 'tools')).rejects.toThrow('Invalid response from daemon');
+    });
+
     it('should timeout on slow responses', async () => {
       // Server that never responds
       server = net.createServer((socket) => {

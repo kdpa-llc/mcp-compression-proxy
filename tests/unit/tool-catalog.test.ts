@@ -495,6 +495,21 @@ describe('ToolCatalog with slow, failing and changing backends', () => {
     expect(seen).toHaveLength(1);
   });
 
+  it('looks for a tool again when the configuration changed meanwhile', async () => {
+    let answer!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    const { catalog, fakes } = setup({ a: { hold } });
+    const found = catalog.find('a', 'a_tool');
+    await jest.advanceTimersByTimeAsync(0);
+    catalog.invalidate();
+    answer();
+    await jest.advanceTimersByTimeAsync(0);
+    expect((await found)?.toolName).toBe('a_tool');
+    expect(fakes.a.listed).toBe(2);
+  });
+
   it('asks again when the tools changed while they were being listed', async () => {
     let answer!: () => void;
     const { names, signal, listen, fakes, catalog } = setup({ a: {} });
