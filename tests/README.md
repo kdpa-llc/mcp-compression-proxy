@@ -36,10 +36,11 @@ tests/
 │   ├── growing-server.js      # Gains a tool per call, and announces it
 │   ├── stubborn-server.js     # Does not stop when its input ends
 │   ├── multi-tool-server.js   # N tools; paginates, carries annotations, echoes JSON, answers late
+│   ├── fake-router.js         # A tool router for benchmarks/discovery
 │   └── fake-model-bridge.js   # Stand-in for python/needle_bridge.py
 ├── fixtures/
-│   └── search-catalog.ts   # 43 tools and 30 labelled queries for search quality
-├── unit/                   # Unit tests for individual modules (53 files)
+│   └── search-catalog.ts   # benchmarks/discovery/catalog.json, for the search tests
+├── unit/                   # Unit tests for individual modules (54 files)
 │   ├── auth-confirmer.test.ts             # Model second opinion on auth errors
 │   ├── call-script.test.ts
 │   ├── call-suggester.test.ts             # Proposals and the --run gates
@@ -55,6 +56,7 @@ tests/
 │   ├── config-loader.test.ts
 │   ├── config-schema.test.ts              # Validates servers.json.example too
 │   ├── description-rewrite.test.ts        # describe next/review/apply, parameter rewrites
+│   ├── discovery-benchmark.test.ts        # The frozen catalog, its measures, outside routers
 │   ├── env-expansion.test.ts              # ${VAR}, ${VAR:-default}, $${VAR}
 │   ├── env-inheritance.test.ts            # What backend servers inherit
 │   ├── file-exchange.test.ts

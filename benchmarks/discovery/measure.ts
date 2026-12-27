@@ -43,6 +43,8 @@ export interface DiscoveryCatalog {
 export interface Mode {
   name: string;
   search: Pick<ToolSearch, 'search'>;
+  /** Lists tools in no order and with their schemas, so there is nothing to put first or open. */
+  unranked?: true;
   /** Throws when a part of the mode did not answer, which would otherwise pass for a poorer ranking. */
   assertAnswered?(): void;
 }
@@ -55,7 +57,7 @@ export interface Share {
 export interface ModeReport {
   mode: string;
   /** Requests for one tool that put it first. */
-  first: Share;
+  first?: Share;
   /** Needed tools that are in the shortlist. */
   tools: Share;
   /** Needed arguments and result fields that can be read once a listed tool is opened. */
@@ -69,14 +71,16 @@ export interface ModeReport {
   shortlist: number;
   /** Bytes a client reads per request. */
   bytes: {
-    /** The names and short descriptions, then the schema of each needed tool among them. */
-    onDemand: number;
+    /** The names and short descriptions, then the schemas of each needed tool among them. */
+    onDemand?: number;
     /** The whole contract of every tool in the shortlist. */
     contracts: number;
   };
   ms: { median: number; p95: number };
   /** Every needed tool that was not in the shortlist. */
   missed: Array<{ query: string; tool: string }>;
+  /** Every request no tool can serve that was given tools all the same. */
+  notRejected: string[];
 }
 
 const bytes = (text: string) => Buffer.byteLength(text, 'utf-8');
@@ -87,7 +91,7 @@ export function catalogTools(catalog: DiscoveryCatalog): CatalogTool[] {
     toolName: name,
     description,
     inputSchema: inputSchema as CatalogTool['inputSchema'],
-    outputSchema: outputSchema as CatalogTool['inputSchema'],
+    outputSchema: outputSchema as CatalogTool['outputSchema'],
   }));
 }
 
@@ -112,6 +116,7 @@ export function listEverything(catalog: DiscoveryCatalog): Mode {
   const hits = catalog.tools.map(({ server, name, description }) => ({ server, tool: name, description, score: 0 }));
   return {
     name: 'Every tool listed',
+    unranked: true,
     search: { search: async () => ({ hits, total: hits.length, signals: [] }) },
   };
 }
@@ -157,7 +162,7 @@ export async function measure(
   const proxy = new MetaTools({
     catalog: {
       list: async () => tools,
-      find: async (server, tool) => tools.find((t) => t.serverName === server && t.toolName === tool),
+      find: async (server: string, tool: string) => tools.find((t) => t.serverName === server && t.toolName === tool),
     },
     search: mode.search as ToolSearch,
     compression: { getCompressedDescription: () => undefined },
@@ -176,17 +181,19 @@ export async function measure(
   };
   const report: ModeReport = {
     mode: mode.name,
-    first: share(),
     tools: share(),
     inputs: share(),
     outputs: share(),
     rejected: share(),
     wronglyRejected: share(),
     shortlist: 0,
-    bytes: { onDemand: 0, contracts: 0 },
+    bytes: { contracts: 0 },
     ms: { median: 0, p95: 0 },
     missed: [],
+    notRejected: [],
   };
+  const first = share();
+  let shown = 0;
 
   for (const { query, needs } of catalog.requests) {
     const listed = await read(META_TOOLS.searchTools, { query, limit });
@@ -194,10 +201,11 @@ export async function measure(
       ({ server, tool }) => `${server}/${tool}`
     );
     report.shortlist += shortlist.length;
-    report.bytes.onDemand += bytes(listed.text);
+    shown += bytes(listed.text);
     report.bytes.contracts += bytes(JSON.stringify(shortlist.map((key) => contracts.get(key))));
     count(needs.length === 0 ? report.rejected : report.wronglyRejected, shortlist.length === 0);
-    if (needs.length === 1) count(report.first, shortlist[0] === needs[0].tool);
+    if (needs.length === 0 && shortlist.length > 0) report.notRejected.push(query);
+    if (needs.length === 1) count(first, shortlist[0] === needs[0].tool);
 
     for (const { tool, inputs, outputs } of needs) {
       const found = shortlist.includes(tool);
@@ -205,14 +213,17 @@ export async function measure(
       if (!found) report.missed.push({ query, tool });
       const [server, name] = tool.split('/');
       const opened = found ? await read(META_TOOLS.getTool, { server, tool: name }) : undefined;
-      if (opened) report.bytes.onDemand += bytes(opened.text);
+      if (opened) shown += bytes(opened.text);
       for (const path of inputs) count(report.inputs, declares(opened?.value.inputSchema, path));
       for (const path of outputs) count(report.outputs, declares(opened?.value.outputSchema, path));
     }
   }
   const asked = catalog.requests.length;
-  report.shortlist /= asked;
-  report.bytes.onDemand = Math.round(report.bytes.onDemand / asked);
+  report.shortlist = Math.round((report.shortlist / asked) * 100) / 100;
+  if (!mode.unranked) {
+    report.first = first;
+    report.bytes.onDemand = Math.round(shown / asked);
+  }
   report.bytes.contracts = Math.round(report.bytes.contracts / asked);
 
   // Timed apart from the above, which has already warmed every index.
@@ -224,14 +235,15 @@ export async function measure(
       times.push(performance.now() - start);
     }
   }
-  report.ms = { median: percentile(times, 0.5), p95: percentile(times, 0.95) };
+  const ms = (p: number) => Math.round(percentile(times, p) * 1000) / 1000;
+  report.ms = { median: ms(0.5), p95: ms(0.95) };
   mode.assertAnswered?.();
   return report;
 }
 
 /** The reports as a Markdown table. */
 export function table(reports: ModeReport[]): string {
-  const of = ({ hit, of: all }: Share) => `${hit} / ${all}`;
+  const of = (share?: Share) => (share ? `${share.hit} / ${share.of}` : '–');
   const rows = reports.map((r) => [
     r.mode,
     of(r.first),
@@ -241,7 +253,7 @@ export function table(reports: ModeReport[]): string {
     of(r.rejected),
     of(r.wronglyRejected),
     r.shortlist.toFixed(1),
-    String(r.bytes.onDemand),
+    String(r.bytes.onDemand ?? '–'),
     String(r.bytes.contracts),
     r.ms.median.toFixed(2),
     r.ms.p95.toFixed(2),

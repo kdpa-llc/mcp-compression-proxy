@@ -37,6 +37,7 @@ npm test               # full suite (builds first via pretest)
 npm run test:unit      # unit only
 npm run test:coverage  # global coverage floors
 npm run test:coverage:patch -- --base origin/main --head HEAD # exact committed patch gate
+npm run bench:discovery # compare ways of finding a tool, on a frozen catalog
 npm run lint           # eslint, must be 0 problems
 npm run typecheck      # tsc --noEmit
 npm run sync-version   # align src/version.ts with package.json
@@ -50,7 +51,7 @@ missing build fails them with `MODULE_NOT_FOUND`.
 
 | Location | Covers |
 |---|---|
-| `tests/unit/` | modules in isolation, 53 suites |
+| `tests/unit/` | modules in isolation, 54 suites |
 | `tests/integration/` | spawns the built binaries over stdio |
 | `tests/e2e/` | full workflows against mocked clients |
 | `tests/e2e-real/` | real Ollama, and real Needle when `NEEDLE_PYTHON` is set; excluded from the default run |
@@ -84,9 +85,13 @@ only gate on an action. `suggest --run` also requires `readOnlyHint`,
 grounded arguments and a single call. Tests use
 `tests/__mocks__/fake-model-bridge.js`, never real weights.
 
-**Measure ranking changes, do not guess.** `tests/fixtures/search-catalog.ts`
-holds labelled queries; `tool-search.test.ts` pins floors for lexical search
-and `e2e-real/needle-model.test.ts` logs the numbers with the model. Two
+**Measure ranking changes, do not guess.** `benchmarks/discovery/catalog.json`
+holds labelled requests; `npm run bench:discovery` measures every mode on them,
+`tool-search.test.ts` and `discovery-benchmark.test.ts` pin floors for lexical
+search and `e2e-real/needle-model.test.ts` logs the numbers with the model. The
+catalog is frozen: a test holds it to its hash, and `results.json` keeps the
+misses as well as the hits. After a ranking change, run it with
+`--json benchmarks/discovery/results.json` and update its README. Two
 tuning mistakes it caught: equal-weight fusion with Needle cost top-one
 accuracy, and centering embeddings on the mean of a two-item list inverts
 their scores (so `centerFor` needs at least 8 vectors).
