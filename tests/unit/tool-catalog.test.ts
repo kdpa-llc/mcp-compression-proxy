@@ -557,6 +557,21 @@ describe('ToolCatalog with slow, failing and changing backends', () => {
     expect(seen).toEqual([['newer', 'b_tool']]);
   });
 
+  it('looks again for a listener that was not shown a server which is back by now', async () => {
+    const { names, listen, fakes } = setup({ a: {}, b: { error: new Error('connection lost') } });
+    expect(await names()).toEqual(['a_tool']);
+    fakes.b.error = undefined;
+    fakes.b.revision = 2;
+
+    const seen: string[][] = [];
+    listen((tools) => {
+      seen.push(tools.map((t) => t.toolName));
+      return true;
+    });
+    await jest.advanceTimersByTimeAsync(300);
+    expect(seen).toEqual([['a_tool', 'b_tool']]);
+  });
+
   it('looks again when a backend answers too late for whoever waited', async () => {
     let answer!: () => void;
     const { signal, listen, fakes } = setup({ a: {} });

@@ -206,9 +206,10 @@ export class ToolCatalog {
   onChange(listener: CatalogListener): () => void {
     this.listeners.add(listener);
     this.stopWatching ??= this.manager.onToolsChanged?.(() => this.scheduleCheck());
-    // What the listener was shown may have changed while it was being listed.
+    // What the listener was shown may have changed while it was being listed,
+    // and a server missing from it may be back.
     const outdated = [...this.listings].some(
-      ([server, listing]) => listing.tools && this.age(server, listing) === Infinity
+      ([server, listing]) => listing.checkedAt !== undefined && this.age(server, listing) === Infinity
     );
     if (outdated) this.scheduleCheck();
     return () => {
