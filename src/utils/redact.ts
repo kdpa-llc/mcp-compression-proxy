@@ -6,7 +6,7 @@ const MIN_SECRET_CHARS = 4;
 /** Up to this length a value is hidden only where it stands alone: "east" is in "least". */
 const SHORT_SECRET_CHARS = 8;
 /** Settings, not secrets, and words that errors are made of. */
-const PLAIN_VALUES = /^(true|false|null|none|undefined)$/i;
+const PLAIN_VALUES = /^(true|false|null|none|undefined|https?|json)$/i;
 /** Headers that say how to talk, not who is talking. */
 const PLAIN_HEADERS = /^(accept|content|user-agent)/i;
 
@@ -40,15 +40,12 @@ export function connectionSecrets({ url, headers }: Pick<MCPServerConfig, 'url' 
 }
 
 /**
- * What a header holds besides names: the values of `session=...; theme=...`,
- * and what follows a scheme such as "Bearer".
+ * What a header holds besides names: what follows a scheme such as "Bearer",
+ * and the values of `session=...; theme="..."`.
  */
 function headerParts(value: string): string[] {
-  return value.split(/[;,]/).flatMap((part) => {
-    const [first, ...rest] = part.trim().split(/\s+/);
-    const [, given = ''] = /^[\w.-]+=(.+)$/.exec(first) ?? [];
-    return [given, ...rest];
-  });
+  const given = value.split(/[;,\s]+/).flatMap((part) => /^[\w.-]+=(.+)$/.exec(part)?.[1] ?? []);
+  return [...value.split(/\s+/).slice(1), ...given, ...given.map((quoted) => quoted.replace(/^"|"$/g, ''))];
 }
 
 function decoded(text: string): string {
@@ -69,7 +66,9 @@ function hide(text: string, secrets: string[]): string {
   return secrets.reduce((hidden, secret) => {
     if (secret.length > SHORT_SECRET_CHARS) return hidden.replaceAll(secret, HIDDEN);
     const literal = secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return hidden.replace(new RegExp(`(?<![a-z0-9])${literal}(?![a-z0-9])`, 'gi'), HIDDEN);
+    // The "D" of an encoded "=" is no part of a word.
+    const alone = `(?:(?<![A-Za-z0-9])|(?<=%[A-Fa-f0-9]{2}))${literal}(?![A-Za-z0-9])`;
+    return hidden.replace(new RegExp(alone, 'g'), HIDDEN);
   }, text);
 }
 
@@ -88,6 +87,9 @@ export function redactError(error: unknown, secrets: string[], seen = new Set<un
   if (typeof message !== 'string') return error;
   const safe = {
     message: hide(message, secrets),
+    // A DOMException works these out itself, and refuses to for a copy.
+    name: (error as Error).name,
+    code: (error as NodeJS.ErrnoException).code,
     stack: stack === undefined ? undefined : hide(stack, secrets),
     cause: redactError(cause, secrets, seen),
   };

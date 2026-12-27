@@ -25,10 +25,16 @@ describe('connectionSecrets', () => {
       expect.arrayContaining(['abc=def', 'dXNlcjE6cGFzcw==', 'k%20ey1', 'k ey1', 'p%40ss%zz', 'AbCdEfGhIjKlMnOp'])
     );
     expect(connectionSecrets({ url: 'https://user1:p%40ssword@host.example' })).toContain('p@ssword');
+    const inHeader = (value: string) => connectionSecrets({ headers: { Authorization: value } });
+    expect(inHeader('Bearer user1234;longsecret')).toContain('user1234;longsecret');
+    expect(inHeader('Digest username="bob1", response="abcdef1234567"')).toEqual(
+      expect.arrayContaining(['bob1', 'abcdef1234567'])
+    );
   });
 
   it('does not take a setting for a credential', () => {
     expect(connectionSecrets({ headers: { 'X-Debug': 'true', 'X-Cache': 'None' } })).toEqual([]);
+    expect(connectionSecrets({ url: 'https://host.example/mcp?transport=http' })).toEqual(['?transport=http']);
   });
 
   it('hides an address that is none, and has nothing to hide without one', () => {
@@ -55,9 +61,10 @@ describe('redactError', () => {
   });
 
   it('hides a short value only where it stands alone', () => {
-    expect(redactError('at least in east-1, EAST or (east)', ['east'])).toBe(
-      'at least in [hidden]-1, [hidden] or ([hidden])'
+    expect(redactError('at least in east-1, Eastern or (east)', ['east'])).toBe(
+      'at least in [hidden]-1, Eastern or ([hidden])'
     );
+    expect(redactError('next=%2Fmcp%3Fkey%3Dabcd1234%26v', ['abcd1234'])).toBe('next=%2Fmcp%3Fkey%3D[hidden]%26v');
     expect(redactError('is a.b+ here', ['a.b+'])).toBe('is [hidden] here');
   });
 
@@ -66,7 +73,7 @@ describe('redactError', () => {
     expect(redactError(frozen, ['tok-123'])).toMatchObject({ name: 'TypeError', message: 'refused [hidden]' });
 
     const aborted = redactError(new DOMException('gave up on tok-123', 'AbortError'), ['tok-123']) as Error;
-    expect(aborted.message).toBe('gave up on [hidden]');
+    expect(String(aborted)).toBe('AbortError: gave up on [hidden]');
     expect(aborted).toBeInstanceOf(DOMException);
 
     const circular = new Error('refused tok-123');
