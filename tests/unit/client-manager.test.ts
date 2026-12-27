@@ -1029,6 +1029,16 @@ describe('MCPClientManager', () => {
       );
     });
 
+    it('waits as long as a timer can, not no time at all, for a timeout beyond that', async () => {
+      const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+      (Client as unknown as jest.Mock).mockImplementation(() => mockClient);
+      await clientManager.initializeServers([{ name: 'patient', command: 'x', timeout: 3_600_000 }]);
+      expect(mockLogger.info).toHaveBeenCalledWith(
+        expect.objectContaining({ server: 'patient', timeoutMs: 2 ** 31 - 1 }),
+        'Connecting to MCP server'
+      );
+    });
+
     it('should handle multiple servers with different timeouts in parallel', async () => {
       const servers: MCPServerConfig[] = [
         {

@@ -1,5 +1,5 @@
 /** setTimeout fires at once for anything longer than this. */
-const LONGEST_TIMEOUT_MS = 2 ** 31 - 1;
+export const LONGEST_TIMEOUT_MS = 2 ** 31 - 1;
 
 /**
  * Wait for a promise to settle, but no longer than `ms`. Resolves to whether

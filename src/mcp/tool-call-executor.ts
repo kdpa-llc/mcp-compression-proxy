@@ -9,6 +9,7 @@ import type { Logger } from 'pino';
 import { matchesIgnorePattern } from '../config/loader.js';
 import { CallCancelledError, type AuthFailureConfirmer } from './client-manager.js';
 import type { BackendAccess } from './backend-access.js';
+import { LONGEST_TIMEOUT_MS } from '../utils/settled-within.js';
 
 /**
  * How long a call may go without a result or a progress report when nothing
@@ -17,9 +18,6 @@ import type { BackendAccess } from './backend-access.js';
  * the proxy in between.
  */
 export const DEFAULT_CALL_TIMEOUT_SECONDS = 300;
-
-/** The longest delay setTimeout can hold; past it, it fires at once. */
-const MAX_TIMER_MS = 2 ** 31 - 1;
 
 /** What the caller of a tool knows about waiting for it. */
 export interface CallOptions {
@@ -138,7 +136,7 @@ export interface CallBackends extends BackendAccess {
 function callTimeoutMs(manager: CallBackends, serverName: string, options: CallOptions): number {
   const seconds =
     options.timeoutSeconds ?? manager.getCallTimeout?.(serverName) ?? DEFAULT_CALL_TIMEOUT_SECONDS;
-  return seconds > 0 ? Math.min(seconds * 1000, MAX_TIMER_MS) : MAX_TIMER_MS;
+  return seconds > 0 ? Math.min(seconds * 1000, LONGEST_TIMEOUT_MS) : LONGEST_TIMEOUT_MS;
 }
 
 /**
