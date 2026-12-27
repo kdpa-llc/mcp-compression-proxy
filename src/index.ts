@@ -11,6 +11,7 @@ import { PayloadStore } from './cli/payload-interceptor.js';
 import { applyRuntimeFlags, getDaemonRuntimePaths } from './cli/runtime-paths.js';
 import { isManagedRouterConfigured } from './cli/runtime-mode.js';
 import { ModelRegistry } from './models/model-registry.js';
+import { refuseOwnProxy } from './proxy/own-backend.js';
 import { ProxySession } from './proxy/session.js';
 import { ClientView } from './proxy/client-view.js';
 import { lastGoodConfig } from './proxy/view.js';
@@ -225,6 +226,10 @@ async function runLocal(): Promise<void> {
 
 async function main() {
   logger.info('Starting MCP Compression Proxy Server');
+  if (!remainingArgs.includes('--clear-cache') && (await refuseOwnProxy(process.stdin, process.stdout))) {
+    logger.error('Not started: servers.json lists the proxy itself');
+    process.exit(0);
+  }
   const mode = process.env.MCP_PROXY_BACKEND_MODE ?? config()?.backendMode ?? 'local';
   if (mode === 'daemon' && !remainingArgs.includes('--clear-cache') && (await runViaDaemon())) {
     return;

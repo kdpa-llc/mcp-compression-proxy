@@ -51,7 +51,7 @@ missing build fails them with `MODULE_NOT_FOUND`.
 
 | Location | Covers |
 |---|---|
-| `tests/unit/` | modules in isolation, 54 suites |
+| `tests/unit/` | modules in isolation, 58 suites |
 | `tests/integration/` | spawns the built binaries over stdio |
 | `tests/e2e/` | full workflows against mocked clients |
 | `tests/e2e-real/` | real Ollama, and real Needle when `NEEDLE_PYTHON` is set; excluded from the default run |
@@ -146,6 +146,11 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   hashes command, args, cwd, environment (less `VOLATILE_ENV`), URL, headers
   and lifecycle settings; anything that changes a backend's behaviour must be
   in that hash, or two clients will share a backend they should not.
+- **A proxy must not start itself.** `servers.json` may list the proxy, and each
+  one would start the next. Spawned servers are told which files configured them
+  (`src/config/config-chain.ts`), and `refuseOwnProxy` turns away a proxy that read
+  the same ones, before any server starts. Test it only through
+  `tests/__mocks__/nested-proxy.js`, which stops after three.
 - **Tool names split on the first `__` only.** Backend tools may contain `__`
   in their own names.
 - **Every backend call goes through `callToolWithAuthRecovery`.** It refuses

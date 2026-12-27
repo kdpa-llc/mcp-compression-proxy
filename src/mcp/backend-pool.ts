@@ -3,6 +3,7 @@ import { homedir } from 'os';
 import { resolve } from 'path';
 import { DEFAULT_INHERITED_ENV_VARS } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { Logger } from 'pino';
+import { CONFIG_CHAIN_ENV, extendedConfigChain } from '../config/config-chain.js';
 import { matchesIgnorePattern, type ConfigResult } from '../config/loader.js';
 import type { MCPServerConfig, ServerStatus } from '../types/index.js';
 import { stableJson } from '../utils/stable-json.js';
@@ -38,6 +39,7 @@ export const VOLATILE_ENV = [
   'SSH_TTY',
   '*_SESSION_ID',
 ];
+  CONFIG_CHAIN_ENV,
 
 /** Who is asking for backends: one client of the proxy. */
 export interface ClientContext {
@@ -112,7 +114,12 @@ export function backendSpec(
         : share === 'global'
           ? (client.env.HOME ?? homedir())
           : client.cwd;
-    run = { ...resolved, env, inheritEnv: false, cwd };
+    run = {
+      ...resolved,
+      env: { ...env, [CONFIG_CHAIN_ENV]: extendedConfigChain({ cwd: client.cwd, env: client.env }) },
+      inheritEnv: false,
+      cwd,
+    };
     const ignore = [...VOLATILE_ENV, ...(config.shareIgnoreEnv ?? [])];
     identityEnv = Object.fromEntries(
       Object.entries(env).filter(([name]) => !matchesIgnorePattern(name, ignore))

@@ -263,11 +263,11 @@ function isSameConfigFile(firstPath: string, secondPath: string): boolean {
 }
 
 /**
- * Get config file paths
+ * The files a configuration is read from, whether or not they exist.
  * User-level: context.configPath, MCP_PROXY_CONFIG, or ~/.mcp-compression-proxy/servers.json
  * Project-level: ./servers.json
  */
-function getConfigPaths(context: ConfigContext): { user: string; project: string } {
+export function configFiles(context: ConfigContext): { user: string; project: string } {
   return {
     user: resolveUserConfigPath(context),
     project: join(context.cwd ?? process.cwd(), 'servers.json'),
@@ -341,7 +341,7 @@ export type ConfigResult = {
  * 3. Aggregate exclude and noCompress patterns from both configs
  */
 export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
-  const paths = getConfigPaths(context);
+  const paths = configFiles(context);
   const env = context.env ?? process.env;
   const log: Log = context.log ?? ((line) => console.error(line));
   let aggregatedServers: ConfiguredServer[] = [];
@@ -592,7 +592,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
  * Missing files are part of the fingerprint so creating one invalidates too.
  */
 function configSignature(context: ConfigContext): string {
-  const paths = getConfigPaths(context);
+  const paths = configFiles(context);
 
   return [paths.user, paths.project]
     .map((path) => {

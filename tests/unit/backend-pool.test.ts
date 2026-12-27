@@ -87,18 +87,27 @@ describe('backendSpec', () => {
   });
 
   it("takes safe defaults from the client, not the process, when nothing is inherited", () => {
+    // Set for every server, whatever it inherits: a proxy tells by it that it started itself.
+    const MCP_PROXY_CONFIG_CHAIN = expect.stringMatching(/^[0-9a-f]{16}$/);
     const { config } = backendSpec(
       { ...git, inheritEnv: false, env: { MODE: 'x' } },
       configOf([]),
       client({ env: { ...env, TERM: 'xterm', HOME: '() { :; }' } })
     );
-    expect(config.env).toEqual({ PATH: '/usr/bin', TERM: 'xterm', MODE: 'x' });
+    expect(config.env).toEqual({ PATH: '/usr/bin', TERM: 'xterm', MODE: 'x', MCP_PROXY_CONFIG_CHAIN });
 
     const listed = backendSpec({ ...git, inheritEnv: ['TOKEN'] }, configOf([]), client());
-    expect(listed.config.env).toEqual({ TOKEN: 'abc' });
+    expect(listed.config.env).toEqual({ TOKEN: 'abc', MCP_PROXY_CONFIG_CHAIN });
 
     const bare = backendSpec({ ...git, inheritEnv: false }, configOf([]), client());
-    expect(bare.config.env).toEqual({ PATH: '/usr/bin', HOME: '/home/me' });
+    expect(bare.config.env).toEqual({ PATH: '/usr/bin', HOME: '/home/me', MCP_PROXY_CONFIG_CHAIN });
+  });
+
+  it('shares a server between a client and one that runs under a proxy itself', () => {
+    const above = client({ env: { ...env, MCP_PROXY_CONFIG_CHAIN: '0123456789abcdef' } });
+    const { id, config } = backendSpec(git, configOf([]), above);
+    expect(id).toBe(backendSpec(git, configOf([]), client()).id);
+    expect(config.env?.MCP_PROXY_CONFIG_CHAIN).toMatch(/^0123456789abcdef,[0-9a-f]{16}$/);
   });
 
   it('shares a remote server by URL and headers, wherever its clients run', () => {
