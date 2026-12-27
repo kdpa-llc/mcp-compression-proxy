@@ -69,6 +69,8 @@ cat > "$HOME/.mcp-compression-proxy/servers.json" <<'JSON'
 JSON
 ```
 
+Already have MCP servers set up in another client? Its `mcpServers` object, with each server under its name, works here as it is.
+
 ### 3. Find and call a tool
 
 ```bash
@@ -320,7 +322,7 @@ Servers and tool patterns from both files are combined. Project-level scalar set
 
 ### Local and remote servers
 
-Each server must define exactly one transport: `command` for local stdio or `url` for Streamable HTTP. `mcpServers` is a list, or an object with each server under its name, as other MCP clients write it; their `disabled` is understood too. An entry that starts this proxy itself is refused, since it would start every server again without end.
+Each server must define exactly one transport: `command` for local stdio or `url` for Streamable HTTP. `mcpServers` is a list, or an object with each server under its name, as other MCP clients write it; their `disabled` and `httpUrl` are understood too, and their `timeout` in milliseconds limits a call. An entry that starts this proxy itself is refused, since it would start every server again without end.
 
 ```json
 {

@@ -185,6 +185,39 @@ function validateConfig(config: unknown, log: Log): ServerConfigJSON {
   return validated;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Nobody waits this many seconds for a server to start; other clients write milliseconds. */
+const LEAST_MILLISECONDS = 1000;
+
+/**
+ * Other MCP clients write `mcpServers` as an object, with each server under
+ * its name. Some of them turn one off with `disabled`, give calls a `timeout`
+ * in milliseconds, or call the address `httpUrl`. Such a file can be used as
+ * it is.
+ */
+function withServerList(config: unknown): unknown {
+  if (!isRecord(config) || !isRecord(config.mcpServers)) return config;
+  const mcpServers = Object.entries(config.mcpServers).map(([name, server]) => {
+    if (!isRecord(server)) return server;
+    const { disabled, httpUrl, timeout, ...rest } = server;
+    const limit =
+      typeof timeout === 'number' && timeout >= LEAST_MILLISECONDS
+        ? { callTimeout: timeout / 1000 }
+        : timeout !== undefined && { timeout };
+    return {
+      ...(typeof disabled === 'boolean' && { enabled: !disabled }),
+      ...limit,
+      ...rest,
+      ...(httpUrl !== undefined && { url: httpUrl }),
+      name,
+    };
+  });
+  return { ...config, mcpServers };
+}
+
 /**
  * Load and parse JSON config from a file
  */
@@ -196,7 +229,7 @@ function loadJSONConfig(filePath: string, env: NodeJS.ProcessEnv, log: Log): Ser
   let content = '';
   try {
     content = readFileSync(filePath, 'utf-8');
-    const parsed = JSON.parse(content);
+    const parsed = withServerList(JSON.parse(content));
     const validated = validateConfig(parsed, log);
 
     // Expand environment variables
