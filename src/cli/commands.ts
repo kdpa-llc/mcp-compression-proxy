@@ -285,7 +285,8 @@ export async function handleCall(
       process.exit(1);
     }
   }
-  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+  args ??= {}; // null means no arguments, as everywhere else
+  if (typeof args !== 'object' || Array.isArray(args)) {
     console.error('Error: JSON payload must be an object');
     process.exit(1);
   }

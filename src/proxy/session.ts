@@ -25,10 +25,17 @@ import { UsageLog } from '../search/usage-log.js';
 import type { DisplayPolicy } from '../services/compression-cache.js';
 import { CompressionSampler } from '../services/compression-sampler.js';
 import { openAiSamplingHost } from '../services/openai-compressor.js';
-import { inlineText, isInlineText, textResult, type TextResult } from '../services/result-content.js';
+import {
+  inlineText,
+  isInlineText,
+  structuredData,
+  textResult,
+  type TextResult,
+} from '../services/result-content.js';
 import { SessionManager } from '../services/session-manager.js';
 import { shapeAndStore } from '../services/shaped-call.js';
 import { StatsService } from '../services/stats-service.js';
+import { settledWithin } from '../utils/settled-within.js';
 import { SERVER_NAME, VERSION } from '../version.js';
 import { managementTools } from './management-tools.js';
 import type { ProxyServices, ProxyView } from './view.js';
@@ -123,6 +130,9 @@ export class ProxySession {
   /** The tools the client last listed, per server; undefined until it asks. */
   private shown: Map<string, string> | undefined;
   private stopWatching: (() => void) | undefined;
+  private closed = false;
+  /** Requests the client is still waiting for. */
+  private readonly unanswered = new Set<Promise<unknown>>();
 
   constructor(
     private readonly view: ProxyView,
@@ -179,15 +189,29 @@ export class ProxySession {
     this.pageSize = Number.isInteger(pageSize) && pageSize > 0 ? pageSize : DEFAULT_TOOLS_PAGE_SIZE;
 
     this.server.setRequestHandler(ListToolsRequestSchema, (request) =>
-      this.listTools(request.params?.cursor)
+      this.answering(this.listTools(request.params?.cursor))
     );
     this.server.setRequestHandler(CallToolRequestSchema, (request, extra) =>
-      this.callTool(
-        request.params.name,
-        (request.params.arguments ?? {}) as ToolArgs,
-        clientCallOptions(extra)
+      this.answering(
+        this.callTool(
+          request.params.name,
+          (request.params.arguments ?? {}) as ToolArgs,
+          clientCallOptions(extra)
+        )
       )
     );
+  }
+
+  private answering<T>(answer: Promise<T>): Promise<T> {
+    this.unanswered.add(answer);
+    return answer.finally(() => this.unanswered.delete(answer));
+  }
+
+  /** Settles once the requests received so far are answered, or after `ms`. */
+  async answered(ms: number): Promise<void> {
+    await settledWithin(Promise.allSettled(this.unanswered), ms);
+    // The answers themselves are sent just after their handlers finish.
+    await new Promise((resolve) => setImmediate(resolve));
   }
 
   connect(transport: Transport): Promise<void> {
@@ -196,6 +220,7 @@ export class ProxySession {
 
   /** Close the client connection and drop this session's state. Backends stay up. */
   async close(): Promise<void> {
+    this.closed = true;
     this.sessions.destroy();
     this.stopWatching?.();
     try {
@@ -275,13 +300,22 @@ export class ProxySession {
     const threshold = this.payloadThreshold();
     const text = payloadStore.capture(inlineText(result), threshold);
     if (text.reference) {
+      const data = structuredData(result);
+      const kept =
+        data && !data.repeatsText
+          ? payloadStore.capture(JSON.stringify(data.value), threshold)
+          : undefined;
       return {
         content: [
           { type: 'text', text: text.output },
+          ...(kept ? [{ type: 'text' as const, text: kept.output }] : []),
           ...result.content.filter((item) => !isInlineText(item)),
         ],
         isError: result.isError,
-        structuredContent: { payload: text.reference },
+        structuredContent: {
+          payload: text.reference,
+          ...(kept ? { structured: kept.reference ? { payload: kept.reference } : data?.value } : {}),
+        },
       };
     }
     if (result.structuredContent === undefined) return result;
@@ -407,7 +441,10 @@ export class ProxySession {
     const policy = this.displayPolicy();
     if (cursor === undefined) {
       this.shown = this.listed(backendTools);
-      this.stopWatching ??= this.view.catalog.onChange((tools) => this.announceChanges(tools));
+      // The client may have left while the servers were being asked.
+      if (!this.closed) {
+        this.stopWatching ??= this.view.catalog.onChange((tools) => this.announceChanges(tools));
+      }
     }
 
     const aggregatedTools: Tool[] = backendTools.map((tool) => {

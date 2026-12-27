@@ -22,8 +22,6 @@ export interface MCPServerConfig {
   headers?: Record<string, string>;
   enabled?: boolean;
   timeout?: number; // Timeout in seconds for server initialization
-  /** Seconds a tool call may go without a result or progress. 0 disables. */
-  callTimeout?: number;
   /** Lazy recycle threshold. Reopen on the next use after this age. 0 disables. */
   softMaxConnectionAgeSeconds?: number;
   /** Absolute lifetime. Drain at this age and close after active calls finish. 0 disables. */

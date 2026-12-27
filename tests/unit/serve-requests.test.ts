@@ -52,9 +52,9 @@ describe('serveRequests', () => {
     expect(onActivity).toHaveBeenCalledTimes(6);
   });
 
-  it('answers a request it cannot parse instead of leaving the sender waiting', async () => {
-    const { written, logger } = serve('{oops', Buffer.alloc(0), echo);
-    expect(written).toEqual([{ id: '', error: { code: -1, message: 'The request is not valid JSON' } }]);
+  it.each(['{oops', 'null', '7'])('answers %s, which is no request, instead of leaving the sender waiting', (sent) => {
+    const { written, logger } = serve(sent, Buffer.alloc(0), echo);
+    expect(written).toEqual([{ id: '', error: { code: -1, message: 'The request is not a JSON object' } }]);
     expect(logger.error).toHaveBeenCalled();
   });
 

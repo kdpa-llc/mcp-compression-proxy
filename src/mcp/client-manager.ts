@@ -10,6 +10,7 @@ import type {
 } from '../types/index.js';
 import type { Logger } from 'pino';
 import { matchesIgnorePattern, type ConfigResult } from '../config/loader.js';
+import { connectionSecrets, redactError } from '../utils/redact.js';
 import { SERVER_NAME, VERSION } from '../version.js';
 
 /**
@@ -29,6 +30,8 @@ export class CallCancelledError extends Error {
   }
 }
 
+/** How long a server gets to start and connect. */
+export const DEFAULT_CONNECT_TIMEOUT_SECONDS = 30;
 export const DEFAULT_SOFT_MAX_CONNECTION_AGE_SECONDS = 3600;
 export const DEFAULT_HARD_MAX_CONNECTION_AGE_SECONDS = 28_800;
 
@@ -161,6 +164,24 @@ function describeError(error: unknown): string {
 }
 
 /**
+ * Let every close of a transport wait for the one under way. The SDK's returns
+ * at once when called again, while the server may take seconds to stop: a
+ * process that exits on that answer leaves the server running.
+ */
+function withSharedClose(transport: Transport): Transport {
+  const close = transport.close.bind(transport);
+  let closing: Promise<void> | undefined;
+  transport.close = () => {
+    closing ??= close().catch((error) => {
+      closing = undefined; // so that it can be tried again
+      throw error;
+    });
+    return closing;
+  };
+  return transport;
+}
+
+/**
  * Build the environment handed to a spawned server.
  *
  * The stdio transport only inherits a small allowlist of "safe" variables
@@ -227,7 +248,6 @@ export function resolveServerConfig(
 export class MCPClientManager {
   private readonly slots = new Map<string, ServerSlot>();
   private readonly logger: Logger;
-  private readonly DEFAULT_TIMEOUT_MS = 30_000;
   private readonly RECONNECT_BASE_MS = 1_000;
   private readonly RECONNECT_MAX_MS = 30_000;
   private configWatchTimer?: ReturnType<typeof setInterval>;
@@ -363,7 +383,7 @@ export class MCPClientManager {
 
   private async createConnection(slot: ServerSlot): Promise<ManagedConnection> {
     const { config } = slot;
-    const timeoutMs = config.timeout ? config.timeout * 1000 : this.DEFAULT_TIMEOUT_MS;
+    const timeoutMs = (config.timeout || DEFAULT_CONNECT_TIMEOUT_SECONDS) * 1000;
 
     slot.lastAttemptAt = Date.now();
     this.logger.info(
@@ -397,10 +417,12 @@ export class MCPClientManager {
     };
 
     try {
-      transport = this.buildTransport(config);
+      transport = withSharedClose(this.buildTransport(config));
       slot.connecting = transport;
 
-      const connectPromise = client.connect(transport);
+      // Without a limit of its own the SDK gives up after 60 seconds, however
+      // long the server was given.
+      const connectPromise = client.connect(transport, { timeout: timeoutMs });
       connectPromise.catch(() => {});
       await this.withTimeout(connectPromise, timeoutMs);
 
@@ -452,7 +474,8 @@ export class MCPClientManager {
       // time and wraps it - assigning there afterwards is order-dependent and
       // reaches past the class's own API.
       client.onclose = () => this.handleDrop(slot, connection);
-      client.onerror = (error) => {
+      client.onerror = (thrown) => {
+        const error = redactError(thrown, connectionSecrets(config));
         // Recorded, not acted on: transports report recoverable errors here
         // too. The close that follows a fatal one is what drives the retry,
         // and this leaves a cause behind for getServerStatuses().
@@ -469,7 +492,8 @@ export class MCPClientManager {
         'Successfully connected to MCP server'
       );
       return connection;
-    } catch (error) {
+    } catch (thrown) {
+      const error = redactError(thrown, connectionSecrets(config));
       const errorMessage = describeError(error);
 
       // A timed-out connect leaves the spawned process running. Tear the
@@ -661,9 +685,11 @@ export class MCPClientManager {
 
     // Fully drained before a single connect starts. A changed server is a
     // teardown *and* an add, and letting the two overlap would leave two
-    // MCPClientConnection generations racing to own the same name.
-    for (const name of [...removed, ...changed]) {
-      await this.teardownSlot(name);
+    // MCPClientConnection generations racing to own the same name. Without any
+    // the new slots open at once, where an overlapping change can see them.
+    const unwanted = [...removed, ...changed];
+    if (unwanted.length > 0) {
+      await Promise.all(unwanted.map((name) => this.teardownSlot(name)));
     }
 
     const toConnect = new Set([...added, ...changed]);

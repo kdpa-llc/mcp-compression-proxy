@@ -11,9 +11,8 @@ import {
   type ServerRequest,
 } from '@modelcontextprotocol/sdk/types.js';
 import { PayloadStore } from '../../src/cli/payload-interceptor.js';
-import type { BackendAccess } from '../../src/mcp/backend-access.js';
 import { ToolCatalog } from '../../src/mcp/tool-catalog.js';
-import { callToolWithAuthRecovery } from '../../src/mcp/tool-call-executor.js';
+import { callToolWithAuthRecovery, type CallBackends } from '../../src/mcp/tool-call-executor.js';
 import { ProxySession } from '../../src/proxy/session.js';
 import { CompressionCache } from '../../src/services/compression-cache.js';
 import { makeLogger } from '../helpers/daemon-fixture.js';
@@ -41,7 +40,7 @@ describe('waiting for a backend call', () => {
     for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   });
 
-  async function backend(handler: Handler, callTimeout?: number): Promise<BackendAccess> {
+  async function backend(handler: Handler, callTimeout?: number): Promise<CallBackends> {
     const server = new Server({ name: 'b', version: '1' }, { capabilities: { tools: {} } });
     server.setRequestHandler(CallToolRequestSchema, (request, extra) => handler(request.params.name, extra));
     const client = new Client({ name: 'p', version: '1' }, { capabilities: {} });
@@ -78,7 +77,7 @@ describe('waiting for a backend call', () => {
       await session.close();
       payloadStore.destroy();
     });
-    return { client, logger };
+    return { client, logger, session };
   }
 
   it('cancels a call that goes quiet for longer than callTimeout, and says so', async () => {
@@ -132,6 +131,30 @@ describe('waiting for a backend call', () => {
       callToolWithAuthRecovery(access, makeLogger(), 'b', 'work', {}, { signal: AbortSignal.abort() })
     ).rejects.toThrow('cancelled');
     expect(handler).not.toHaveBeenCalled();
+  });
+
+  it('does not cancel a finished call when its caller goes away later', async () => {
+    const cancelled = jest.fn();
+    const access = await backend(async (_name, extra) => {
+      extra.signal.addEventListener('abort', cancelled);
+      return done;
+    });
+    const caller = new AbortController();
+    const told = jest.fn();
+    await access.withClient('b', async ({ client }) => {
+      const { transport } = client;
+      const send = transport?.send.bind(transport) as NonNullable<typeof transport>['send'];
+      Object.assign(transport as object, {
+        send: (...message: Parameters<typeof send>) => {
+          told((message[0] as { method?: string }).method);
+          return send(...message);
+        },
+      });
+    });
+    await callToolWithAuthRecovery(access, makeLogger(), 'b', 'work', {}, { signal: caller.signal });
+    caller.abort();
+    await pause(5);
+    expect(told.mock.calls).toEqual([['tools/call']]);
   });
 
   it.each([
@@ -191,6 +214,50 @@ describe('waiting for a backend call', () => {
       { progress: 1, total: 3, message: 'one' },
       { progress: 3, total: 3 },
     ]);
+  });
+
+  it('finishes a call whose progress can no longer be reported', async () => {
+    const { client, session } = await proxied(async (_name, extra) => {
+      await report(extra, { progress: 1 });
+      return done;
+    });
+    const { transport } = session.server;
+    const send = transport?.send.bind(transport) as NonNullable<typeof transport>['send'];
+    Object.assign(transport as object, {
+      send: (...message: Parameters<typeof send>) =>
+        'method' in message[0] ? Promise.reject(new Error('gone')) : send(...message),
+    });
+    const seen = jest.fn();
+    expect(
+      await client.callTool({ name: 'b__work', arguments: {} }, undefined, { onprogress: seen })
+    ).toMatchObject(done);
+    expect(seen).not.toHaveBeenCalled();
+  });
+
+  it('can be waited for, up to a limit, before the session closes', async () => {
+    let finish: () => void = () => undefined;
+    let running: () => void = () => undefined;
+    const backendRunning = new Promise<void>((resolve) => {
+      running = resolve;
+    });
+    const { client, session } = await proxied(async () => {
+      running();
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      return done;
+    });
+    await session.answered(1000);
+    const call = client.callTool({ name: 'b__work', arguments: {} });
+    await backendRunning;
+    const from = Date.now();
+    await session.answered(30);
+    expect(Date.now() - from).toBeGreaterThanOrEqual(25);
+    const answered = session.answered(5000);
+    finish();
+    await answered;
+    await session.close();
+    expect(await call).toMatchObject(done);
   });
 
   it("reports a script's progress in steps, not in what each step reports", async () => {

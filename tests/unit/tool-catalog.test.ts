@@ -247,6 +247,8 @@ describe('ToolCatalog with slow, failing and changing backends', () => {
     revision?: number;
     /** Answers wait for this. */
     hold?: Promise<void>;
+    /** Wait only after reading the tools, so that the answer can be old. */
+    delayed?: boolean;
     error?: Error;
     status?: { connected: boolean; lastError?: string };
     timeout?: number;
@@ -292,9 +294,14 @@ describe('ToolCatalog with slow, failing and changing backends', () => {
       withClient: async (name: string, operation: (context: unknown) => Promise<unknown>) => {
         const server = fakes[name];
         server.listed += 1;
-        await server.hold;
+        const listTools = async () => {
+          const tools = server.tools.map((t) => tool(t));
+          if (server.delayed) await server.hold;
+          return { tools };
+        };
+        if (!server.delayed) await server.hold;
         if (server.error) throw server.error;
-        return operation({ client: { listTools: async () => ({ tools: server.tools.map((t) => tool(t)) }) } });
+        return operation({ client: { listTools } });
       },
     };
     const catalog = new ToolCatalog(
@@ -344,6 +351,10 @@ describe('ToolCatalog with slow, failing and changing backends', () => {
   it("gives a server the start-up time its own timeout asks for, and one that failed less", async () => {
     const slow = setup({ slow: { hold: never(), timeout: 8 } });
     expect((await slow.timed()).took).toBe(8000);
+    // 0 is no time limit to wait by, and a caller's own limit goes first.
+    expect((await setup({ slow: { hold: never(), timeout: 0 } }).timed()).took).toBe(5000);
+    const capped = setup({ slow: { hold: never(), timeout: 8 } }, { maxWaitMs: 3000 });
+    expect((await capped.timed()).took).toBe(3000);
 
     const down = setup({ down: { hold: never(), timeout: 8, status: { connected: false, lastError: 'refused' } } });
     expect((await down.timed()).took).toBe(2000);
@@ -408,12 +419,14 @@ describe('ToolCatalog with slow, failing and changing backends', () => {
   });
 
   it('asks only the server a tool is on, and says when that one does not answer', async () => {
-    const { catalog, fakes } = setup({ up: {}, hung: { hold: never(), timeout: 0 } });
+    const { catalog, fakes } = setup({ up: {}, hung: { hold: never() } });
     expect((await catalog.find('up', 'up_tool'))?.toolName).toBe('up_tool');
     expect(fakes.hung.listed).toBe(0);
-    await expect(catalog.find('hung', 'any')).rejects.toThrow(
+    const missing = expect(catalog.find('hung', 'any')).rejects.toThrow(
       "Server 'hung' is unavailable: it has not answered yet"
     );
+    await jest.advanceTimersByTimeAsync(5000);
+    await missing;
   });
 
   it('tells listeners the tools soon after a sign of change, and less often while it finds nothing', async () => {
@@ -480,6 +493,78 @@ describe('ToolCatalog with slow, failing and changing backends', () => {
     await jest.advanceTimersByTimeAsync(1000);
     expect(await names()).toEqual(['up_tool at 10:42', 'slow_tool']);
     expect(seen).toHaveLength(1);
+  });
+
+  it('asks again when the tools changed while they were being listed', async () => {
+    let answer!: () => void;
+    const { names, signal, listen, fakes, catalog } = setup({ a: {} });
+    await names();
+    const seen: string[][] = [];
+    listen((tools) => {
+      seen.push(tools.map((t) => t.toolName));
+      return true;
+    });
+
+    // A search looks again; its answer was read before the tools change.
+    fakes.a.hold = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    fakes.a.delayed = true;
+    jest.advanceTimersByTime(1000);
+    await names();
+    fakes.a.tools = ['changed'];
+    fakes.a.revision = 2;
+    signal();
+    await jest.advanceTimersByTimeAsync(300);
+    fakes.a.hold = undefined;
+    answer();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(seen).toEqual([['changed']]);
+    expect((await catalog.list())[0].toolName).toBe('changed');
+  });
+
+  it('looks again when a backend answers too late for whoever waited', async () => {
+    let answer!: () => void;
+    const { signal, listen, fakes } = setup({ a: {} });
+    const seen: string[][] = [];
+    listen((tools) => {
+      seen.push(tools.map((t) => t.toolName));
+      return true;
+    });
+    signal();
+    await jest.advanceTimersByTimeAsync(1000);
+    seen.length = 0;
+
+    fakes.a.revision = 2;
+    fakes.a.tools = ['newer'];
+    fakes.a.hold = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    signal();
+    await jest.advanceTimersByTimeAsync(6000);
+    expect(seen).toEqual([['a_tool']]);
+    fakes.a.hold = undefined;
+    answer();
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(seen).toEqual([['a_tool'], ['newer']]);
+  });
+
+  it('looks soon again after a quiet minute', async () => {
+    const { signal, listen } = setup({ a: {} });
+    let looks = 0;
+    listen(() => {
+      looks++;
+      return false;
+    });
+    for (let i = 0; i < 9; i++) {
+      signal();
+      await jest.advanceTimersByTimeAsync(30_000);
+    }
+    await jest.advanceTimersByTimeAsync(61_000);
+    looks = 0;
+    signal();
+    await jest.advanceTimersByTimeAsync(250);
+    expect(looks).toBe(1);
   });
 
   it('logs a look for changes that fails', async () => {

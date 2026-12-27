@@ -156,7 +156,12 @@ describe('runCallScript', () => {
 
   it('points references into structured data, and gives a whole step as its text', async () => {
     const execute = jest.fn(async (_s: string, tool: string, _args: Record<string, unknown>) =>
-      tool === 'find' ? { output: 'Found 1', structured: { items: [{ id: 7 }] } } : { output: 'ok' }
+      tool === 'find'
+        ? {
+            output: 'Found 1\n{"items":[{"id":7}]}',
+            data: { value: { items: [{ id: 7 }] }, text: 'Found 1', beside: 'Found 1' },
+          }
+        : { output: 'ok' }
     );
     await runCallScript(
       [

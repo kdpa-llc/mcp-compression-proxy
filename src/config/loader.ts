@@ -1,6 +1,7 @@
 import { readFileSync, existsSync, statSync, realpathSync } from 'fs';
 import { join, resolve } from 'path';
 import { configHomeDirectory } from './home-directory.js';
+import { describeJsonError } from './json-error.js';
 import type { MCPServerConfig } from '../types/index.js';
 import {
   serverConfigSchema,
@@ -192,8 +193,9 @@ function loadJSONConfig(filePath: string, env: NodeJS.ProcessEnv, log: Log): Ser
     return null;
   }
 
+  let content = '';
   try {
-    const content = readFileSync(filePath, 'utf-8');
+    content = readFileSync(filePath, 'utf-8');
     const parsed = JSON.parse(content);
     const validated = validateConfig(parsed, log);
 
@@ -213,9 +215,8 @@ function loadJSONConfig(filePath: string, env: NodeJS.ProcessEnv, log: Log): Ser
     return expanded;
   } catch (error) {
     if (error instanceof SyntaxError) {
-      // Keep the parser's own error as `cause`: it carries the offset of the
-      // offending token, which is what actually locates the typo.
-      throw new Error(`Invalid JSON in ${filePath}: ${error.message}`, { cause: error });
+      // eslint-disable-next-line preserve-caught-error -- its message may quote a token
+      throw new Error(`Invalid JSON in ${filePath}: ${describeJsonError(error, content)}`);
     }
     throw error;
   }
@@ -300,8 +301,14 @@ export function matchesIgnorePattern(toolName: string, patterns: string[]): bool
   });
 }
 
+/** A server as a client's config gives it: what to run, and how this client treats it. */
+export interface ConfiguredServer extends MCPServerConfig {
+  /** Seconds a tool call may go without a result or progress. 0 disables. */
+  callTimeout?: number;
+}
+
 export type ConfigResult = {
-  servers: MCPServerConfig[];
+  servers: ConfiguredServer[];
   excludePatterns: string[];
   noCompressPatterns: string[];
   defaultTimeout?: number;
@@ -337,7 +344,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
   const paths = getConfigPaths(context);
   const env = context.env ?? process.env;
   const log: Log = context.log ?? ((line) => console.error(line));
-  let aggregatedServers: MCPServerConfig[] = [];
+  let aggregatedServers: ConfiguredServer[] = [];
   let aggregatedExcludePatterns: string[] = [];
   let aggregatedNoCompressPatterns: string[] = [];
   let defaultTimeout: number | undefined;

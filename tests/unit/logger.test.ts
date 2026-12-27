@@ -1,5 +1,5 @@
 import { describe, it, expect } from '@jest/globals';
-import { describeLoggedError } from '../../src/utils/logger.js';
+import { describeLoggedError, loggerOptions } from '../../src/utils/logger.js';
 
 describe('describeLoggedError', () => {
   it('shows what an Error says, which JSON alone would drop', () => {
@@ -21,5 +21,17 @@ describe('describeLoggedError', () => {
 
   it.each([['a string'], [undefined], [null], [{ code: 1 }]])('leaves %p as it is', (value) => {
     expect(describeLoggedError(value)).toBe(value);
+  });
+});
+
+describe('loggerOptions', () => {
+  it.each([
+    ['info', undefined],
+    ['debug', expect.any(String)],
+    ['trace', expect.any(String)],
+  ])('at %s logs an error with stack %p', (level, stack) => {
+    const { serializers, ...options } = loggerOptions('name', level, 2);
+    expect(options).toMatchObject({ name: 'name', level, transport: { options: { destination: 2 } } });
+    expect(serializers?.error(new Error('boom'))).toEqual({ name: 'Error', message: 'boom', stack });
   });
 });

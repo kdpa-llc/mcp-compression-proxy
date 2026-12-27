@@ -9,6 +9,8 @@ import { lastGoodConfig, type ProxyView } from './view.js';
 export interface ClientViewOptions {
   /** How long a tool snapshot is reused; see ToolCatalog. */
   catalogTtlMs?: number;
+  /** Most a listing waits for a server, whatever the server's own `timeout`. */
+  catalogMaxWaitMs?: number;
   /** How often the client's config files are checked for edits. */
   watchIntervalMs?: number;
   /** Read the config some other way; by default it comes from the client's directory and environment. */
@@ -59,6 +61,7 @@ export class ClientView implements ProxyView {
     this.catalog = new ToolCatalog(this.backends, logger, {
       ttlMs: options.catalogTtlMs,
       staleMs: CATALOG_STALE_MS,
+      maxWaitMs: options.catalogMaxWaitMs,
     });
     this.applied = this.config();
     this.connecting = this.apply();

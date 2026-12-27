@@ -4,8 +4,14 @@ import {
   type PayloadStore,
 } from '../cli/payload-interceptor.js';
 import type { ShapeSpec } from '../services/output-shaper.js';
-import { shapeSource, structuredBeyondText, type TextResult } from '../services/result-content.js';
-import { readShapeSpec, shapeCompletedCall, type ShapedOutput, type CompletedShapedOutput } from '../services/shaped-call.js';
+import type { TextResult } from '../services/result-content.js';
+import {
+  captureCallResult,
+  readShapeSpec,
+  shapeCallResult,
+  type CompletedShapedOutput,
+  type ShapedOutput,
+} from '../services/shaped-call.js';
 import { CallCancelledError } from './client-manager.js';
 
 export const MAX_CALL_SCRIPT_STEPS = 20;
@@ -243,13 +249,14 @@ export async function runCallScript(
       // References always see the full output, so a later step can use any
       // field even when this step's report was narrowed.
       priorResults.set(step.id, {
-        value: parseOutput(callResult.output),
-        structured: structuredBeyondText(callResult),
+        value: parseOutput(callResult.data?.text ?? callResult.output),
+        structured: callResult.data?.value,
       });
       const spec = shapes.get(step.id);
       if (spec && shape && !callResult.isError) {
-        const source = shapeSource(callResult);
-        const shaped = await shapeCompletedCall(source, payloadStore, () => shape(source, spec));
+        const shaped = await shapeCallResult(callResult, payloadStore, (source) =>
+          shape(source, spec)
+        );
         results.push({
           id: step.id,
           server: step.server,
@@ -259,10 +266,7 @@ export async function runCallScript(
           shaped,
         });
       } else {
-        const captured = payloadStore.capture(
-          callResult.output,
-          payloadThreshold
-        );
+        const captured = captureCallResult(callResult, payloadStore, payloadThreshold);
         results.push({
           id: step.id,
           server: step.server,

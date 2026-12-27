@@ -38,7 +38,7 @@ tests/
 │   └── fake-model-bridge.js   # Stand-in for python/needle_bridge.py
 ├── fixtures/
 │   └── search-catalog.ts   # 43 tools and 30 labelled queries for search quality
-├── unit/                   # Unit tests for individual modules (51 files)
+├── unit/                   # Unit tests for individual modules (53 files)
 │   ├── auth-confirmer.test.ts             # Model second opinion on auth errors
 │   ├── call-script.test.ts
 │   ├── call-suggester.test.ts             # Proposals and the --run gates

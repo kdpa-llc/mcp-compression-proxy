@@ -226,6 +226,18 @@ describe('ProxySession', () => {
       expect(await signal()).toBe(1);
     });
 
+    it('does not start watching for a client that left while its first listing was made', async () => {
+      const { client, session, backends, watched } = await watching();
+      const { withClient } = backends;
+      backends.withClient = async (server, operation) => {
+        await session.close();
+        return withClient(server, operation);
+      };
+      await expect(client.listTools()).rejects.toThrow();
+      await session.answered(1000);
+      expect(watched()).toBe(false);
+    });
+
     it('survives a client that has gone', async () => {
       const { client, session, servers, signal, logger } = await watching();
       await client.listTools();
@@ -762,6 +774,50 @@ describe('ProxySession', () => {
       expect(JSON.parse(payloads.read(payload.id, { all: true }).content).rows).toHaveLength(50);
     });
 
+    it.each([
+      ['small', 1],
+      ['large', 50],
+    ])('keeps %s structured data beside a text that is stored', async (_label, rows) => {
+      const structuredContent = { rows: Array.from({ length: rows }, (_, id) => ({ id })) };
+      const { call, payloads } = await start({
+        config: { cli: { payloadThreshold: 100 } },
+        respond: () => ({ content: [{ type: 'text', text: 'word '.repeat(100) }], structuredContent }),
+      });
+      const result = await call('web__fetch');
+      const { payload, structured } = result.structuredContent as {
+        payload: { id: string };
+        structured: { payload?: { id: string } };
+      };
+      expect(payloads.read(payload.id, { all: true }).content).toBe('word '.repeat(100));
+      const kept = structured.payload
+        ? JSON.parse(payloads.read(structured.payload.id, { all: true }).content)
+        : structured;
+      expect(kept).toEqual(structuredContent);
+      expect(result.content).toHaveLength(2);
+      expect(textOf(result)).toContain(structured.payload?.id ?? JSON.stringify(structuredContent));
+    });
+
+    it('does not repeat a stored text that the structured content only wraps', async () => {
+      const body = 'line\n'.repeat(100);
+      const items = Array.from({ length: 40 }, (_, id) => `item ${id}`);
+      let answer: CallToolResult = {
+        content: [{ type: 'text', text: body }],
+        structuredContent: { content: body },
+      };
+      const { call } = await start({
+        config: { cli: { payloadThreshold: 100 } },
+        respond: () => answer,
+      });
+      expect((await call('web__fetch')).content).toHaveLength(1);
+      answer = {
+        content: items.map((text) => ({ type: 'text', text })),
+        structuredContent: { result: items },
+      };
+      const listed = await call('web__fetch');
+      expect(listed.content).toHaveLength(1);
+      expect(listed.structuredContent).not.toHaveProperty('structured');
+    });
+
     it('shapes the structured data behind a summary', async () => {
       const { call } = await start({
         respond: () => ({
@@ -774,6 +830,7 @@ describe('ProxySession', () => {
       );
       expect(shaped.data).toEqual({ issues: [{ id: 7 }] });
       expect(shaped.meta.method).toBe('projection');
+      expect(shaped.text).toBe('Found 1 issue');
     });
 
     it('logs a failure to persist sampled compressions', async () => {

@@ -8,6 +8,7 @@ import type { MCPServerConfig, ServerStatus } from '../types/index.js';
 import { stableJson } from '../utils/stable-json.js';
 import type { BackendAccess } from './backend-access.js';
 import {
+  DEFAULT_CONNECT_TIMEOUT_SECONDS,
   MCPClientManager,
   buildServerEnv,
   resolveServerConfig,
@@ -315,7 +316,15 @@ export class PooledBackends implements BackendAccess {
     this.callTimeouts = new Map(
       [...servers].map(([name, server]) => [name, server.callTimeout ?? config?.callTimeout])
     );
-    this.connectTimeouts = new Map([...servers].map(([name, server]) => [name, server.timeout]));
+    // The default is for servers that fail to start; only one raised for slow
+    // servers says that they are worth waiting for.
+    const raised = (config?.defaultTimeout ?? 0) > DEFAULT_CONNECT_TIMEOUT_SECONDS;
+    this.connectTimeouts = new Map(
+      [...servers].map(([name, server]) => [
+        name,
+        server.timeout || (raised ? config?.defaultTimeout : undefined),
+      ])
+    );
     const key = stableJson([[...this.aliases].sort(), this.excludePatterns]);
     if (key !== this.catalogKey) {
       this.catalogKey = key;

@@ -1,6 +1,13 @@
-import { describe, it, expect, afterEach } from '@jest/globals';
+import { describe, it, expect, afterEach, beforeEach, jest } from '@jest/globals';
 import { PayloadStore } from '../../src/cli/payload-interceptor.js';
-import { hasShapeSpec, readShapeSpec, shapeAndStore } from '../../src/services/shaped-call.js';
+import type { ResultData } from '../../src/services/result-content.js';
+import {
+  captureCallResult,
+  hasShapeSpec,
+  readShapeSpec,
+  shapeAndStore,
+  shapeCallResult,
+} from '../../src/services/shaped-call.js';
 
 describe('shaped calls', () => {
   const stores: PayloadStore[] = [];
@@ -64,5 +71,65 @@ describe('shaped call edges', () => {
     } finally {
       payloads.destroy();
     }
+  });
+});
+
+describe('a finished call whose output is not all data', () => {
+  let payloads: PayloadStore;
+  beforeEach(() => {
+    payloads = new PayloadStore();
+  });
+  afterEach(() => payloads.destroy());
+
+  const rows = (count: number) => ({ rows: Array.from({ length: count }, (_, id) => ({ id, name: `row ${id}` })) });
+  const resultOf = (value: object, beside: string): { output: string; data: ResultData } => ({
+    output: `${beside}\n${JSON.stringify(value)}`,
+    data: { value, text: beside, beside },
+  });
+  const shape = (result: Parameters<typeof shapeCallResult>[0]) =>
+    shapeCallResult(result, payloads, (source) =>
+      shapeAndStore(source, { want: { rows: [{ id: 'integer' }] } }, payloads, 10_000)
+    );
+  const read = (id: string | undefined) => payloads.read(id as string, { all: true }).content;
+
+  it('is shaped by its data, with the rest beside the answer', async () => {
+    const shaped = await shape(resultOf(rows(2), 'More: cursor=9'));
+    expect(shaped.data).toEqual({ rows: [{ id: 0 }, { id: 1 }] });
+    expect(shaped.text).toBe('More: cursor=9');
+    expect(JSON.parse(read(shaped.source?.id))).toEqual(rows(2));
+
+    expect(await shape(resultOf(rows(1), ''))).not.toHaveProperty('text');
+    expect(await shape({ output: JSON.stringify(rows(1)) })).not.toHaveProperty('text');
+  });
+
+  it('refers to the rest when it is long, or gives it when it cannot be stored', async () => {
+    const long = 'note '.repeat(200);
+    const shaped = await shape(resultOf(rows(1), long));
+    expect(shaped).not.toHaveProperty('text');
+    expect(read(shaped.textPayload?.id)).toBe(long);
+
+    const { capture } = payloads;
+    jest.spyOn(payloads, 'capture').mockImplementation((output, threshold) => {
+      if (output === long) throw new Error('disk full');
+      return capture.call(payloads, output, threshold);
+    });
+    expect((await shape(resultOf(rows(1), long))).text).toBe(long);
+  });
+
+  it('is stored in parts when large, so that the data can still be shaped', () => {
+    const small = resultOf(rows(1), 'Found 1');
+    expect(captureCallResult(small, payloads, 1000)).toEqual({ output: small.output });
+
+    const large = captureCallResult(resultOf(rows(50), 'Found 50'), payloads, 1000);
+    expect(large.output).toMatch(/^Found 50\n/);
+    expect(JSON.parse(read(large.reference?.id))).toEqual(rows(50));
+    expect(captureCallResult(resultOf(rows(50), ''), payloads, 1000).output).not.toMatch(/^\n/);
+
+    const wordy = captureCallResult(resultOf(rows(1), 'word '.repeat(300)), payloads, 1000);
+    expect(wordy.output).toContain(JSON.stringify(rows(1)));
+    expect(read(wordy.reference?.id)).toBe('word '.repeat(300));
+
+    const plain = captureCallResult({ output: 'x'.repeat(2000) }, payloads, 1000);
+    expect(read(plain.reference?.id)).toHaveLength(2000);
   });
 });

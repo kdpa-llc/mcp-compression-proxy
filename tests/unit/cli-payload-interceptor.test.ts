@@ -8,6 +8,7 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   unlinkSync,
   statSync,
@@ -276,6 +277,22 @@ describe('PayloadInterceptor', () => {
 
       expect(paths.map((path) => existsSync(path))).toEqual([false, true, true]);
       expect(store.read(payload.id).content).toBe('kept payload');
+      store.destroy();
+    });
+
+    it('keeps media whose path was given out just now, even past the limit', () => {
+      const store = new PayloadStore({ maxEntries: 1 });
+      const save = (text: string) =>
+        store.saveMedia(Buffer.from(text).toString('base64'), 'image/png').path;
+      const first = save('one');
+      expect([first, save('two')].map((path) => existsSync(path))).toEqual([true, true]);
+
+      // Old, but asked for again.
+      utimesSync(first, new Date(1000), new Date(1000));
+      expect(save('one')).toBe(first);
+      save('three');
+      expect(existsSync(first)).toBe(true);
+      expect(readdirSync(dirname(first)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
       store.destroy();
     });
 

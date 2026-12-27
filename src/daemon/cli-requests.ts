@@ -23,9 +23,14 @@ import {
   type DescribeMode,
 } from '../services/description-rewrite.js';
 import { openAiSamplingHost } from '../services/openai-compressor.js';
-import { shapeSource, textResult, type TextResult } from '../services/result-content.js';
+import { textResult, type TextResult } from '../services/result-content.js';
 import { SessionManager } from '../services/session-manager.js';
-import { readShapeSpec, shapeAndStore, shapeCompletedCall } from '../services/shaped-call.js';
+import {
+  captureCallResult,
+  readShapeSpec,
+  shapeAndStore,
+  shapeCallResult,
+} from '../services/shaped-call.js';
 import { StatsService } from '../services/stats-service.js';
 import type { IPCRequest, IPCResponse, RequestContext } from '../types/index.js';
 import { stableJson } from '../utils/stable-json.js';
@@ -100,7 +105,7 @@ export class CliView {
  * backends stop once nothing else holds them.
  */
 export class CliViews {
-  private readonly views = new Map<string, { view: CliView; lastUsed: number }>();
+  private readonly views = new Map<string, { view: CliView; lastUsed: number; requests: number }>();
   private sweeper: ReturnType<typeof setInterval> | undefined;
 
   constructor(
@@ -112,8 +117,27 @@ export class CliViews {
     return this.views.size;
   }
 
-  /** The view for this directory and environment, created on first use. */
-  get(context: RequestContext): CliView {
+  /** Whether a command is being answered right now. */
+  get busy(): boolean {
+    return [...this.views.values()].some((entry) => entry.requests > 0);
+  }
+
+  /**
+   * Answer a request from the view for its directory and environment, created
+   * on first use. The view stays open until then, however long it takes.
+   */
+  async use<T>(context: RequestContext, answer: (view: CliView) => Promise<T>): Promise<T> {
+    const entry = this.entry(context);
+    entry.requests++;
+    try {
+      return await answer(entry.view);
+    } finally {
+      entry.requests--;
+      entry.lastUsed = this.now();
+    }
+  }
+
+  private entry(context: RequestContext) {
     const env = Object.fromEntries(
       Object.entries(context.env).filter(([name]) => !matchesIgnorePattern(name, VOLATILE_ENV))
     );
@@ -124,19 +148,19 @@ export class CliViews {
       entry = {
         view: this.create({ id: `cli-${key.slice(0, 12)}`, cwd: context.cwd, env: context.env }),
         lastUsed: now,
+        requests: 0,
       };
       this.views.set(key, entry);
       this.startSweeping();
     }
-    entry.lastUsed = now;
-    return entry.view;
+    return entry;
   }
 
   /** Close views idle for longer than the limit. */
   sweep(): void {
     const limit = this.options.idleMs ?? CLI_VIEW_IDLE_MS;
     for (const [key, entry] of this.views) {
-      if (this.now() - entry.lastUsed >= limit) {
+      if (entry.requests === 0 && this.now() - entry.lastUsed >= limit) {
         this.views.delete(key);
         entry.view.close();
       }
@@ -167,6 +191,9 @@ export class CliViews {
   }
 }
 
+/** mcp-cli itself gives up on an answer after 30 seconds. */
+const MAX_LIST_WAIT_MS = 20_000;
+
 /** Build a CLI view over a pool: config from the context, a 15 s tool snapshot. */
 export function cliViewFactory(
   pool: BackendPool,
@@ -177,7 +204,10 @@ export function cliViewFactory(
     new CliView(
       // CLI commands arrive seconds apart; each would otherwise list every
       // backend again.
-      new ClientView(pool, models, services.logger, context, { catalogTtlMs: 15_000 }),
+      new ClientView(pool, models, services.logger, context, {
+        catalogTtlMs: 15_000,
+        catalogMaxWaitMs: MAX_LIST_WAIT_MS,
+      }),
       services,
       models
     );
@@ -218,7 +248,17 @@ export class CliRequests {
       return { id, result: status };
     }
 
-    const cli = this.options.views.get(request.context ?? this.options.fallbackContext);
+    return this.options.views.use(request.context ?? this.options.fallbackContext, (cli) =>
+      this.answer(cli, request, status, options)
+    );
+  }
+
+  private async answer(
+    cli: CliView,
+    { id, method, params }: IPCRequest,
+    status: Record<string, unknown> | undefined,
+    options: { signal?: AbortSignal }
+  ): Promise<IPCResponse> {
     await (status ? cli.view.connected() : cli.view.current());
     if (status) {
       // The servers of the shell that asked; the whole pool is in `backends`.
@@ -337,15 +377,14 @@ export class CliRequests {
           cli.usage.recordSelection(serverName, toolName);
         }
         const executed = await this.executeText(cli, serverName, toolName, args, options);
-        const { output, isError } = executed;
+        const { isError } = executed;
         if (spec && !isError) {
-          const source = shapeSource(executed);
-          const shaped = await shapeCompletedCall(source, payloadStore, () =>
+          const shaped = await shapeCallResult(executed, payloadStore, (source) =>
             shapeAndStore(source, spec, payloadStore, cli.threshold(), cli.model()?.backend)
           );
           return { result: { output: '', isError, payload: shaped.source, shaped } };
         }
-        const captured = payloadStore.capture(output, cli.threshold());
+        const captured = captureCallResult(executed, payloadStore, cli.threshold());
         return { result: { output: captured.output, isError, payload: captured.reference } };
       }
 
@@ -370,10 +409,17 @@ export class CliRequests {
         }
         const { server, tool, arguments: args } = suggestion.proposal;
         cli.usage.recordSelection(server, tool);
-        const { output, isError } = await this.executeText(cli, server, tool, args, options);
-        const captured = payloadStore.capture(output, cli.threshold());
+        const executed = await this.executeText(cli, server, tool, args, options);
+        const captured = captureCallResult(executed, payloadStore, cli.threshold());
         return {
-          result: { suggestion, ran: { output: captured.output, isError, payload: captured.reference } },
+          result: {
+            suggestion,
+            ran: {
+              output: captured.output,
+              isError: executed.isError,
+              payload: captured.reference,
+            },
+          },
         };
       }
 

@@ -50,7 +50,7 @@ missing build fails them with `MODULE_NOT_FOUND`.
 
 | Location | Covers |
 |---|---|
-| `tests/unit/` | modules in isolation, 51 suites |
+| `tests/unit/` | modules in isolation, 53 suites |
 | `tests/integration/` | spawns the built binaries over stdio |
 | `tests/e2e/` | full workflows against mocked clients |
 | `tests/e2e-real/` | real Ollama, and real Needle when `NEEDLE_PYTHON` is set; excluded from the default run |
@@ -156,8 +156,13 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   and ignores compression state and servers that are merely out of reach.
 - **A tool result is reduced to text only by `src/services/result-content.ts`.**
   Picking out `type: 'text'` items by hand silently drops embedded files,
-  images and structured content.
-- **Log a thrown value as `error`.** `createLogger` (`src/utils/logger.ts`)
+  images and structured content. Shape or store a `TextResult` with
+  `shapeCallResult` and `captureCallResult` (`src/services/shaped-call.ts`),
+  which keep its data apart from the text around it.
+- **An error from a connection or a config file may quote a credential.**
+  `redactError` (`src/utils/redact.ts`) and `describeJsonError` clean those at
+  the source; do not log or attach the original as `cause`.
+- **Log a thrown value as `error`.** `loggerOptions` (`src/utils/logger.ts`)
   serializes that key; a bare pino logger prints an `Error` there as `{}`.
 - **Pass `CallOptions` down every call path.** It carries the caller's
   `AbortSignal`, progress and time limit; a path that drops it leaves the

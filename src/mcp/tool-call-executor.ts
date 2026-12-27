@@ -125,7 +125,16 @@ function isRetrySafe(
   );
 }
 
-function callTimeoutMs(manager: BackendAccess, serverName: string, options: CallOptions): number {
+/** Backends that may know how long their client is willing to wait. */
+export interface CallBackends extends BackendAccess {
+  /**
+   * This client's `callTimeout` for a server, in seconds; 0 means no limit.
+   * Undefined, or absent, leaves the default to the caller.
+   */
+  getCallTimeout?(serverName: string): number | undefined;
+}
+
+function callTimeoutMs(manager: CallBackends, serverName: string, options: CallOptions): number {
   const seconds =
     options.timeoutSeconds ?? manager.getCallTimeout?.(serverName) ?? DEFAULT_CALL_TIMEOUT_SECONDS;
   return seconds > 0 ? Math.min(seconds * 1000, MAX_TIMER_MS) : MAX_TIMER_MS;
@@ -147,7 +156,7 @@ function describeTimeout(error: unknown, serverName: string, toolName: string, t
 }
 
 async function attemptToolCall(
-  manager: BackendAccess,
+  manager: CallBackends,
   logger: Logger,
   serverName: string,
   toolName: string,
@@ -177,6 +186,11 @@ async function attemptToolCall(
         if (signal?.aborted) throw new CallCancelledError();
 
         const timeout = callTimeoutMs(manager, serverName, options);
+        // The SDK keeps listening after a request is done, and would cancel
+        // it at the backend when a caller's longer-lived signal aborts.
+        const attempt = new AbortController();
+        const cancel = () => attempt.abort(signal?.reason);
+        signal?.addEventListener('abort', cancel, { once: true });
         try {
           const rawResult = await client.callTool(
             {
@@ -185,7 +199,7 @@ async function attemptToolCall(
             },
             CallToolResultSchema,
             {
-              signal,
+              signal: attempt.signal,
               timeout,
               // Asking for progress is also what lets a report extend the
               // limit, so it is asked for even when no one is listening.
@@ -220,6 +234,8 @@ async function attemptToolCall(
             invalidate('auth-error');
           }
           throw describeTimeout(error, serverName, toolName, timeout);
+        } finally {
+          signal?.removeEventListener('abort', cancel);
         }
       }
     );
@@ -236,7 +252,7 @@ async function attemptToolCall(
  * Automatic replay is restricted to explicitly configured read-only tools.
  */
 export async function callToolWithAuthRecovery(
-  manager: BackendAccess,
+  manager: CallBackends,
   logger: Logger,
   serverName: string,
   toolName: string,

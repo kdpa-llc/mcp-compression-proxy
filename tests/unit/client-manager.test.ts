@@ -767,6 +767,7 @@ describe('MCPClientManager', () => {
       expect(statuses[0].name).toBe('broken');
       expect(statuses[0].connected).toBe(false);
       expect(statuses[0].lastError).toContain('Invalid URL');
+      (StreamableHTTPClientTransport as unknown as jest.Mock).mockReset();
     });
   });
 
@@ -804,6 +805,68 @@ describe('MCPClientManager', () => {
         }),
         'Failed to connect to MCP server'
       );
+    });
+
+    it('should give the SDK the same limit, which is 60 seconds otherwise', async () => {
+      const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+      (Client as unknown as jest.Mock).mockImplementation(() => mockClient);
+      await clientManager.initializeServers([{ name: 'slow', command: 'cmd', timeout: 120 }]);
+      expect(mockClient.connect).toHaveBeenCalledWith(expect.anything(), { timeout: 120_000 });
+    });
+
+    it('should not exit while a server that timed out is still being stopped', async () => {
+      const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+      const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+      (Client as unknown as jest.Mock).mockImplementation(() => ({
+        ...mockClient,
+        connect: jest.fn(() => delayedConnect(5000)),
+      }));
+      // As the SDK's: only the first close waits for the process to end.
+      let stopped: (() => void) | undefined;
+      const close = jest.fn(() =>
+        stopped ? Promise.resolve() : new Promise<void>((resolve) => { stopped = resolve; })
+      );
+      (StdioClientTransport as unknown as jest.Mock).mockImplementation(() => ({ close }));
+
+      await clientManager.install([{ name: 'hung', command: 'cmd', timeout: 0.01 }]);
+      while (!stopped) await new Promise((resolve) => setTimeout(resolve, 5));
+      let down = false;
+      const disconnected = clientManager.disconnectAll().then(() => { down = true; });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(down).toBe(false);
+      stopped();
+      await disconnected;
+      expect(close).toHaveBeenCalledTimes(1);
+      (StdioClientTransport as unknown as jest.Mock).mockReset();
+    });
+
+    it('should not repeat the credentials of a server that cannot be reached', async () => {
+      const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+      const client = {
+        ...mockClient,
+        onerror: undefined as ((error: Error) => void) | undefined,
+        connect: jest.fn<() => Promise<void>>().mockRejectedValueOnce(new Error('No https://me:hunter2@host/ for Bearer tok-123')),
+      };
+      (Client as unknown as jest.Mock).mockImplementation(() => client);
+      const server = {
+        name: 'remote',
+        url: 'https://me:hunter2@host/',
+        headers: { Authorization: 'Bearer tok-123' },
+      };
+      await clientManager.initializeServers([server]);
+      const [status] = clientManager.getServerStatuses();
+      expect(status.lastError).toBe('No https://me:[hidden]@host/ for [hidden]');
+
+      client.connect.mockResolvedValue(undefined);
+      await clientManager.withClient('remote', async () => undefined);
+      client.onerror?.(new Error('refused tok-123'));
+      expect(clientManager.getServerStatuses()[0].lastError).toBe('refused [hidden]');
+      const logged = (['info', 'warn', 'error', 'debug'] as const)
+        .flatMap((level) => (mockLogger[level] as jest.Mock).mock.calls)
+        .map(([fields]) => (fields as { error?: Error }).error?.message ?? '')
+        .join('\n');
+      expect(logged).toContain('[hidden]');
+      expect(logged).not.toMatch(/hunter2|tok-123/);
     });
 
     it('should successfully connect when server responds within timeout', async () => {

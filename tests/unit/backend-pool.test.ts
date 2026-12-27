@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { join } from 'path';
 import type { Logger } from 'pino';
-import type { ConfigResult } from '../../src/config/loader.js';
+import type { ConfigResult, ConfiguredServer } from '../../src/config/loader.js';
 import { BackendPool, backendSpec, VOLATILE_ENV, type ClientContext } from '../../src/mcp/backend-pool.js';
 import type { MCPClientManager, ManagedClientContext } from '../../src/mcp/client-manager.js';
 import type { MCPServerConfig } from '../../src/types/index.js';
@@ -13,7 +13,7 @@ function makeLogger(): Logger {
 }
 
 function configOf(
-  servers: MCPServerConfig[],
+  servers: ConfiguredServer[],
   extra: Partial<NonNullable<ConfigResult>> = {}
 ): NonNullable<ConfigResult> {
   return { servers, excludePatterns: [], noCompressPatterns: [], ...extra };
@@ -291,9 +291,16 @@ describe('BackendPool', () => {
     expect(changed).toHaveBeenCalledTimes(2);
     expect(mine.getConnectTimeout('git')).toBeUndefined();
 
+    // A default that only repeats or lowers the built-in one asks for nothing.
+    await mine.apply(configOf([git], { defaultTimeout: 30 }));
+    expect(mine.getConnectTimeout('git')).toBeUndefined();
+    await mine.apply(configOf([{ ...git, timeout: 0 }], { defaultTimeout: 90 }));
+    expect(mine.getConnectTimeout('git')).toBe(90);
+
+    changed.mockClear();
     stop();
     await mine.apply(configOf([]));
-    expect(changed).toHaveBeenCalledTimes(2);
+    expect(changed).not.toHaveBeenCalled();
     expect(listeners.size).toBe(0);
   });
 

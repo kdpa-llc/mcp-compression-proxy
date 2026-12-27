@@ -6,9 +6,11 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'fs';
 import { join } from 'path';
@@ -52,6 +54,9 @@ export interface PayloadFindResult {
   matches: PayloadFindMatch[];
   truncated: boolean;
 }
+
+/** A media file is not removed sooner: its path is in an answer someone is reading. */
+const MEDIA_GRACE_MS = 60_000;
 
 /** File extensions for the media types tools commonly return. */
 const MEDIA_EXTENSIONS: Record<string, string> = {
@@ -249,7 +254,8 @@ export class PayloadStore {
   /**
    * Keep a binary part of a result - an image, audio, a file - as a file a
    * caller without the bytes can open. Bounded like payloads: past the entry
-   * limit the oldest is removed.
+   * limit the oldest is removed, once whoever was given its path has had a
+   * minute to use it.
    */
   saveMedia(data: string, mimeType: string | undefined): { path: string; bytes: number } {
     const content = Buffer.from(data, 'base64');
@@ -258,9 +264,20 @@ export class PayloadStore {
     const directory = this.getPayloadDir();
     const filename = `mcp_media_${hash}.${extension}`;
     const path = join(directory, filename);
-    if (!existsSync(path)) {
+    if (existsSync(path)) {
+      const now = new Date();
+      utimesSync(path, now, now); // handed out again, so not old
+    } else {
       this.evictMedia(directory);
-      writeFileSync(path, content, { mode: 0o600 });
+      // Renamed into place: a write that fails half way leaves no file that
+      // looks complete.
+      const partial = `${path}.${process.pid}.tmp`;
+      try {
+        writeFileSync(partial, content, { mode: 0o600 });
+        renameSync(partial, path);
+      } finally {
+        rmSync(partial, { force: true });
+      }
     }
     return { path, bytes: content.length };
   }
@@ -279,8 +296,9 @@ export class PayloadStore {
         }
       })
       .sort((left, right) => left.savedAt - right.savedAt);
-    for (const { path } of byAge.slice(0, byAge.length - this.maxEntries + 1)) {
-      rmSync(path, { force: true });
+    const recent = Date.now() - MEDIA_GRACE_MS;
+    for (const { path, savedAt } of byAge.slice(0, byAge.length - this.maxEntries + 1)) {
+      if (savedAt < recent) rmSync(path, { force: true });
     }
   }
 

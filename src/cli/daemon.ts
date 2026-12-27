@@ -4,6 +4,7 @@ import net from 'net';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { pino } from 'pino';
 import { CompressionCache } from '../services/compression-cache.js';
 import { loadJSONServers, type ConfigResult } from '../config/loader.js';
 import { PayloadStore } from './payload-interceptor.js';
@@ -16,7 +17,7 @@ import { CliRequests, CliViews, cliViewFactory } from '../daemon/cli-requests.js
 import { claimPidFile } from '../daemon/launcher.js';
 import { serveRequests } from '../daemon/serve-requests.js';
 import { isAttachRequest, readLine, stringEnv } from '../daemon/protocol.js';
-import { createLogger } from '../utils/logger.js';
+import { loggerOptions } from '../utils/logger.js';
 import { VERSION } from '../version.js';
 
 const RUNTIME_PATHS = getDaemonRuntimePaths();
@@ -69,10 +70,12 @@ async function startDaemon(): Promise<void> {
   } catch (error) {
     settingsError = error;
   }
-  const logger = createLogger(
-    'mcp-cli-daemon',
-    process.env.LOG_LEVEL || settings?.daemonLogLevel || 'info',
-    LOG_FILE
+  const logger = pino(
+    loggerOptions(
+      'mcp-cli-daemon',
+      process.env.LOG_LEVEL || settings?.daemonLogLevel || 'info',
+      LOG_FILE
+    )
   );
   if (settingsError) {
     logger.warn({ error: settingsError }, 'Could not read servers.json; using default daemon settings');
@@ -214,6 +217,7 @@ async function startDaemon(): Promise<void> {
   if (Number.isFinite(idleSeconds) && idleSeconds > 0) {
     const idleMs = idleSeconds * 1000;
     const idleTimer = setInterval(() => {
+      if (views.busy) touch(); // a long call is not a quiet period
       if (host.size === 0 && Date.now() - lastActivity >= idleMs) {
         void shutdown(`idle for ${idleSeconds}s`);
       }

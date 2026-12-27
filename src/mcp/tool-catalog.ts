@@ -75,6 +75,8 @@ interface CatalogBackends extends BackendAccess {
   getToolsRevision?(serverName: string): number | undefined;
   /** Told when a backend's tools, or the configuration, may have changed. */
   onToolsChanged?(listener: () => void): () => void;
+  /** Seconds this client asked to wait for a server to start, when it did. */
+  getConnectTimeout?(serverName: string): number | undefined;
 }
 
 /** How long a listing waits for a backend that has not answered yet. */
@@ -84,6 +86,8 @@ const RETRY_WAIT_MS = 2_000;
 /** Between a sign of change and looking: backends rarely change alone. */
 const CHECK_DELAY_MS = 250;
 const MAX_CHECK_DELAY_MS = 30_000;
+/** After this long without a check, a sign of change is not chatter any more. */
+const QUIET_CHECKS_MS = 60_000;
 
 /** A configured server whose tools a listing is missing, and why. */
 export interface UnavailableServer {
@@ -102,6 +106,8 @@ export interface ToolCatalogOptions {
   staleMs?: number;
   /** Most a listing waits for one backend; a server's own `timeout` replaces it. */
   waitMs?: number;
+  /** Limit on that wait whatever the servers' settings, for a caller that has one itself. */
+  maxWaitMs?: number;
 }
 
 /** What is known of one backend's tools. */
@@ -114,7 +120,13 @@ interface Listing {
   checkedAt?: number;
   /** The backend's tools revision this was read at. */
   revision?: number;
-  request?: { promise: Promise<void>; waitUntil: number };
+  request?: Request;
+}
+
+/** A listing under way, and how long it is worth waiting for. */
+interface Request {
+  promise: Promise<void>;
+  waitUntil: number;
 }
 
 /** Told the current tools; answers whether they were news to it. */
@@ -138,9 +150,11 @@ export class ToolCatalog {
   private checkTimer: ReturnType<typeof setTimeout> | undefined;
   /** Checks in a row that found nothing new; each doubles the next delay. */
   private quietChecks = 0;
+  private lastCheckAt = 0;
   private readonly ttlMs: number;
   private readonly staleMs: number;
   private readonly waitMs: number;
+  private readonly maxWaitMs: number;
 
   constructor(
     private readonly manager: CatalogBackends,
@@ -150,6 +164,7 @@ export class ToolCatalog {
     this.ttlMs = options.ttlMs ?? 3000;
     this.staleMs = options.staleMs ?? 0;
     this.waitMs = options.waitMs ?? LIST_WAIT_MS;
+    this.maxWaitMs = options.maxWaitMs ?? Infinity;
   }
 
   /**
@@ -295,33 +310,44 @@ export class ToolCatalog {
     return listing;
   }
 
+  /** Since the backend was asked; Infinity once its tools may have changed. */
+  private age(serverName: string, { checkedAt, revision }: Listing): number {
+    return checkedAt !== undefined && revision === this.manager.getToolsRevision?.(serverName)
+      ? Date.now() - checkedAt
+      : Infinity;
+  }
+
   /**
    * Bring a listing up to date as far as its caller should wait for it: not at
    * all while a recent one can be served, and never past the deadline of the
    * request in flight, which later callers share.
    */
   private async settle(serverName: string, listing: Listing, maxAgeMs: number): Promise<void> {
-    const current =
-      listing.checkedAt !== undefined &&
-      listing.revision === this.manager.getToolsRevision?.(serverName);
-    const age = current ? Date.now() - (listing.checkedAt as number) : Infinity;
+    const age = this.age(serverName, listing);
     if (age < maxAgeMs) return;
-    const { promise, waitUntil } = this.refresh(serverName, listing);
+    const deadline = Date.now() + this.waitFor(serverName, listing);
+    const joined = listing.request;
+    const request = this.refresh(serverName, listing);
     if (listing.tools && age < this.staleMs) return;
-    const wait = waitUntil - Date.now();
-    if (wait > 0) await settledWithin(promise, wait);
+    const answered = await answeredBy(request, deadline);
+    // One already under way may have read the tools before they changed.
+    if (joined && answered && this.age(serverName, listing) === Infinity) {
+      await answeredBy(this.refresh(serverName, listing), deadline);
+    }
   }
 
-  private refresh(serverName: string, listing: Listing): NonNullable<Listing['request']> {
+  private refresh(serverName: string, listing: Listing): Request {
     if (listing.request) return listing.request;
     const before = listing.tools;
-    const promise = this.fetchServer(serverName, listing)
+    const waitUntil = Date.now() + this.waitFor(serverName, listing);
+    const promise = this.fetchServer(serverName)
       .then(
-        (tools) => {
+        ({ tools, revision }) => {
           const { previous } = listing;
           const unchanged = previous && JSON.stringify(previous) === JSON.stringify(tools);
           listing.tools = listing.previous = unchanged ? previous : tools;
           listing.failure = undefined;
+          listing.revision = revision;
         },
         (error) => {
           this.logger.error({ server: serverName, error }, 'Failed to list tools from server');
@@ -333,12 +359,16 @@ export class ToolCatalog {
       .then(() => {
         listing.checkedAt = Date.now();
         listing.request = undefined;
-        // Whoever asked may have been answered without these. Other changes
-        // wait for a sign from the backend: some describe their tools a little
-        // differently each time, and searching must not announce that.
-        if (listing.tools && !before) this.scheduleCheck();
+        // Whoever asked was answered without these if there were none, or if
+        // they came late. Other changes wait for a sign from the backend: some
+        // describe their tools a little differently each time, and searching
+        // must not announce that.
+        const late = Date.now() >= waitUntil;
+        const news =
+          listing.tools !== before || this.age(serverName, listing) === Infinity;
+        if (listing.tools && (!before || (late && news))) this.scheduleCheck();
       });
-    listing.request = { promise, waitUntil: Date.now() + this.waitFor(serverName, listing) };
+    listing.request = { promise, waitUntil };
     return listing.request;
   }
 
@@ -347,21 +377,27 @@ export class ToolCatalog {
     const failing = listing.failure || (status?.lastError !== undefined && !status.connected);
     if (failing) return RETRY_WAIT_MS;
     const seconds = this.manager.getConnectTimeout?.(serverName);
-    return seconds === undefined ? this.waitMs : seconds * 1000;
+    return Math.min(seconds ? seconds * 1000 : this.waitMs, this.maxWaitMs);
   }
 
-  private async fetchServer(serverName: string, listing: Listing): Promise<CatalogTool[]> {
+  /** A backend's tools, and the revision they were read at: a later one means they are old. */
+  private async fetchServer(serverName: string) {
+    let revision: number | undefined;
     const tools = await this.manager.withClient(serverName, async ({ client }) => {
-      listing.revision = this.manager.getToolsRevision?.(serverName);
+      revision = this.manager.getToolsRevision?.(serverName);
       return listAllTools(client);
     });
-    return tools
-      .filter((tool) => !this.manager.isToolExcluded(serverName, tool.name))
-      .map((tool) => toCatalogTool(serverName, tool));
+    return {
+      revision,
+      tools: tools
+        .filter((tool) => !this.manager.isToolExcluded(serverName, tool.name))
+        .map((tool) => toCatalogTool(serverName, tool)),
+    };
   }
 
   private scheduleCheck(): void {
     if (this.checkTimer || this.listeners.size === 0) return;
+    if (Date.now() - this.lastCheckAt > QUIET_CHECKS_MS) this.quietChecks = 0;
     this.checkTimer = setTimeout(
       () => {
         this.checkTimer = undefined;
@@ -382,7 +418,13 @@ export class ToolCatalog {
     } catch (error) {
       this.logger.warn({ error }, 'Could not look for changed tools');
     }
+    this.lastCheckAt = Date.now();
   }
+}
+
+/** Whether a request was answered by its own deadline and the caller's. */
+function answeredBy({ promise, waitUntil }: Request, deadline: number): Promise<boolean> {
+  return settledWithin(promise, Math.min(waitUntil, deadline) - Date.now());
 }
 
 function describeMissing({ failure }: Listing): string {

@@ -1,4 +1,4 @@
-import pino, { type Logger } from 'pino';
+import type { LoggerOptions } from 'pino';
 
 /**
  * An error as a log line can show it. pino turns an Error into `{}` under any
@@ -20,14 +20,16 @@ export function describeLoggedError(error: unknown, withStack = false): unknown 
 }
 
 /** The log both entry points write: readable lines, to stderr or to a file. */
-export function createLogger(name: string, level: string, destination: string | number): Logger {
-  return pino({
+export function loggerOptions(
+  name: string,
+  level: string,
+  destination: string | number
+): LoggerOptions {
+  const withStack = level === 'debug' || level === 'trace';
+  return {
     name,
     level,
-    serializers: {
-      error: (error: unknown) =>
-        describeLoggedError(error, level === 'debug' || level === 'trace'),
-    },
+    serializers: { error: (error: unknown) => describeLoggedError(error, withStack) },
     transport: {
       target: 'pino-pretty',
       options: {
@@ -38,5 +40,5 @@ export function createLogger(name: string, level: string, destination: string | 
         mkdir: true,
       },
     },
-  });
+  };
 }

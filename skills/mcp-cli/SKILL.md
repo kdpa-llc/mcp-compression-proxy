@@ -51,7 +51,8 @@ mcp-cli call github/list_issues '{"owner":"o","repo":"r"}' \
   one of those values, `?` for optional. JSON output is projected exactly;
   missing fields come back `null` and are listed in `meta.missing`.
 - `--where` keeps the list items relevant to a topic; it may return none.
-- The full output is saved; `source.id` is its payload ID.
+- The full output is saved; `source.id` is its payload ID. What the tool said
+  beside its data is in `text`, or in the payload `textPayload.id`.
 
 Outputs over the size threshold come back as a payload ID instead of text:
 

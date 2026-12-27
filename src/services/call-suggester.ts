@@ -80,9 +80,12 @@ export class CallSuggester {
     );
 
     const tools: CatalogTool[] = [];
-    for (const hit of found.hits) {
-      const tool = await this.catalog.find(hit.server, hit.tool);
-      if (tool) tools.push(tool);
+    const looked = await Promise.allSettled(
+      found.hits.map((hit) => this.catalog.find(hit.server, hit.tool))
+    );
+    for (const outcome of looked) {
+      if (outcome.status === 'rejected') notes.push((outcome.reason as Error).message);
+      else if (outcome.value) tools.push(outcome.value);
     }
     const candidates: SuggestCandidate[] = tools.map((tool) => ({
       server: tool.serverName,

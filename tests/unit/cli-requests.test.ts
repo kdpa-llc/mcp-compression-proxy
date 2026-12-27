@@ -346,14 +346,17 @@ describe('CliViews', () => {
   function fakeView() {
     return { close: jest.fn() } as unknown as CliView;
   }
+  /** The view a request from there is answered with. */
+  const viewOf = (views: CliViews, cwd: string, env: Record<string, string> = {}) =>
+    views.use({ cwd, env }, async (view) => view);
 
-  it('reuses a view per directory and environment, ignoring shell bookkeeping', () => {
+  it('reuses a view per directory and environment, ignoring shell bookkeeping', async () => {
     const create = jest.fn((_context: ClientContext) => fakeView());
     const views = new CliViews(create);
-    const a = views.get({ cwd: '/p', env: { TOKEN: 'a', PWD: '/p', SHLVL: '1' } });
-    expect(views.get({ cwd: '/p', env: { TOKEN: 'a', PWD: '/elsewhere', SHLVL: '3' } })).toBe(a);
-    expect(views.get({ cwd: '/p', env: { TOKEN: 'b' } })).not.toBe(a);
-    expect(views.get({ cwd: '/q', env: { TOKEN: 'a' } })).not.toBe(a);
+    const a = await viewOf(views, '/p', { TOKEN: 'a', PWD: '/p', SHLVL: '1' });
+    expect(await viewOf(views, '/p', { TOKEN: 'a', PWD: '/elsewhere', SHLVL: '3' })).toBe(a);
+    expect(await viewOf(views, '/p', { TOKEN: 'b' })).not.toBe(a);
+    expect(await viewOf(views, '/q', { TOKEN: 'a' })).not.toBe(a);
     expect(views.size).toBe(3);
     expect(create.mock.calls[0][0]).toMatchObject({ id: expect.stringMatching(/^cli-/), cwd: '/p' });
     views.closeAll();
@@ -361,12 +364,37 @@ describe('CliViews', () => {
     expect(views.size).toBe(0);
   });
 
-  it('closes views nobody used for a while', () => {
+  it('keeps a view open while a call runs, however long, and for a while after', async () => {
     let now = 0;
     const views = new CliViews(() => fakeView(), { idleMs: 1000, now: () => now });
-    const old = views.get({ cwd: '/old', env: {} });
+    let finish!: () => void;
+    let used!: CliView;
+    const call = views.use({ cwd: '/p', env: {} }, (view) => {
+      used = view;
+      return new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+    });
+    now = 5000;
+    views.sweep();
+    expect(views.busy).toBe(true);
+    expect(used.close).not.toHaveBeenCalled();
+    finish();
+    await call;
+    views.sweep();
+    expect(views.busy).toBe(false);
+    expect(used.close).not.toHaveBeenCalled();
+    now = 6000;
+    views.sweep();
+    expect(used.close).toHaveBeenCalled();
+  });
+
+  it('closes views nobody used for a while', async () => {
+    let now = 0;
+    const views = new CliViews(() => fakeView(), { idleMs: 1000, now: () => now });
+    const old = await viewOf(views, '/old');
     now = 600;
-    const fresh = views.get({ cwd: '/fresh', env: {} });
+    const fresh = await viewOf(views, '/fresh');
     now = 1000;
     views.sweep();
     expect(old.close).toHaveBeenCalled();
@@ -381,7 +409,7 @@ describe('CliViews', () => {
     jest.useFakeTimers();
     try {
       const views = new CliViews(() => fakeView());
-      const view = views.get({ cwd: '/p', env: {} });
+      const view = await viewOf(views, '/p');
       await jest.advanceTimersByTimeAsync(CLI_VIEW_IDLE_MS + CLI_VIEW_IDLE_MS / 2);
       expect(view.close).toHaveBeenCalled();
       expect(jest.getTimerCount()).toBe(0);

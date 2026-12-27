@@ -268,7 +268,7 @@ mcp-cli call github/list_issues '{"owner":"o","repo":"r"}' \
 - Leaf types are `string`, `number`, `integer`, `boolean`, `object`, `array` or `any`; `open|closed` means one of those values; a trailing `?` makes a field optional.
 - JSON output is projected with no model: nothing is invented, missing fields come back as `null` and are listed in `meta.missing`.
 - `--where` ranks items by shared words, blended with meaning when the local model is configured, and keeps up to `--limit` (default 20). It can return nothing.
-- When a tool answers with a sentence and puts the data in `structuredContent`, the data is what gets shaped.
+- When a tool answers with a sentence and puts the data in `structuredContent`, the data is what gets shaped; the sentence comes along as `text`, or as `textPayload` when it is long.
 - Text output needs the local model to extract fields; those answers are labelled `model-extraction` with the model's confidence.
 - The full output is always saved: `source.id` works with `output read`, `output find` and `output shape`.
 
@@ -391,7 +391,7 @@ Local servers inherit the proxy's environment by default. Set `inheritEnv` to `f
 | `model`                       | none         | Optional [local model](#-optional-local-model)                     |
 | `compressor`                  | none         | [OpenAI-compatible endpoint](#compressor-endpoint) for compression |
 
-A listing or search waits up to 10 seconds for a server that has not answered yet, then goes on without it and picks it up once it does. Give a server that needs longer to start its own `timeout`, and listings wait that long instead.
+A listing or search waits up to 10 seconds for a server that has not answered yet, then goes on without it and picks it up once it does. Give a server that needs longer to start its own `timeout`, or raise `defaultTimeout` above 30, and listings wait that long instead; `mcp-cli` waits 20 seconds at most.
 
 `callTimeout` may also be set per server, and `mcp-cli call` and `mcp-cli script` take `--timeout SECONDS` for one command. Each progress report from the backend starts the limit again, so a long job that reports what it is doing is not cut off. When the limit passes, the client cancels, or an `mcp-cli` command is interrupted, the backend is told to stop. Clients have limits of their own, which this does not extend.
 

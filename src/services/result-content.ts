@@ -1,4 +1,5 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { stableJson } from '../utils/stable-json.js';
 
 type ContentItem = CallToolResult['content'][number];
 
@@ -9,10 +10,19 @@ export interface MediaStore {
 
 /** A result reduced to what text-only callers - mcp-cli, shaping, scripts - can use. */
 export interface TextResult {
+  /** All of it, as text. */
   output: string;
   isError?: boolean;
-  /** The tool's structuredContent, when it sent any. */
-  structured?: unknown;
+  /** Set when the output holds data and something else: what to shape and point into. */
+  data?: ResultData;
+}
+
+export interface ResultData {
+  value: object;
+  /** The tool's text. */
+  text: string;
+  /** The part of the output that is not in the data. */
+  beside: string;
 }
 
 /** An embedded file's text, or undefined for every other kind of content. */
@@ -64,64 +74,100 @@ function describeMedia(data: string, mimeType: string | undefined, name: string,
   }
 }
 
-/**
- * A result for a reader that can only take text. Images, audio and binary
- * files are written to the store and named by path, links are listed, and a
- * result that is only structured content is written out as JSON: a part that
- * cannot be shown is always mentioned, never dropped.
- */
-export function textResult(result: CallToolResult, store: MediaStore): TextResult {
-  const structured = result.structuredContent;
-  const text = joinParts(result, (item) => {
-    switch (item.type) {
-      case 'image':
-      case 'audio':
-        return describeMedia(item.data, item.mimeType, item.type, store);
-      case 'resource':
-        return 'blob' in item.resource
-          ? describeMedia(item.resource.blob, item.resource.mimeType, item.resource.uri, store)
-          : `[${item.resource.uri}]`;
-      case 'resource_link':
-        return `[link: ${item.name} ${item.uri}${item.mimeType ? ` (${item.mimeType})` : ''}]`;
-      default:
-        return undefined;
-    }
-  });
-  return {
-    output: text === '' && structured !== undefined ? JSON.stringify(structured, null, 2) : text,
-    isError: result.isError,
-    ...(structured !== undefined ? { structured } : {}),
-  };
-}
-
-function isJson(text: string): boolean {
-  try {
-    JSON.parse(text);
-    return true;
-  } catch {
-    return false;
+/** Every other kind of part, for a reader that cannot be handed it. */
+function describePart(item: ContentItem, store: MediaStore): string | undefined {
+  switch (item.type) {
+    case 'image':
+    case 'audio':
+      return describeMedia(item.data, item.mimeType, item.type, store);
+    case 'resource':
+      return 'blob' in item.resource
+        ? describeMedia(item.resource.blob, item.resource.mimeType, item.resource.uri, store)
+        : `[${item.resource.uri}]`;
+    case 'resource_link':
+      return `[link: ${item.name} ${item.uri}${item.mimeType ? ` (${item.mimeType})` : ''}]`;
+    default:
+      return undefined;
   }
 }
 
-/** Some SDKs wrap a tool's plain text as `{"result": "..."}`; that adds nothing to the text. */
-function wrapsText(structured: unknown): boolean {
-  const entries = Object.entries(structured as object);
-  return entries.length === 1 && entries[0][0] === 'result' && typeof entries[0][1] === 'string';
+/**
+ * A result for a reader that can only take text. Images, audio and binary
+ * files are written to the store and named by path, links are listed, and
+ * structured content the text does not already give follows it as JSON: a
+ * part that cannot be shown is always mentioned, never dropped.
+ */
+export function textResult(result: CallToolResult, store: MediaStore): TextResult {
+  const { isError, structuredContent } = result;
+  const described: string[] = [];
+  const text = joinParts(result, (item) => {
+    const line = describePart(item, store);
+    if (line !== undefined) described.push(line);
+    return line;
+  });
+  if (text === '') {
+    return { output: structuredContent ? JSON.stringify(structuredContent) : '', isError };
+  }
+  const others = described.join('\n');
+  const structured = structuredData(result);
+  if (structured) {
+    const { value, repeatsText } = structured;
+    return {
+      output: repeatsText ? text : `${text}\n${JSON.stringify(value)}`,
+      isError,
+      data: { value, text, beside: repeatsText ? others : text },
+    };
+  }
+  const said = inlineText(result);
+  const value = others === '' ? undefined : parseData(said);
+  return { output: text, isError, ...(value ? { data: { value, text: said, beside: others } } : {}) };
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The object or list a text holds as JSON. A number or a word is just text. */
+function parseData(text: string): object | undefined {
+  const parsed = parseJson(text);
+  return typeof parsed === 'object' && parsed !== null ? parsed : undefined;
+}
+
+/** Whether a text is this value: the string itself, or anything as JSON. */
+function gives(text: string, value: unknown): boolean {
+  if (text === value) return true;
+  const parsed = parseJson(text);
+  return parsed !== undefined && stableJson(parsed) === stableJson(value);
 }
 
 /**
- * The structured form of a result whose text is not JSON, or undefined when
- * the text is all there is. Tools often answer with a sentence for people and
- * the data itself beside it; the data is what a shape or a reference means.
+ * The structured content of a result, unless its text is that data already.
+ *
+ * Tools often answer with a sentence for people and the data itself beside
+ * it; the data is what a shape or a reference means. Others send their data
+ * as JSON text too, or repeat the text as `{"result": "..."}`, which adds
+ * nothing to it. A list may come as one text part per item: then the
+ * structured form is better to work on, but holds nothing new to read.
  */
-export function structuredBeyondText(result: TextResult): unknown {
-  if (typeof result.structured !== 'object' || result.structured === null) return undefined;
-  if (wrapsText(result.structured) || isJson(result.output)) return undefined;
-  return result.structured;
-}
-
-/** What to shape: the tool's structured data where its text is only a summary. */
-export function shapeSource(result: TextResult): string {
-  const structured = structuredBeyondText(result);
-  return structured === undefined ? result.output : JSON.stringify(structured);
+export function structuredData(
+  result: CallToolResult
+): { value: object; repeatsText: boolean } | undefined {
+  const value = result.structuredContent;
+  const text = inlineText(result);
+  if (!value || parseData(text)) return undefined;
+  const values = Object.values(value);
+  if (values.length === 0) return undefined;
+  if (values.length > 1) return { value, repeatsText: false };
+  const [only] = values;
+  if (gives(text, only)) return undefined;
+  const parts = result.content.flatMap((item) => (item.type === 'text' ? [item.text] : []));
+  const repeatsText =
+    Array.isArray(only) &&
+    only.length === parts.length &&
+    only.every((item, index) => gives(parts[index], item));
+  return { value, repeatsText };
 }

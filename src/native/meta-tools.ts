@@ -7,8 +7,8 @@ import type { ToolSearch } from '../search/tool-search.js';
 import type { UsageLog } from '../search/usage-log.js';
 import { CallSuggester } from '../services/call-suggester.js';
 import { auditCompression } from '../services/compression-audit.js';
-import { readShapeSpec, shapeAndStore, shapeCompletedCall } from '../services/shaped-call.js';
-import { shapeSource, type TextResult } from '../services/result-content.js';
+import { readShapeSpec, shapeAndStore, shapeCallResult } from '../services/shaped-call.js';
+import type { TextResult } from '../services/result-content.js';
 import { toolArguments } from '../utils/tool-arguments.js';
 
 const PREFIX = 'mcp-compression-proxy__';
@@ -269,9 +269,8 @@ export class MetaTools {
 
     const executed = await this.deps.executeText(server, tool, toolArgs, options);
     if (executed.isError) return errorText(executed.output);
-    const source = shapeSource(executed);
     return json(
-      await shapeCompletedCall(source, this.deps.payloadStore, () =>
+      await shapeCallResult(executed, this.deps.payloadStore, (source) =>
         shapeAndStore(source, spec, this.deps.payloadStore, this.deps.threshold(), this.deps.model())
       )
     );

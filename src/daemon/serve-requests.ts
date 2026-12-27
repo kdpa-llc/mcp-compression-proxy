@@ -35,13 +35,11 @@ export function serveRequests(
   };
   const handleLine = (line: string) => {
     if (!line.trim()) return;
-    let request: IPCRequest;
-    try {
-      request = JSON.parse(line) as IPCRequest;
-    } catch {
+    const request = parseRequest(line);
+    if (!request) {
       options.logger.error({ line: line.slice(0, 200) }, 'Failed to parse IPC request');
       // Without an answer the sender would wait for one that never comes.
-      respond({ id: '', error: { code: -1, message: 'The request is not valid JSON' } });
+      respond({ id: '', error: { code: -1, message: 'The request is not a JSON object' } });
       return;
     }
     options.onActivity?.();
@@ -64,4 +62,13 @@ export function serveRequests(
   receive(first.rest);
   socket.on('data', receive);
   socket.resume();
+}
+
+function parseRequest(line: string): IPCRequest | undefined {
+  try {
+    const request: unknown = JSON.parse(line);
+    return typeof request === 'object' && request !== null ? (request as IPCRequest) : undefined;
+  } catch {
+    return undefined;
+  }
 }

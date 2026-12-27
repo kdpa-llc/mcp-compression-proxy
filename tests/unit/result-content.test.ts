@@ -3,8 +3,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import {
   inlineText,
   isInlineText,
-  shapeSource,
-  structuredBeyondText,
+  structuredData,
   textResult,
   type MediaStore,
 } from '../../src/services/result-content.js';
@@ -79,9 +78,9 @@ describe('result content', () => {
   });
 
   it('writes out a result that is only structured content', () => {
-    const { output, structured } = render([], { structuredContent: { answer: 42 } });
-    expect(JSON.parse(output)).toEqual({ answer: 42 });
-    expect(structured).toEqual({ answer: 42 });
+    const { output, data } = render([], { structuredContent: { answer: 42 } });
+    expect(output).toBe('{"answer":42}');
+    expect(data).toBeUndefined();
     expect(render([]).output).toBe('');
   });
 
@@ -93,25 +92,61 @@ describe('result content', () => {
     expect(content.map(isInlineText)).toEqual([true, true, false, false]);
   });
 
-  describe('structured data beside the text', () => {
-    it('is what shaping reads when the text is only a summary', () => {
-      const structured = { items: [1, 2] };
-      expect(structuredBeyondText({ output: 'Found 2 items', structured })).toBe(structured);
-      expect(shapeSource({ output: 'Found 2 items', structured })).toBe('{"items":[1,2]}');
+  describe('data beside something else', () => {
+    const says = (...texts: string[]): Content => texts.map((text) => ({ type: 'text', text }));
+    const image: Content[number] = { type: 'image', data: 'AAAA', mimeType: 'image/png' };
+    const saved = '[image: image/png, 3 bytes, saved to /saved/file]';
+
+    it('is shown after the text and kept apart from it', () => {
+      const structuredContent = { items: [1, 2] };
+      expect(render(says('Found 2 items'), { structuredContent })).toMatchObject({
+        output: 'Found 2 items\n{"items":[1,2]}',
+        data: { value: structuredContent, text: 'Found 2 items', beside: 'Found 2 items' },
+      });
+      expect(render([image], { structuredContent })).toMatchObject({
+        output: `${saved}\n{"items":[1,2]}`,
+        data: { value: structuredContent, beside: saved },
+      });
     });
 
     it.each([
-      ['there is none', { output: 'text' }],
-      ['the text is already JSON', { output: '{"a":1}', structured: { a: 1, b: 2 } }],
-      ['it only wraps the text', { output: 'text', structured: { result: 'text' } }],
-      ['it is null', { output: 'text', structured: null }],
-    ])('is left alone when %s', (_label, result) => {
-      expect(structuredBeyondText(result)).toBeUndefined();
-      expect(shapeSource(result)).toBe(result.output);
+      ['a number', '2', { count: 2, items: ['a', 'b'] }],
+      ['one of several values', 'done', { status: 'done', id: 7 }],
+    ])('is not hidden by a text that is only %s', (_label, text, structuredContent) => {
+      expect(render(says(text), { structuredContent }).data?.value).toBe(structuredContent);
     });
 
-    it('is used when "result" holds data rather than text', () => {
-      expect(shapeSource({ output: 'a\nb', structured: { result: ['a', 'b'] } })).toBe('{"result":["a","b"]}');
+    it.each<[string, string[], Record<string, unknown> | undefined]>([
+      ['there is none', ['text'], undefined],
+      ['it is empty', ['text'], {}],
+      ['the text is the data as JSON', ['{ "a": 1 }'], { a: 1 }],
+      ['it repeats the text', ['text'], { result: 'text' }],
+      ['it repeats the text under another name', ['# file\nbody'], { content: '# file\nbody' }],
+      ['it repeats a number', ['42'], { result: 42 }],
+    ])('is left out when %s', (_label, texts, structuredContent) => {
+      const { output, data } = render(says(...texts), { structuredContent });
+      expect(output).toBe(texts.join('\n'));
+      expect(data).toBeUndefined();
+    });
+
+    it('is better to work on, but not shown again, when each text is one item of a list', () => {
+      const structuredContent = { result: ['a', { id: 2 }] };
+      expect(render([...says('a', '{"id": 2}'), image], { structuredContent })).toMatchObject({
+        output: `a\n{"id": 2}\n${saved}`,
+        data: { value: structuredContent, text: `a\n{"id": 2}\n${saved}`, beside: saved },
+      });
+      expect(structuredData({ content: says('a', 'other'), structuredContent })).toEqual({
+        value: structuredContent,
+        repeatsText: false,
+      });
+    });
+
+    it('can be a JSON text with an image', () => {
+      expect(render([...says('{"id":7}'), image])).toMatchObject({
+        output: `{"id":7}\n${saved}`,
+        data: { value: { id: 7 }, text: '{"id":7}', beside: saved },
+      });
+      expect(render([...says('a photo'), image]).data).toBeUndefined();
     });
   });
 });

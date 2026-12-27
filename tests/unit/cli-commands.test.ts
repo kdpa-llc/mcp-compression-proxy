@@ -684,13 +684,19 @@ describe('CLI commands', () => {
       expect(mockSendRequest).not.toHaveBeenCalled();
     });
 
+    it('takes null as no arguments', async () => {
+      mockSendRequest.mockResolvedValueOnce({ id: '1', result: { output: 'ok' } });
+      await handleCall(SOCKET, 'fs/read_file', 'null');
+      expect(mockSendRequest.mock.calls[0][2]).toMatchObject({ arguments: {} });
+    });
+
     it('exits with 1 for invalid JSON payload', async () => {
       await expect(handleCall(SOCKET, 'fs/read_file', 'not-json')).rejects.toThrow('process.exit(1)');
       expect(exitCode).toBe(1);
       expect(stderrLines.some(l => l.includes('Invalid JSON'))).toBe(true);
     });
 
-    it.each(['null', '"a string"', '[]'])('exits with 1 for a non-object JSON payload: %s', async (payload) => {
+    it.each(['"a string"', '[]', '0'])('exits with 1 for a non-object JSON payload: %s', async (payload) => {
       await expect(handleCall(SOCKET, 'fs/read_file', payload)).rejects.toThrow('process.exit(1)');
       expect(exitCode).toBe(1);
       expect(stderrLines.some(l => l.includes('must be an object'))).toBe(true);

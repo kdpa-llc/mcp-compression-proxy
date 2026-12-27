@@ -54,6 +54,21 @@ describe('CallSuggester', () => {
     expect(result.runBlockedBy).toBe('no local model');
   });
 
+  it('goes on without a tool whose server does not answer, and says so', async () => {
+    const { list, find } = catalog;
+    const patchy = {
+      list,
+      find: async (server: string, tool: string) => {
+        if (tool === 'delete_file') throw new Error("Server 'fs' is unavailable: refused");
+        return find(server, tool);
+      },
+    };
+    const search = new ToolSearch(patchy, { getCompressedDescription: () => undefined });
+    const result = await new CallSuggester(search, patchy).suggest('delete or list a file on disk or folder');
+    expect(result.candidates.map(({ tool }) => tool)).toEqual(['list_directory']);
+    expect(result.notes).toContain("Server 'fs' is unavailable: refused");
+  });
+
   it('reports when nothing matches', async () => {
     const { instance } = suggester({});
     const result = await instance.suggest('zzzz qqqq');
