@@ -85,7 +85,7 @@ function parseLeaf(spec: string): Leaf {
 }
 
 /** Accept the same top-level JSON-encoded shape for preflight and projection. */
-function parseWant(want: unknown): unknown {
+export function parseWant(want: unknown): unknown {
   return typeof want === 'string' && /^[[{]/.test(want.trim())
     ? JSON.parse(want)
     : want;
@@ -123,7 +123,8 @@ function normaliseKey(key: string): string {
   return key.toLowerCase().replace(/[_\-\s]/g, '');
 }
 
-function lookup(source: Record<string, unknown>, key: string): { found: boolean; value?: unknown } {
+/** A value by key: as written, ignoring case and `_`/`-`, or as a dotted path. */
+export function lookup(source: Record<string, unknown>, key: string): { found: boolean; value?: unknown } {
   if (Object.prototype.hasOwnProperty.call(source, key)) {
     return { found: true, value: source[key] };
   }

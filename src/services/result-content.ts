@@ -1,5 +1,4 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import { stableJson } from '../utils/stable-json.js';
 
 type ContentItem = CallToolResult['content'][number];
 
@@ -19,10 +18,19 @@ export interface TextResult {
   data?: ResultData;
 }
 
-export interface ResultData {
+/** Data to work on, and the part of the output that is not in it. */
+export interface DataView {
   value: object;
-  /** The part of the output that is not in the data. */
   beside: string;
+}
+
+export interface ResultData extends DataView {
+  /**
+   * The JSON the text holds, where that is put together differently: SDKs wrap
+   * a list as `{"result": [...]}` and write only the list, or its one item, as
+   * text. A caller may go by either, so both can be asked for.
+   */
+  asSaid?: DataView;
 }
 
 /** An embedded file's text, or undefined for every other kind of content. */
@@ -112,22 +120,35 @@ export function textResult(result: CallToolResult, store: MediaStore): TextResul
   if (all === '') {
     return { output: structuredContent ? JSON.stringify(structuredContent) : '', isError };
   }
-  const beside = joinParts(content.filter((item) => item.type !== 'text'), describe);
+  // A tool that writes no text of its own speaks through the file it embeds.
+  const own = ownText(content);
+  const said = own || inlineText(result);
+  const saidValue = parseData(said);
+  const beside = joinParts(
+    content.filter((item) => (own ? item.type !== 'text' : !isInlineText(item))),
+    describe
+  );
+  const text = inlineText(result) || all;
   const structured = structuredData(result);
   if (structured) {
     const { value, repeatsText } = structured;
+    const json = JSON.stringify(value);
     return {
-      output: repeatsText ? all : `${all}\n${JSON.stringify(value)}`,
-      text: inlineText(result) || all,
+      output: repeatsText ? all : `${all}\n${json}`,
+      text,
       isError,
-      data: { value, beside: repeatsText ? beside : all },
+      data: {
+        value,
+        beside: repeatsText ? beside : all,
+        ...(saidValue
+          ? { asSaid: { value: saidValue, beside: repeatsText ? beside : [beside, json].filter(Boolean).join('\n') } }
+          : {}),
+      },
     };
   }
-  const said = ownText(content);
-  const value = beside === '' ? undefined : parseData(said);
-  return value
-    ? { output: all, text: said, isError, data: { value, beside } }
-    : { output: all, text: inlineText(result) || all, isError };
+  return saidValue && beside !== ''
+    ? { output: all, text: said, isError, data: { value: saidValue, beside } }
+    : { output: all, text, isError };
 }
 
 /** The text parts alone, without embedded files. */
@@ -149,11 +170,19 @@ function parseData(text: string): object | undefined {
   return typeof parsed === 'object' && parsed !== null ? parsed : undefined;
 }
 
-/** Whether a text is this value: the string itself, or anything as JSON. */
+/** Whether a text is this value: the string itself, or JSON with all of it. */
 function gives(text: string, value: unknown): boolean {
-  if (text === value) return true;
-  const parsed = parseJson(text);
-  return parsed !== undefined && stableJson(parsed) === stableJson(value);
+  return text === value || covers(parseJson(text), value);
+}
+
+/** Whether nothing of `value` is missing from `said`; a null may be left out. */
+function covers(said: unknown, value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return said === value;
+  if (typeof said !== 'object' || said === null || Array.isArray(said) !== Array.isArray(value)) return false;
+  if (Array.isArray(value) && value.length !== (said as unknown[]).length) return false;
+  return Object.entries(value).every(([key, item]) =>
+    covers((said as Record<string, unknown>)[key] ?? null, item ?? null)
+  );
 }
 
 /**
@@ -162,24 +191,25 @@ function gives(text: string, value: unknown): boolean {
  * Tools often answer with a sentence for people and the data itself beside
  * it; the data is what a shape or a reference means. Others send their data
  * as JSON text too, or repeat the text as `{"result": "..."}`, which adds
- * nothing to it. A list may come as one text part per item: then the
- * structured form is better to work on, but holds nothing new to read.
+ * nothing to it. A list or object may be wrapped like that as well, its text
+ * being the bare list or one part per item: then the structured form is what
+ * the tool's outputSchema describes, but holds nothing new to read.
  */
 export function structuredData(
   result: CallToolResult
 ): { value: object; repeatsText: boolean } | undefined {
   const value = result.structuredContent;
   const texts = [ownText(result.content), inlineText(result)];
-  if (!value || texts.some(parseData)) return undefined;
-  const values = Object.values(value);
-  if (values.length === 0) return undefined;
-  if (values.length > 1) return { value, repeatsText: false };
-  const [only] = values;
-  if (texts.some((text) => gives(text, only))) return undefined;
+  if (!value || Object.keys(value).length === 0) return undefined;
+  if (texts.some((text) => gives(text, value))) return undefined;
+  const [only, ...others] = Object.values(value);
+  if (others.length > 0) return { value, repeatsText: false };
+  const repeated = texts.some((text) => gives(text, only));
+  if (typeof only !== 'object' || only === null) return repeated ? undefined : { value, repeatsText: false };
   const parts = result.content.flatMap((item) => (item.type === 'text' ? [item.text] : []));
-  const repeatsText =
+  const itemByItem =
     Array.isArray(only) &&
     only.length === parts.length &&
     only.every((item, index) => gives(parts[index], item));
-  return { value, repeatsText };
+  return { value, repeatsText: repeated || itemByItem };
 }

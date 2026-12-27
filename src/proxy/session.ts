@@ -298,9 +298,12 @@ export class ProxySession {
   private withinThreshold(result: CallToolResult): CallToolResult {
     const { payloadStore } = this.services;
     const threshold = this.payloadThreshold();
-    const text = payloadStore.capture(inlineText(result), threshold);
-    if (text.reference) {
+    const inline = inlineText(result);
+    if (inline.length > threshold) {
       const data = structuredData(result);
+      // The same data, but as JSON that can be shaped; an embedded file is not in it.
+      const asJson = data?.repeatsText && !result.content.some((item) => item.type !== 'text' && isInlineText(item));
+      const text = payloadStore.capture(asJson ? JSON.stringify(data.value) : inline, 0);
       const kept =
         data && !data.repeatsText
           ? payloadStore.capture(JSON.stringify(data.value), threshold)

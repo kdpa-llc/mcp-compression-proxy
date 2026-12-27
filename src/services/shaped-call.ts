@@ -1,7 +1,7 @@
 import type { CapturedPayload, PayloadReference, PayloadStore } from '../cli/payload-interceptor.js';
 import type { ModelBackend } from '../models/types.js';
-import type { TextResult } from './result-content.js';
-import { shapeOutput, validateShapeSpec, type ShapeMeta, type ShapeSpec } from './output-shaper.js';
+import type { DataView, ResultData, TextResult } from './result-content.js';
+import { lookup, parseWant, shapeOutput, validateShapeSpec, type ShapeMeta, type ShapeSpec } from './output-shaper.js';
 
 /** A payload as reported to the agent: enough to read or search it. */
 export interface PayloadHandle {
@@ -92,16 +92,28 @@ export interface CompletedShapedOutput extends ShapedOutput {
 /** What came beside the data is repeated in a shaped answer up to this length. */
 const MAX_BESIDE_CHARS = 500;
 
+/** The data as the request names it: by the tool's declared fields, or as its text reads. */
+function dataFor(data: ResultData | undefined, spec: ShapeSpec): DataView | undefined {
+  if (!data?.asSaid) return data;
+  const want = parseWant(spec.want);
+  // A list or a filter finds the list inside either.
+  if (typeof want !== 'object' || want === null || Array.isArray(want)) return data;
+  const declared = Object.keys(want).some((key) => lookup(data.value as Record<string, unknown>, key).found);
+  return declared ? data : data.asSaid;
+}
+
 /**
  * Shape what a finished call returned: the data in it, or else all its text.
  * The source is then that data, so it can be shaped again; what came beside
  * it may be a warning or a file the data lacks, so it is handed on too.
  */
 export async function shapeCallResult(
-  { output, data }: TextResult,
+  { output, data: found }: TextResult,
+  spec: ShapeSpec,
   payloadStore: PayloadStore,
   shape: (source: string) => Promise<ShapedOutput>
 ): Promise<CompletedShapedOutput> {
+  const data = dataFor(found, spec);
   const source = data ? JSON.stringify(data.value) : output;
   const shaped = await shapeCompletedCall(source, payloadStore, () => shape(source));
   const text = data?.beside;

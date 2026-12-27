@@ -143,6 +143,47 @@ describe('result content', () => {
       });
     });
 
+    it('is not taken for a JSON text that says something else', () => {
+      const structuredContent = { rows: [{ id: 7 }], total: 1 };
+      const json = JSON.stringify(structuredContent);
+      expect(render([...says('{"status":"ok"}'), file('repo://n', 'notes')], { structuredContent })).toMatchObject({
+        output: `{"status":"ok"}\nnotes\n${json}`,
+        data: {
+          value: structuredContent,
+          beside: '{"status":"ok"}\nnotes',
+          asSaid: { value: { status: 'ok' }, beside: `notes\n${json}` },
+        },
+      });
+      const differs = (text: string, value: Record<string, unknown>) =>
+        structuredData({ content: says(text), structuredContent: value });
+      expect(differs('{"a":[1,2,3]}', { a: [1, 2] })).toBeDefined();
+      expect(differs('{"a":[1]}', { a: { 0: 1 } })).toBeDefined();
+      expect(differs('{"a":1}', { a: { b: 1 } })).toBeDefined();
+      expect(differs('{"a":1}', { a: null })).toBeDefined();
+      expect(differs('null', { result: null })).toBeUndefined();
+      // Saying more, or leaving a null out, is still saying it.
+      expect(differs('{"a":1,"more":true}', { a: 1, b: null })).toBeUndefined();
+    });
+
+    it.each<[string, string, unknown]>([
+      ['a whole list', '[{"id":7},{"id":8}]', [{ id: 7 }, { id: 8 }]],
+      ['its only item', '{"id":7}', [{ id: 7 }]],
+      ['an object', '{"id":7}', { id: 7 }],
+    ])('is the declared form when the text is %s without its wrapper', (_label, text, result) => {
+      const { output, data } = render(says(text), { structuredContent: { result } });
+      expect(output).toBe(text);
+      expect(data).toEqual({ value: { result }, beside: '', asSaid: { value: JSON.parse(text), beside: '' } });
+    });
+
+    it('can be a file that is all the tool says, beside a link', () => {
+      const link: Content[number] = { type: 'resource_link', uri: 'https://x/r', name: 'r' };
+      expect(render([file('repo://d', '{"items":[1]}'), link])).toMatchObject({
+        output: '{"items":[1]}\n[link: r https://x/r]',
+        text: '{"items":[1]}',
+        data: { value: { items: [1] }, beside: '[link: r https://x/r]' },
+      });
+    });
+
     it('never hides an embedded file', () => {
       const report = file('repo://report', 'EMBEDDED REPORT');
       const structuredContent = { result: ['a', 'b'] };

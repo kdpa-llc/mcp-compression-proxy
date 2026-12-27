@@ -807,11 +807,16 @@ describe('ProxySession', () => {
         content: [{ type: 'text', text: body }],
         structuredContent: { content: body },
       };
-      const { call } = await start({
+      const { call, payloads } = await start({
         config: { cli: { payloadThreshold: 100 } },
         respond: () => answer,
       });
+      const stored = async () => {
+        const { payload } = (await call('web__fetch')).structuredContent as { payload: { id: string } };
+        return payloads.read(payload.id, { all: true }).content;
+      };
       expect((await call('web__fetch')).content).toHaveLength(1);
+      expect(await stored()).toBe(body);
       answer = {
         content: items.map((text) => ({ type: 'text', text })),
         structuredContent: { result: items },
@@ -819,6 +824,11 @@ describe('ProxySession', () => {
       const listed = await call('web__fetch');
       expect(listed.content).toHaveLength(1);
       expect(listed.structuredContent).not.toHaveProperty('structured');
+      // Kept as the JSON it is, so that shape_output can work on it...
+      expect(JSON.parse(await stored())).toEqual({ result: items });
+      // ...unless that would lose a file.
+      answer.content.push({ type: 'resource', resource: { uri: 'repo://a', text: 'the file' } });
+      expect(await stored()).toMatch(/^item 0\nitem 1\n[^]*the file$/);
     });
 
     it('shapes the structured data behind a summary', async () => {

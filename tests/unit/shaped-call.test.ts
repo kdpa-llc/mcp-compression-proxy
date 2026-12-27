@@ -86,10 +86,10 @@ describe('a finished call whose output is not all data', () => {
     output: `${beside}\n${JSON.stringify(value)}`,
     data: { value, beside },
   });
-  const shape = (result: Parameters<typeof shapeCallResult>[0]) =>
-    shapeCallResult(result, payloads, (source) =>
-      shapeAndStore(source, { want: { rows: [{ id: 'integer' }] } }, payloads, 10_000)
-    );
+  const shape = (
+    result: Parameters<typeof shapeCallResult>[0],
+    spec: Parameters<typeof shapeCallResult>[1] = { want: { rows: [{ id: 'integer' }] } }
+  ) => shapeCallResult(result, spec, payloads, (source) => shapeAndStore(source, spec, payloads, 10_000));
   const read = (id: string | undefined) => payloads.read(id as string, { all: true }).content;
 
   it('is shaped by its data, with the rest beside the answer', async () => {
@@ -100,6 +100,24 @@ describe('a finished call whose output is not all data', () => {
 
     expect(await shape(resultOf(rows(1), ''))).not.toHaveProperty('text');
     expect(await shape({ output: JSON.stringify(rows(1)) })).not.toHaveProperty('text');
+  });
+
+  it.each<[string, unknown, unknown]>([
+    ['its declared fields', { result: [{ id: 'integer' }] }, { result: [{ id: 7 }] }],
+    ['its declared fields, written as JSON', '{"result":[{"id":"integer"}]}', { result: [{ id: 7 }] }],
+    ['the list in it', [{ id: 'integer' }], [{ id: 7 }]],
+    ['the fields its text shows', { id: 'integer' }, { id: 7 }],
+    ['a type', 'object', { result: [{ id: 7, x: 1 }] }],
+    ['nothing but a filter', undefined, [{ id: 7, x: 1 }]],
+  ])('can be asked for by %s', async (_label, want, answer) => {
+    const item = { id: 7, x: 1 };
+    const data: ResultData = {
+      value: { result: [item] },
+      beside: '',
+      asSaid: { value: item, beside: '' },
+    };
+    const spec = want === undefined ? { where: 'id 7' } : { want };
+    expect((await shape({ output: JSON.stringify(item), data }, spec)).data).toEqual(answer);
   });
 
   it('refers to the rest when it is long, or gives it when it cannot be stored', async () => {

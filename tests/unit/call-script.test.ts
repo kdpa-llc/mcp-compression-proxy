@@ -180,6 +180,31 @@ describe('runCallScript', () => {
     expect(execute).toHaveBeenLastCalledWith('s', 'use', { id: 7, text: 'Found 1' });
   });
 
+  it('points references into the declared form or the text, whichever has the field', async () => {
+    const execute = jest.fn(async (_s: string, tool: string, _args: Record<string, unknown>) =>
+      tool === 'one'
+        ? {
+            output: '{"id":7}',
+            data: { value: { result: [{ id: 7 }] }, beside: '', asSaid: { value: { id: 7 }, beside: '' } },
+          }
+        : { output: 'ok' }
+    );
+    await runCallScript(
+      [
+        { id: 'one', server: 's', tool: 'one' },
+        {
+          id: 'use',
+          server: 's',
+          tool: 'use',
+          arguments: { declared: { $ref: 'one#/result/0/id' }, said: { $ref: 'one#/id' }, whole: { $ref: 'one' } },
+        },
+      ],
+      execute,
+      new PayloadStore()
+    );
+    expect(execute).toHaveBeenLastCalledWith('s', 'use', { declared: 7, said: 7, whole: { id: 7 } });
+  });
+
   it('goes on after any kind of failed step only when the step says so', async () => {
     const execute = jest.fn(async (_s: string, tool: string, _args: Record<string, unknown>) => {
       if (tool === 'throws') throw new Error('refused');

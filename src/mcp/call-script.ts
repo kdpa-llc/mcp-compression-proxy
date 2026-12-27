@@ -64,8 +64,8 @@ export interface CallScriptOptions {
 /** What a finished step offers to references from later ones. */
 interface PriorResult {
   value: unknown;
-  /** Structured data the step returned beside a text that is not JSON. */
-  structured?: unknown;
+  /** Structured data the step returned, where its text is not that already. */
+  structured?: object;
 }
 
 function decodePointerSegment(segment: string): string {
@@ -119,8 +119,13 @@ function resolveReference(
   if (!prior) {
     throw new Error(`Unknown prior step "${stepId}" in reference "${reference}"`);
   }
-  // A pointer needs data to point into; the whole step is still its text.
-  return resolveJsonPointer(pointer === '' ? prior.value : (prior.structured ?? prior.value), pointer);
+  // The whole step is its text. A pointer needs data to point into: the
+  // structured data, or the text's own JSON when only that has the field.
+  const { value, structured } = prior;
+  const [, first = ''] = pointer.split('/');
+  const points =
+    structured && (typeof value !== 'object' || value === null || Object.hasOwn(structured, decodePointerSegment(first)));
+  return resolveJsonPointer(pointer !== '' && points ? structured : value, pointer);
 }
 
 function resolveReferences(
@@ -254,7 +259,7 @@ export async function runCallScript(
       });
       const spec = shapes.get(step.id);
       if (spec && shape && !callResult.isError) {
-        const shaped = await shapeCallResult(callResult, payloadStore, (source) =>
+        const shaped = await shapeCallResult(callResult, spec, payloadStore, (source) =>
           shape(source, spec)
         );
         results.push({

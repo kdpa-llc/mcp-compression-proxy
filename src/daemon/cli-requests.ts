@@ -10,7 +10,7 @@ import type { LocalModel } from '../models/local-model.js';
 import type { ModelRegistry } from '../models/model-registry.js';
 import { ClientView } from '../proxy/client-view.js';
 import type { ProxyServices } from '../proxy/view.js';
-import { ToolSearch } from '../search/tool-search.js';
+import { shortDescription, ToolSearch } from '../search/tool-search.js';
 import { UsageLog } from '../search/usage-log.js';
 import { CallSuggester } from '../services/call-suggester.js';
 import { auditCompression } from '../services/compression-audit.js';
@@ -380,7 +380,7 @@ export class CliRequests {
         const executed = await this.executeText(cli, serverName, toolName, args, options);
         const { isError } = executed;
         if (spec && !isError) {
-          const shaped = await shapeCallResult(executed, payloadStore, (source) =>
+          const shaped = await shapeCallResult(executed, spec, payloadStore, (source) =>
             shapeAndStore(source, spec, payloadStore, cli.threshold(), cli.model()?.backend)
           );
           return { result: { output: '', isError, payload: shaped.source, shaped } };
@@ -617,9 +617,4 @@ export class CliRequests {
       },
     };
   }
-}
-
-/** A compressed or original description cut to ~60 chars for listings. */
-function shortDescription(description: string): string {
-  return description.length > 60 ? description.slice(0, 57) + '...' : description;
 }

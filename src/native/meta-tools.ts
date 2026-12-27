@@ -273,7 +273,7 @@ export class MetaTools {
     const executed = await this.deps.executeText(server, tool, toolArgs, options);
     if (executed.isError) return errorText(executed.output);
     return json(
-      await shapeCallResult(executed, this.deps.payloadStore, (source) =>
+      await shapeCallResult(executed, spec, this.deps.payloadStore, (source) =>
         shapeAndStore(source, spec, this.deps.payloadStore, this.deps.threshold(), this.deps.model())
       )
     );
