@@ -218,7 +218,7 @@ flowchart TD
 | `mcp-cli call <server>/<tool> '<json>'`              | Execute a tool                                     |
 | `mcp-cli call ... --want '<shape>' --where '<text>'` | Execute a tool and return only what you asked for  |
 | `mcp-cli suggest <request> [--run] [--limit N]`      | Candidate tools (default 5) and a proposed call    |
-| `mcp-cli tools`                                      | List compact summaries for every available tool    |
+| `mcp-cli tools [server]`                             | List compact summaries of all tools, or one server |
 | `mcp-cli output find <id> <query>`                   | Search a cached large output                       |
 | `mcp-cli output read <id> [offset] [length\|all]`    | Read a bounded page or the remainder of an output  |
 | `mcp-cli output shape <id> --want/--where ...`       | Shape a cached output                              |

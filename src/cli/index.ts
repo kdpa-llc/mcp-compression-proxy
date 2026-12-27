@@ -22,6 +22,7 @@ import {
 } from './runtime-paths.js';
 import {
   handleTools,
+  unknownCommand,
   handleSearch,
   handleSearchQuality,
   takeLimit,
@@ -50,8 +51,8 @@ const USAGE = `
 mcp-cli — Progressive MCP tool discovery for LLMs
 
 Usage:
-  mcp-cli tools                        List all tools (compressed)
-  mcp-cli search <query> [--limit N]   Ranked search over tool names/descriptions
+  mcp-cli tools [server]               List all tools, or those of one server
+  mcp-cli search <query> [--limit N]   Find tools by what they do or return, best first
   mcp-cli search-quality               How often search ranked the used tool first
   mcp-cli info <server>/<tool>         Get full schema for a tool
   mcp-cli call <server>/<tool> <json> [--want <shape>] [--where <text>] [--limit N]
@@ -446,12 +447,19 @@ async function main(): Promise<void> {
     return;
   }
 
+  // Before anything is started for it.
+  const unknown = unknownCommand(command, USAGE);
+  if (unknown) {
+    console.error(unknown);
+    process.exit(1);
+  }
+
   // All other commands require a running daemon
   await ensureDaemon(runtimePaths, noAutoStart);
 
   switch (command) {
     case 'tools':
-      await handleTools(socketPath);
+      await handleTools(socketPath, filteredArgs[1]);
       break;
 
     case 'search': {
@@ -602,11 +610,6 @@ async function main(): Promise<void> {
     case 'doctor':
       await handleDoctor(socketPath);
       break;
-
-    default:
-      console.error(`Unknown command: ${command}\n`);
-      console.log(USAGE);
-      process.exit(1);
   }
 }
 

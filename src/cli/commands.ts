@@ -1,7 +1,9 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'fs';
 import { dirname, join, relative } from 'path';
 import { NO_TIMEOUT, sendRequest, isDaemonRunning } from './ipc-client.js';
-import { loadJSONServers } from '../config/loader.js';
+import { existingConfigFiles } from '../config/config-chain.js';
+import { configFiles, loadJSONServers, type ConfigResult } from '../config/loader.js';
+import { didYouMean } from '../search/nearest.js';
 import type { UnavailableServer } from '../mcp/tool-catalog.js';
 import type { ServerStatus, ToolEntry, ToolInfoResult } from '../types/index.js';
 import type { SearchQuality } from '../search/usage-log.js';
@@ -11,8 +13,6 @@ import type { SearchQuality } from '../search/usage-log.js';
  *   server/tool_name        Short description
  */
 function formatToolList(tools: ToolEntry[]): string {
-  if (tools.length === 0) return 'No tools found.';
-
   // Calculate column width for alignment
   const names = tools.map((t) => `${t.server}/${t.tool}`);
   const maxLen = Math.min(Math.max(...names.map((n) => n.length)), 40);
@@ -91,11 +91,25 @@ export function mayStartDaemon(): boolean {
   }
 }
 
+function count(number: number, what: string): string {
+  return `${number} ${what}${number === 1 ? '' : 's'}`;
+}
+
+/** Said instead of "nothing found" to someone who has yet to add a server. */
+const NO_SERVERS = 'No MCP servers are configured here. `mcp-cli doctor` says which file to create.';
+
+/** What is wrong with a command the help does not name; undefined for one it does. */
+export function unknownCommand(command: string, usage: string): string | undefined {
+  const commands = new Set([...usage.matchAll(/^ *mcp-cli ([a-z-]+)/gm)].map(([, name]) => name));
+  if (commands.has(command)) return undefined;
+  return `Unknown command: ${command}.${didYouMean(command, [...commands])} \`mcp-cli help\` lists them all.`;
+}
+
 /**
- * mcp-cli tools — list all available tools with compressed descriptions
+ * mcp-cli tools [server] — list the tools of all servers, or of one, with compressed descriptions
  */
-export async function handleTools(socketPath: string): Promise<void> {
-  const response = await sendRequest(socketPath, 'tools');
+export async function handleTools(socketPath: string, server?: string): Promise<void> {
+  const response = await sendRequest(socketPath, 'tools', server === undefined ? undefined : { server });
 
   if (response.error) {
     console.error(`Error: ${response.error.message}`);
@@ -105,14 +119,19 @@ export async function handleTools(socketPath: string): Promise<void> {
   const result = response.result as {
     tools: ToolEntry[];
     count: number;
+    servers?: number;
     unavailable?: UnavailableServer[];
   };
   warnUnavailable(result.unavailable);
+  if (result.count === 0) {
+    console.log(result.servers === 0 ? NO_SERVERS : 'No tools found.');
+    return;
+  }
   console.log(formatToolList(result.tools));
 
   // Summary line
   const serverCount = new Set(result.tools.map((t) => t.server)).size;
-  console.log(`\n(${result.count} tools across ${serverCount} servers)`);
+  console.log(`\n(${count(result.count, 'tool')} from ${count(serverCount, 'server')})`);
 }
 
 /**
@@ -143,12 +162,13 @@ export async function handleSearch(
     count: number;
     total?: number;
     signals?: string[];
+    servers?: number;
     unavailable?: UnavailableServer[];
   };
   warnUnavailable(result.unavailable);
 
   if (result.count === 0) {
-    console.log(`No tools matching "${query}".`);
+    console.log(result.servers === 0 ? NO_SERVERS : `No tools matching "${query}".`);
     return;
   }
 
@@ -584,6 +604,10 @@ export function tailLines(content: string, count: number): string {
   return lines.slice(Math.max(0, lines.length - count)).join('\n');
 }
 
+const EXAMPLE_CONFIG = JSON.stringify({
+  mcpServers: { files: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '/tmp'] } },
+});
+
 /**
  * mcp-cli doctor — validate config and report live backend health
  */
@@ -595,28 +619,15 @@ export async function handleDoctor(socketPath: string): Promise<void> {
   // Uncached on purpose: a doctor reports what is on disk right now.
   // A schema error throws, and an unformatted stack trace here would bury the
   // one thing the user came for.
-  let configuredServers: string[] = [];
+  let config: ConfigResult;
+  const warnings: string[] = [];
   try {
-    const config = loadJSONServers();
-
-    if (!config) {
-      console.log('  ! No servers.json found (user or project level)');
-      console.log('    The proxy will start with management tools only.');
-      healthy = false;
-    } else {
-      configuredServers = config.servers.map((server) => server.name);
-      const disabled = config.servers.filter((server) => server.enabled === false).length;
-
-      console.log(
-        `  ✓ Loaded ${config.servers.length} server(s)${disabled ? `, ${disabled} disabled` : ''}`
-      );
-      if (config.excludePatterns.length > 0) {
-        console.log(`    excludeTools: ${config.excludePatterns.join(', ')}`);
-      }
-      if (config.noCompressPatterns.length > 0) {
-        console.log(`    noCompressTools: ${config.noCompressPatterns.join(', ')}`);
-      }
-    }
+    config = loadJSONServers({
+      log: (line) => {
+        const [, warning] = line.split('WARNING: ');
+        if (warning) warnings.push(warning);
+      },
+    });
   } catch (error) {
     console.log('  ✗ Invalid configuration');
     for (const line of String(error instanceof Error ? error.message : error).split('\n')) {
@@ -625,6 +636,28 @@ export async function handleDoctor(socketPath: string): Promise<void> {
     console.log('\nFix the configuration before checking backend health.');
     process.exit(1);
   }
+
+  if (!config) {
+    const { user, project } = configFiles({});
+    console.log('  ✗ No servers.json found. Create one of these:');
+    console.log(`      ${user}  (used everywhere)`);
+    console.log(`      ${project}  (used in this directory)`);
+    console.log('    It takes the "mcpServers" of other MCP clients as they are, for example:');
+    console.log(`      ${EXAMPLE_CONFIG}`);
+    process.exit(1);
+  }
+
+  const configuredServers = config.servers.filter((server) => server.enabled !== false).map((server) => server.name);
+  const disabled = config.servers.length - configuredServers.length;
+  console.log(`  ✓ Loaded ${config.servers.length} server(s)${disabled ? `, ${disabled} disabled` : ''}`);
+  for (const file of existingConfigFiles({})) console.log(`    from ${file}`);
+  if (config.excludePatterns.length > 0) {
+    console.log(`    excludeTools: ${config.excludePatterns.join(', ')}`);
+  }
+  if (config.noCompressPatterns.length > 0) {
+    console.log(`    noCompressTools: ${config.noCompressPatterns.join(', ')}`);
+  }
+  for (const warning of warnings) console.log(`  ! ${warning}`);
 
   console.log('\nBackends');
 
