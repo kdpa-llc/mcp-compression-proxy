@@ -25,29 +25,58 @@ export class ClientView implements ProxyView {
   readonly backends: PooledBackends;
   readonly catalog: ToolCatalog;
   readonly cwd: string;
+  private configError: string | undefined;
+  private applied: ConfigResult;
   /** Settles once the backends have connected or failed to; never rejects. */
   readonly ready: Promise<void>;
 
   constructor(
     pool: BackendPool,
     models: Pick<ModelRegistry, 'authConfirmer'>,
-    logger: Logger,
+    private readonly logger: Logger,
     readonly context: ClientContext,
     options: ClientViewOptions = {}
   ) {
     this.cwd = context.cwd;
     this.config = lastGoodConfig(
       options.loadConfig ?? createConfigLoader({ cwd: context.cwd, env: context.env }),
-      logger
+      logger,
+      (message) => {
+        this.configError = message;
+      }
     );
     this.backends = pool.client(context, {
       authConfirmer: () => models.authConfirmer(this.config()?.model),
     });
     this.catalog = new ToolCatalog(this.backends, logger, options.catalogTtlMs ?? 3000);
+    this.applied = this.config();
     this.ready = this.backends
-      .apply(this.config())
+      .apply(this.applied)
       .catch((error) => logger.error({ error }, 'Error during backend server initialization'))
       .then(() => this.backends.watch(this.config, options.watchIntervalMs));
+  }
+
+  /**
+   * Settles once the backends are those of the config files as they are now.
+   * The watcher gets there within seconds; a command run right after an edit
+   * should not be answered from before it.
+   */
+  async current(): Promise<void> {
+    await this.ready;
+    const config = this.config();
+    if (config === this.applied) return;
+    this.applied = config;
+    await this.backends
+      .apply(config)
+      .catch((error) => this.logger.error({ error }, 'Failed to apply backend server configuration'));
+  }
+
+  /**
+   * Why this client has no configuration, when its files exist but cannot be
+   * used. Undefined while an earlier version of them is still in force.
+   */
+  unusableConfig(): string | undefined {
+    return this.config() === null ? this.configError : undefined;
   }
 
   /** Let go of the backends; they stop once no other view holds them. */

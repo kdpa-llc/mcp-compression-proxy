@@ -50,7 +50,7 @@ missing build fails them with `MODULE_NOT_FOUND`.
 
 | Location | Covers |
 |---|---|
-| `tests/unit/` | modules in isolation, 49 suites |
+| `tests/unit/` | modules in isolation, 51 suites |
 | `tests/integration/` | spawns the built binaries over stdio |
 | `tests/e2e/` | full workflows against mocked clients |
 | `tests/e2e-real/` | real Ollama, and real Needle when `NEEDLE_PYTHON` is set; excluded from the default run |
@@ -150,6 +150,8 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
 - **A tool result is reduced to text only by `src/services/result-content.ts`.**
   Picking out `type: 'text'` items by hand silently drops embedded files,
   images and structured content.
+- **Log a thrown value as `error`.** `createLogger` (`src/utils/logger.ts`)
+  serializes that key; a bare pino logger prints an `Error` there as `{}`.
 - **Pass `CallOptions` down every call path.** It carries the caller's
   `AbortSignal`, progress and time limit; a path that drops it leaves the
   backend working for a client that has gone. A `CallCancelledError` is not a

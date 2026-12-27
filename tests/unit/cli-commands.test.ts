@@ -38,6 +38,7 @@ import {
   handleStats,
   handleDaemonStatus,
   handleDoctor,
+  mayStartDaemon,
   tailLines,
 } from '../../src/cli/commands.js';
 import { loadJSONServers } from '../../src/config/loader.js';
@@ -90,6 +91,18 @@ describe('CLI commands', () => {
       expect(mockSendRequest).toHaveBeenCalledWith(SOCKET, 'tools');
       expect(stdoutLines.some(l => l.includes('fs/read_file'))).toBe(true);
       expect(stdoutLines.some(l => l.includes('2 tools'))).toBe(true);
+    });
+
+    it('says on stderr which servers the listing is missing', async () => {
+      const unavailable = [{ server: 'github', error: 'connect ECONNREFUSED' }];
+      mockSendRequest.mockResolvedValue({ id: '1', result: { tools: [], hits: [], count: 0, unavailable } });
+
+      await handleTools(SOCKET);
+      await handleSearch(SOCKET, 'issues');
+
+      const warning = 'Warning: github is unavailable, so its tools are not listed: connect ECONNREFUSED';
+      expect(stderrLines.filter((line) => line === warning)).toHaveLength(2);
+      expect(stdoutLines.join('\n')).not.toContain('github');
     });
 
     it('prints "No tools found." when list is empty', async () => {
@@ -948,6 +961,31 @@ describe('CLI commands', () => {
 
     it('handles empty content', () => {
       expect(tailLines('', 5)).toBe('');
+    });
+  });
+
+  describe('mayStartDaemon', () => {
+    const config = { servers: [], excludePatterns: [], noCompressPatterns: [] };
+
+    it.each([
+      ['no configuration', null, true],
+      ['no preference', config, true],
+      ['autoStartDaemon: true', { ...config, cli: { autoStartDaemon: true } }, true],
+      ['autoStartDaemon: false', { ...config, cli: { autoStartDaemon: false } }, false],
+    ])('with %s', (_name, loaded, expected) => {
+      mockLoadConfig.mockImplementation((context) => {
+        context?.log?.('kept off the terminal');
+        return loaded;
+      });
+      expect(mayStartDaemon()).toBe(expected);
+      expect(stderrLines).toEqual([]);
+    });
+
+    it('lets the daemon report a configuration it cannot read', () => {
+      mockLoadConfig.mockImplementation(() => {
+        throw new Error('Invalid JSON');
+      });
+      expect(mayStartDaemon()).toBe(true);
     });
   });
 

@@ -1,6 +1,7 @@
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { PayloadStore } from '../cli/payload-interceptor.js';
 import type { CallOptions } from '../mcp/tool-call-executor.js';
+import type { UnavailableServer } from '../mcp/server-health.js';
 import type { CatalogTool } from '../mcp/tool-catalog.js';
 import type { ModelBackend } from '../models/types.js';
 import type { ToolSearch } from '../search/tool-search.js';
@@ -134,6 +135,8 @@ export interface MetaToolDeps {
   /** Current client default; undefined keeps ToolSearch's default. */
   searchLimit?(): number | undefined;
   usage?: UsageLog;
+  /** Configured servers that cannot be reached, so an empty search is not misread. */
+  unavailable?(): UnavailableServer[];
   compression: {
     getCompressedDescription(serverName: string, toolName: string, liveOriginal?: string): string | undefined;
     applySchemaDescriptions?<T>(serverName: string, toolName: string, schema: T, liveOriginal?: string): T;
@@ -223,10 +226,12 @@ export class MetaTools {
       query,
       Number.isInteger(limit) && limit > 0 ? limit : this.deps.searchLimit?.()
     );
+    const unavailable = this.deps.unavailable?.() ?? [];
     return json({
       tools: result.hits.map(({ server, tool, description }) => ({ server, tool, description })),
       shown: result.hits.length,
       total: result.total,
+      ...(unavailable.length > 0 ? { unavailable } : {}),
     });
   }
 

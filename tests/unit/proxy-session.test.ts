@@ -161,6 +161,16 @@ describe('ProxySession', () => {
       expect(await search(first.call)).toMatchObject({ shown: 15, total: 20 });
     });
 
+    it('names servers it could not search', async () => {
+      const { call, backends } = await start({ servers: searchServers });
+      backends.getServerStatuses = () => [
+        { name: 'fixture', connected: true, state: 'ready' },
+        { name: 'github', connected: false, state: 'failed', lastError: 'connect ECONNREFUSED' },
+      ];
+      const found = JSON.parse(textOf(await call(`${P}search_tools`, { query: 'match' })));
+      expect(found.unavailable).toEqual([{ server: 'github', error: 'connect ECONNREFUSED' }]);
+    });
+
     it('keeps the default of 15 when the client has no configuration', async () => {
       const { call } = await start({ servers: searchServers, noConfig: true });
       const found = JSON.parse(textOf(await call(`${P}search_tools`, { query: 'match' })));
@@ -750,5 +760,22 @@ describe('lastGoodConfig', () => {
     }, logger);
     expect(config()).toBeNull();
     expect(logger.warn).toHaveBeenCalledWith({ error: 'nope' }, expect.any(String));
+  });
+
+  it('tells its owner why the files cannot be used, and when they can again', () => {
+    const results: Array<ConfigResult | Error> = [new Error('Invalid JSON'), null];
+    const onError = jest.fn();
+    const config = lastGoodConfig(
+      () => {
+        const next = results.shift() as ConfigResult | Error;
+        if (next instanceof Error) throw next;
+        return next;
+      },
+      makeLogger(),
+      onError
+    );
+    config();
+    config();
+    expect(onError.mock.calls).toEqual([['Invalid JSON'], [undefined]]);
   });
 });

@@ -3,6 +3,7 @@ import { DEFAULT_PAYLOAD_THRESHOLD } from '../cli/payload-interceptor.js';
 import { matchesIgnorePattern } from '../config/loader.js';
 import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
 import { CallCancelledError } from '../mcp/client-manager.js';
+import { unavailableServers, type UnavailableServer } from '../mcp/server-health.js';
 import { VOLATILE_ENV, type BackendPool, type ClientContext } from '../mcp/backend-pool.js';
 import { callToolWithAuthRecovery, type CallOptions } from '../mcp/tool-call-executor.js';
 import type { LocalModel } from '../models/local-model.js';
@@ -218,7 +219,7 @@ export class CliRequests {
     }
 
     const cli = this.options.views.get(request.context ?? this.options.fallbackContext);
-    await cli.view.ready;
+    await cli.view.current();
     if (status) {
       // The servers of the shell that asked; the whole pool is in `backends`.
       const servers = cli.view.backends.getServerStatuses();
@@ -231,6 +232,12 @@ export class CliRequests {
           totalServers: servers.length,
         },
       };
+    }
+    // Without this a servers.json with a typo answers "no tools found", which
+    // reads as if the tools did not exist.
+    const unusable = method.startsWith('payload-') ? undefined : cli.view.unusableConfig();
+    if (unusable) {
+      return failure(id, new Error(`servers.json cannot be used, so no servers are running.\n${unusable}`));
     }
     try {
       const result = await this.dispatch(cli, method, params ?? {}, {
@@ -271,7 +278,7 @@ export class CliRequests {
               ''
           ),
         }));
-        return { result: { tools, count: tools.length } };
+        return { result: { tools, count: tools.length, ...this.unavailable(cli) } };
       }
 
       case 'search': {
@@ -285,6 +292,7 @@ export class CliRequests {
             count: found.hits.length,
             total: found.total,
             signals: found.signals,
+            ...this.unavailable(cli),
           },
         };
       }
@@ -443,6 +451,11 @@ export class CliRequests {
       default:
         return { error: { code: -1, message: `Unknown method: ${method}` } };
     }
+  }
+
+  private unavailable(cli: CliView): { unavailable?: UnavailableServer[] } {
+    const unavailable = unavailableServers(cli.view.backends.getServerStatuses());
+    return unavailable.length > 0 ? { unavailable } : {};
   }
 
   /** Run a backend tool and reduce its result to what a terminal can show. */

@@ -2,6 +2,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'fs';
 import { dirname, join, relative } from 'path';
 import { NO_TIMEOUT, sendRequest, isDaemonRunning } from './ipc-client.js';
 import { loadJSONServers } from '../config/loader.js';
+import type { UnavailableServer } from '../mcp/server-health.js';
 import type { ServerStatus, ToolEntry, ToolInfoResult } from '../types/index.js';
 import type { SearchQuality } from '../search/usage-log.js';
 
@@ -71,6 +72,26 @@ export function takeTimeout(args: string[]): { rest: string[]; timeout?: number 
 }
 
 /**
+ * Say on stderr which servers' tools are missing from a listing: on stdout it
+ * would end up in whatever parses the list.
+ */
+function warnUnavailable(unavailable: UnavailableServer[] | undefined): void {
+  for (const { server, error } of unavailable ?? []) {
+    console.error(`Warning: ${server} is unavailable, so its tools are not listed: ${error}`);
+  }
+}
+
+/** Whether a command may start the daemon, as cli.autoStartDaemon says. */
+export function mayStartDaemon(): boolean {
+  try {
+    return loadJSONServers({ log: () => undefined })?.cli?.autoStartDaemon !== false;
+  } catch {
+    // The daemon starts regardless of a broken config and reports it better.
+    return true;
+  }
+}
+
+/**
  * mcp-cli tools — list all available tools with compressed descriptions
  */
 export async function handleTools(socketPath: string): Promise<void> {
@@ -81,7 +102,12 @@ export async function handleTools(socketPath: string): Promise<void> {
     process.exit(1);
   }
 
-  const result = response.result as { tools: ToolEntry[]; count: number };
+  const result = response.result as {
+    tools: ToolEntry[];
+    count: number;
+    unavailable?: UnavailableServer[];
+  };
+  warnUnavailable(result.unavailable);
   console.log(formatToolList(result.tools));
 
   // Summary line
@@ -117,7 +143,9 @@ export async function handleSearch(
     count: number;
     total?: number;
     signals?: string[];
+    unavailable?: UnavailableServer[];
   };
+  warnUnavailable(result.unavailable);
 
   if (result.count === 0) {
     console.log(`No tools matching "${query}".`);

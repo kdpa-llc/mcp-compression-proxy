@@ -3,7 +3,6 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { fileURLToPath } from 'url';
 import { join } from 'path';
-import pino from 'pino';
 import { BackendPool } from './mcp/backend-pool.js';
 import { CompressionCache } from './services/compression-cache.js';
 import { loadJSONServersCached } from './config/loader.js';
@@ -17,6 +16,7 @@ import { lastGoodConfig } from './proxy/view.js';
 import { connectToDaemon } from './daemon/connect.js';
 import { launchDaemon } from './daemon/launcher.js';
 import { stringEnv } from './daemon/protocol.js';
+import { createLogger } from './utils/logger.js';
 import { VERSION } from './version.js';
 
 /**
@@ -28,19 +28,8 @@ import { VERSION } from './version.js';
  * way the session is src/proxy/session.ts.
  */
 
-const logger = pino({
-  name: 'mcp-compression-proxy',
-  level: process.env.LOG_LEVEL || 'info',
-  transport: {
-    target: 'pino-pretty',
-    options: {
-      colorize: false,
-      translateTime: 'HH:MM:ss Z',
-      ignore: 'pid,hostname',
-      destination: 2, // Forces output to stderr (FD 2) to keep stdout clean for MCP JSON-RPC
-    },
-  },
-});
+// To stderr (FD 2), keeping stdout clean for MCP JSON-RPC.
+const logger = createLogger('mcp-compression-proxy', process.env.LOG_LEVEL || 'info', 2);
 
 /**
  * How long a backend tool snapshot stays reusable.

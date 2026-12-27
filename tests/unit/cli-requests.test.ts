@@ -81,6 +81,32 @@ describe('CliRequests', () => {
     expect(response.error?.message).toContain('arguments must be a JSON object');
   }, 20000);
 
+  it('reports a servers.json it cannot use, and follows the fix on the next command', async () => {
+    const { ask, fixture: current } = setup({ mcpServers: [{ name: 'mock', comand: 'node' }] });
+    const response = await ask('tools');
+    expect(response.error?.message).toContain('servers.json cannot be used');
+    expect(response.error?.message).toContain("must have required property 'command'");
+    // What was saved earlier can still be read, and status still answers.
+    expect((await ask('payload-read', { id: 'x' })).error?.message).toContain('not found or expired');
+    expect((await ask('daemon-status')).error).toBeUndefined();
+
+    current.writeConfig(mockConfig());
+    expect((await ask('tools')).result).toMatchObject({ count: 3 });
+
+    // Broken again: the last good configuration stays in force.
+    current.writeConfig({ mcpServers: 'none' });
+    expect((await ask('tools')).result).toMatchObject({ count: 3 });
+  }, 20000);
+
+  it('names the servers whose tools a listing is missing', async () => {
+    const { ask } = setup({
+      mcpServers: [...mockConfig().mcpServers, { name: 'broken', command: '/nonexistent/command' }],
+    });
+    const unavailable = [{ server: 'broken', error: expect.stringContaining('ENOENT') }];
+    expect((await ask('tools')).result).toMatchObject({ count: 3, unavailable });
+    expect((await ask('search', { query: 'tool' })).result).toMatchObject({ unavailable });
+  }, 20000);
+
   it('passes on a hang-up and the limit a command gives', async () => {
     const { cli, ask, fixture: current } = setup();
     const context = { cwd: current.project, env: current.env };

@@ -40,18 +40,25 @@ export interface ProxyServices {
  * Reading it then must not fail the tools/list or tool call in flight; the
  * previous configuration stays in force until the file is valid again.
  */
-export function lastGoodConfig(load: () => ConfigResult, logger: Logger): () => ConfigResult {
+export function lastGoodConfig(
+  load: () => ConfigResult,
+  logger: Logger,
+  /** Told why the files cannot be used, and undefined once they can. */
+  onError?: (message: string | undefined) => void
+): () => ConfigResult {
   let last: ConfigResult = null;
   let lastError: string | undefined;
   return () => {
     try {
       last = load();
       lastError = undefined;
+      onError?.(undefined);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (message !== lastError) {
         logger.warn({ error: message }, 'Config could not be read; keeping the previous one');
         lastError = message;
+        onError?.(message);
       }
     }
     return last;

@@ -36,6 +36,7 @@ import {
   handlePayloadShape,
   takeShapeOptions,
   takeTimeout,
+  mayStartDaemon,
   handlePayloadRead,
   handlePayloadFind,
   handleScript,
@@ -298,7 +299,7 @@ async function ensureDaemon(runtimePaths: DaemonRuntimePaths, noAutoStart: boole
     process.exit(1);
   }
 
-  if (noAutoStart) {
+  if (noAutoStart || !mayStartDaemon()) {
     console.error('Error: Daemon is not running. Start it with: mcp-cli daemon start');
     process.exit(1);
   }

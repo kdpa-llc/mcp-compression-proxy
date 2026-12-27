@@ -37,4 +37,32 @@ describe('ClientView', () => {
     view.close();
     expect(release).toHaveBeenCalled();
   });
+
+  it('applies an edited config before the next command, once, even when that fails', async () => {
+    const logger = { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() } as unknown as Logger;
+    const apply = jest.fn<(config: unknown) => Promise<void>>().mockResolvedValue(undefined);
+    const pool = {
+      client: () => ({ apply, watch: jest.fn(), release: jest.fn() }),
+    } as unknown as BackendPool;
+    const first = { servers: [], excludePatterns: [], noCompressPatterns: [] };
+    let config = first;
+    const view = new ClientView(
+      pool,
+      {} as unknown as ModelRegistry,
+      logger,
+      { id: 'x', cwd: '/p', env: {} },
+      { loadConfig: () => config }
+    );
+    await view.current();
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(view.unusableConfig()).toBeUndefined();
+
+    config = { ...first };
+    apply.mockRejectedValueOnce(new Error('spawn failed'));
+    await view.current();
+    await view.current();
+    expect(apply).toHaveBeenCalledTimes(2);
+    expect(apply).toHaveBeenLastCalledWith(config);
+    expect(logger.error).toHaveBeenCalledWith(expect.anything(), 'Failed to apply backend server configuration');
+  });
 });

@@ -258,6 +258,35 @@ describe('Config Loader', () => {
       expect(() => loadJSONServers()).toThrow('Invalid server configuration');
     });
 
+    it('says what it found without repeating secrets', async () => {
+      const lines: string[] = [];
+      const failure = async (config: unknown): Promise<string> => {
+        writeFileSync(join(testDir, 'servers.json'), JSON.stringify(config));
+        const { loadJSONServers } = await importLoader();
+        try {
+          loadJSONServers({ log: (line: string) => lines.push(line) });
+        } catch (error) {
+          return (error as Error).message;
+        }
+        return 'no error';
+      };
+      const env = { TOKEN: 'hunter2' };
+
+      expect(await failure({ mcpServers: [{ name: 'x', comand: 'node', env }] })).toContain(
+        'Found: "x" with name, comand, env'
+      );
+      expect(await failure({ mcpServers: [{ env }, {}] })).toMatch(
+        /Found: an object with env[^]*Found: an object with no fields/
+      );
+      expect(await failure({ mcpServers: [{ name: 'x', command: 'node', args: 'hunter2' }] })).toContain(
+        'Found: a string'
+      );
+      expect(await failure({ mcpServers: [{ name: 'x', command: 7 }] })).toContain('Found: 7');
+      expect(await failure([1, 2])).toContain('Found: a list of 2');
+      expect(lines.join('\n')).toContain('Validation failed');
+      expect(lines.join('\n')).not.toContain('hunter2');
+    });
+
     it('should validate server name is not empty', async () => {
       const invalidConfig = {
         mcpServers: [

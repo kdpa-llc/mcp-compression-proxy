@@ -16,6 +16,7 @@ import { matchesIgnorePattern } from '../config/loader.js';
 import { DEFAULT_PAYLOAD_THRESHOLD } from '../cli/payload-interceptor.js';
 import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
 import { CallCancelledError } from '../mcp/client-manager.js';
+import { unavailableServers } from '../mcp/server-health.js';
 import type { CatalogTool } from '../mcp/tool-catalog.js';
 import { callToolWithAuthRecovery, type CallOptions } from '../mcp/tool-call-executor.js';
 import type { LocalModel } from '../models/local-model.js';
@@ -154,6 +155,7 @@ export class ProxySession {
       search: this.search,
       searchLimit: () => view.config()?.search?.limit,
       usage: this.usage,
+      unavailable: () => unavailableServers(view.backends.getServerStatuses()),
       compression: {
         getCompressedDescription: (server, tool, original) =>
           compressionCache.getCompressedDescription(server, tool, original),

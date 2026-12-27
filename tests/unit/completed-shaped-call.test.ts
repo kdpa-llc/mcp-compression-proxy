@@ -67,7 +67,7 @@ function cli(
     }
   );
   const view = {
-    view: { ready: Promise.resolve(), backends },
+    view: { current: async () => undefined, unusableConfig: () => undefined, backends },
     usage: { recordSelection() {} },
     threshold: () => options.threshold ?? 10_000,
     model: () => {
