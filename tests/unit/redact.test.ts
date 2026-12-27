@@ -16,6 +16,21 @@ describe('connectionSecrets', () => {
     );
   });
 
+  it('takes every value of a cookie header, and values however they are encoded', () => {
+    const secrets = connectionSecrets({
+      url: 'https://user1:p%40ss%zz@host.example/s/AbCdEfGhIjKlMnOp/mcp?key=k%20ey1&flag',
+      headers: { Cookie: 'session=abc=def; theme=dark', Authorization: 'Basic dXNlcjE6cGFzcw==' },
+    });
+    expect(secrets).toEqual(
+      expect.arrayContaining(['abc=def', 'dXNlcjE6cGFzcw==', 'k%20ey1', 'k ey1', 'p%40ss%zz', 'AbCdEfGhIjKlMnOp'])
+    );
+    expect(connectionSecrets({ url: 'https://user1:p%40ssword@host.example' })).toContain('p@ssword');
+  });
+
+  it('does not take a setting for a credential', () => {
+    expect(connectionSecrets({ headers: { 'X-Debug': 'true', 'X-Cache': 'None' } })).toEqual([]);
+  });
+
   it('hides an address that is none, and has nothing to hide without one', () => {
     expect(connectionSecrets({ url: 'host?token=abc' })).toEqual(['host?token=abc']);
     expect(connectionSecrets({ url: 'https://host.example/github-copilot/mcp' })).toEqual([]);
@@ -37,6 +52,26 @@ describe('redactError', () => {
     expect(shown).toBeInstanceOf(TypeError);
     expect(shown.stack).not.toContain('tok-123');
     expect(error.message).toContain('tok-123');
+  });
+
+  it('hides a short value only where it stands alone', () => {
+    expect(redactError('at least in east-1, EAST or (east)', ['east'])).toBe(
+      'at least in [hidden]-1, [hidden] or ([hidden])'
+    );
+    expect(redactError('is a.b+ here', ['a.b+'])).toBe('is [hidden] here');
+  });
+
+  it('copies errors that cannot be changed, and ones that are their own cause', () => {
+    const frozen = Object.freeze(new TypeError('refused tok-123'));
+    expect(redactError(frozen, ['tok-123'])).toMatchObject({ name: 'TypeError', message: 'refused [hidden]' });
+
+    const aborted = redactError(new DOMException('gave up on tok-123', 'AbortError'), ['tok-123']) as Error;
+    expect(aborted.message).toBe('gave up on [hidden]');
+    expect(aborted).toBeInstanceOf(DOMException);
+
+    const circular = new Error('refused tok-123');
+    circular.cause = circular;
+    expect(redactError(circular, ['tok-123'])).toMatchObject({ message: 'refused [hidden]', cause: '[circular]' });
   });
 
   it('works on errors without a stack and on plain text', () => {

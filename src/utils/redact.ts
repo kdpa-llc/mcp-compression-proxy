@@ -1,8 +1,12 @@
 import type { MCPServerConfig } from '../types/index.js';
 
 const HIDDEN = '[hidden]';
-/** Shorter values also occur in ordinary words, and would hide those. */
+/** Shorter values are found all over ordinary text. */
 const MIN_SECRET_CHARS = 4;
+/** Up to this length a value is hidden only where it stands alone: "east" is in "least". */
+const SHORT_SECRET_CHARS = 8;
+/** Settings, not secrets, and words that errors are made of. */
+const PLAIN_VALUES = /^(true|false|null|none|undefined)$/i;
 /** Headers that say how to talk, not who is talking. */
 const PLAIN_HEADERS = /^(accept|content|user-agent)/i;
 
@@ -17,26 +21,56 @@ const PLAIN_HEADERS = /^(accept|content|user-agent)/i;
 export function connectionSecrets({ url, headers }: Pick<MCPServerConfig, 'url' | 'headers'>): string[] {
   const secrets = Object.entries(headers ?? {})
     .filter(([name]) => !PLAIN_HEADERS.test(name))
-    // Also what follows a scheme such as "Bearer", which is no secret itself.
-    .flatMap(([, value]) => [value, ...value.split(/\s+/).slice(1)]);
+    .flatMap(([, value]) => [value, ...headerParts(value)]);
   if (url && URL.canParse(url)) {
     const { username, password, pathname, search, searchParams } = new URL(url);
     secrets.push(username, password, search, ...searchParams.values());
+    // Quoted by itself, a value may still be encoded.
+    secrets.push(...search.slice(1).split('&').map((pair) => pair.slice(pair.indexOf('=') + 1)));
     secrets.push(...pathname.split('/').filter(looksGenerated));
     // As the config file gives them, before the URL encodes them.
     const [, userInfo = ''] = /^[^:]+:\/\/([^/?#]*)@/.exec(url) ?? [];
-    secrets.push(...userInfo.split(':'));
+    secrets.push(...userInfo.split(':'), ...userInfo.split(':').map(decoded));
   } else if (url) {
     secrets.push(url);
   }
   return [...new Set(secrets)]
-    .filter((secret) => secret.length >= MIN_SECRET_CHARS)
+    .filter((secret) => secret.length >= MIN_SECRET_CHARS && !PLAIN_VALUES.test(secret))
     .sort((left, right) => right.length - left.length);
+}
+
+/**
+ * What a header holds besides names: the values of `session=...; theme=...`,
+ * and what follows a scheme such as "Bearer".
+ */
+function headerParts(value: string): string[] {
+  return value.split(/[;,]/).flatMap((part) => {
+    const [first, ...rest] = part.trim().split(/\s+/);
+    const [, given = ''] = /^[\w.-]+=(.+)$/.exec(first) ?? [];
+    return [given, ...rest];
+  });
+}
+
+function decoded(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
 }
 
 /** Some hosted servers are addressed by a token in the path: `/s/<token>/mcp`. */
 function looksGenerated(segment: string): boolean {
-  return segment.length >= 24 || (segment.length >= 12 && /\d/.test(segment));
+  const mixed = /\d/.test(segment) || (/[a-z]/.test(segment) && /[A-Z]/.test(segment));
+  return segment.length >= 24 || (segment.length >= 12 && mixed);
+}
+
+function hide(text: string, secrets: string[]): string {
+  return secrets.reduce((hidden, secret) => {
+    if (secret.length > SHORT_SECRET_CHARS) return hidden.replaceAll(secret, HIDDEN);
+    const literal = secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return hidden.replace(new RegExp(`(?<![a-z0-9])${literal}(?![a-z0-9])`, 'gi'), HIDDEN);
+  }, text);
 }
 
 /**
@@ -44,21 +78,25 @@ function looksGenerated(segment: string): boolean {
  * error of the same class, since callers tell failures apart by that. One
  * that does not mention them is returned as it is.
  */
-export function redactError(error: unknown, secrets: string[]): unknown {
-  const hide = (text: string) =>
-    secrets.reduce((hidden, secret) => hidden.replaceAll(secret, HIDDEN), text);
-  if (typeof error === 'string') return hide(error);
+export function redactError(error: unknown, secrets: string[], seen = new Set<unknown>()): unknown {
+  if (typeof error === 'string') return hide(error, secrets);
   if (typeof error !== 'object' || error === null) return error;
+  if (seen.has(error)) return '[circular]';
+  seen.add(error);
 
   const { message, stack, cause } = error as Error;
   if (typeof message !== 'string') return error;
   const safe = {
-    message: hide(message),
-    stack: stack === undefined ? undefined : hide(stack),
-    cause: redactError(cause, secrets),
+    message: hide(message, secrets),
+    stack: stack === undefined ? undefined : hide(stack, secrets),
+    cause: redactError(cause, secrets, seen),
   };
   if (safe.message === message && safe.stack === stack && safe.cause === cause) return error;
-  const copy = Object.create(Object.getPrototypeOf(error), Object.getOwnPropertyDescriptors(error));
+  const copy = Object.create(Object.getPrototypeOf(error));
+  for (const key of Reflect.ownKeys(error)) {
+    // A frozen error passes its frozen properties on, which could not be replaced.
+    Object.defineProperty(copy, key, { ...Object.getOwnPropertyDescriptor(error, key), configurable: true });
+  }
   for (const [key, value] of Object.entries(safe)) {
     if (value === undefined) continue;
     Object.defineProperty(copy, key, { value, configurable: true, writable: true });
