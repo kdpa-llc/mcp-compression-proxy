@@ -235,10 +235,10 @@ flowchart TD
 | `mcp-cli daemon restart`                             | Restart the local daemon                           |
 | `mcp-cli help [command]`                             | All commands, or one of them                       |
 
-Pass call JSON on stdin when shell quoting becomes awkward:
+Pass call JSON on stdin when shell quoting becomes awkward. `-` stands for it, and waits for however long the JSON takes to arrive:
 
 ```bash
-echo '{"path":"/tmp/notes.md"}' | mcp-cli call filesystem/read_file
+echo '{"path":"/tmp/notes.md"}' | mcp-cli call filesystem/read_file -
 ```
 
 Pass `--no-auto-start` when a command should fail instead of starting the daemon. Pass `--config <path>` (or `MCP_PROXY_CONFIG`) and `--daemon-dir <path>` (or `MCP_DAEMON_BASE_DIR`) to target a non-default profile config or daemon state directory.

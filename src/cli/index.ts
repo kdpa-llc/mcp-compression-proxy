@@ -49,6 +49,7 @@ import {
   handleDoctor,
   tailLines,
 } from './commands.js';
+import { takeCallPayload, takePayload } from './stdin-payload.js';
 
 const USAGE = `
 mcp-cli — Progressive MCP tool discovery for LLMs
@@ -58,10 +59,11 @@ Usage:
   mcp-cli search <query> [--limit N]   Find tools by what they do or return, best first
   mcp-cli search-quality               How often search ranked the used tool first
   mcp-cli info <server>/<tool>         Get full schema for a tool
-  mcp-cli call <server>/<tool> <json> [--want <shape>] [--where <text>] [--limit N]
+  mcp-cli call <server>/<tool> <json|-> [--want <shape>] [--where <text>] [--limit N]
                                       [--timeout SECONDS]
                                         Execute a tool; optionally return only
-                                        the fields/items asked for
+                                        the fields/items asked for. - reads the
+                                        JSON from stdin
   mcp-cli suggest <request> [--run] [--limit N]
                                         Propose a tool call for a plain request;
                                         --limit sets how many candidates (default 5)
@@ -70,7 +72,7 @@ Usage:
   mcp-cli output find <id> <query>      Find text in cached large output
   mcp-cli output shape <id> [--want <shape>] [--where <text>]
                                         Shape a cached output
-  mcp-cli script <json> [--timeout SECONDS]
+  mcp-cli script <json|-> [--timeout SECONDS]
                                         Run a declarative MCP call chain
   mcp-cli stats                        Show compression statistics
   mcp-cli compress [--limit N]         Compress descriptions with the configured compressor
@@ -318,32 +320,6 @@ async function ensureDaemon(runtimePaths: DaemonRuntimePaths, noAutoStart: boole
   console.error('Daemon started.');
 }
 
-/**
- * Read JSON payload from stdin if available.
- */
-async function readStdin(): Promise<string | null> {
-  if (process.stdin.isTTY) return null;
-
-  return new Promise((resolve) => {
-    let data = '';
-    process.stdin.setEncoding('utf-8');
-
-    // Give up after 1s rather than hanging on a pipe that never closes. The
-    // timer is unref'd and cleared so it cannot keep the CLI alive after
-    // stdin has already ended.
-    const timer = setTimeout(() => resolve(data.trim() || null), 1000);
-    timer.unref?.();
-
-    process.stdin.on('data', (chunk) => {
-      data += chunk;
-    });
-    process.stdin.on('end', () => {
-      clearTimeout(timer);
-      resolve(data.trim() || null);
-    });
-  });
-}
-
 async function main(): Promise<void> {
   const args = applyRuntimeFlags(process.argv.slice(2));
   const runtimePaths = getDaemonRuntimePaths();
@@ -499,13 +475,7 @@ async function main(): Promise<void> {
         console.error("Usage: mcp-cli call <server>/<tool> '<json_payload>'");
         process.exit(1);
       }
-      // Payload from args or stdin
-      let payload = rest[1] || '';
-      if (!payload) {
-        const stdinData = await readStdin();
-        if (stdinData) payload = stdinData;
-      }
-      if (!payload) payload = '{}';
+      const payload = await takeCallPayload(rest[1], process.stdin);
       await handleCall(socketPath, rest[0], payload, { ...shape, timeout });
       break;
     }
@@ -538,7 +508,7 @@ async function main(): Promise<void> {
       if (action === 'review' || action === 'apply') {
         const source = positional[0];
         if (source === '-' || source === undefined) {
-          proposals = (await readStdin()) ?? undefined;
+          proposals = await takePayload(source, process.stdin);
         } else {
           try {
             proposals = readFileSync(source, 'utf-8');
@@ -602,11 +572,7 @@ async function main(): Promise<void> {
 
     case 'script': {
       const { rest, timeout } = takeTimeout(filteredArgs.slice(1));
-      let payload = rest[0] || '';
-      if (!payload) {
-        const stdinData = await readStdin();
-        if (stdinData) payload = stdinData;
-      }
+      const payload = await takePayload(rest[0], process.stdin);
       if (!payload) {
         console.error('Usage: mcp-cli script <json> [--timeout SECONDS]');
         process.exit(1);
