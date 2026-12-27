@@ -48,6 +48,8 @@ export interface CatalogTool {
   toolName: string;
   description?: string;
   inputSchema: Tool['inputSchema'];
+  /** The shape of its results, from the few servers that declare one. */
+  outputSchema?: Tool['outputSchema'];
   title?: string;
   annotations?: Tool['annotations'];
 }
@@ -58,6 +60,7 @@ function toCatalogTool(serverName: string, tool: Tool): CatalogTool {
     toolName: tool.name,
     description: tool.description,
     inputSchema: tool.inputSchema,
+    ...(tool.outputSchema !== undefined ? { outputSchema: tool.outputSchema } : {}),
     ...(tool.title !== undefined ? { title: tool.title } : {}),
     ...(tool.annotations !== undefined ? { annotations: tool.annotations } : {}),
   };

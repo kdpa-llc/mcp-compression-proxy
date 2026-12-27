@@ -144,7 +144,7 @@ Set `"toolExposure": "lazy"` to list a few discovery tools instead of every back
 | Tool                                  | Does                                                        |
 | ------------------------------------- | ----------------------------------------------------------- |
 | `mcp-compression-proxy__search_tools` | Ranked search over every backend tool                       |
-| `mcp-compression-proxy__get_tool`     | One tool's description, input schema and annotations        |
+| `mcp-compression-proxy__get_tool`     | One tool's description, schemas and annotations             |
 | `mcp-compression-proxy__call_tool`    | Call it, optionally with `want`/`where` to shape the result |
 | `mcp-compression-proxy__suggest_tool` | Candidate tools, and a proposed call with the local model   |
 | `mcp-compression-proxy__shape_output` | Shape a saved large output                                  |
@@ -211,7 +211,7 @@ flowchart TD
 
 | Command                                              | Purpose                                            |
 | ---------------------------------------------------- | -------------------------------------------------- |
-| `mcp-cli search <query> [--limit N]`                 | Ranked search over tool names and descriptions     |
+| `mcp-cli search <query> [--limit N]`                 | Ranked search over what tools do and return        |
 | `mcp-cli info <server>/<tool>`                       | Load the full schema for one tool                  |
 | `mcp-cli call <server>/<tool> '<json>'`              | Execute a tool                                     |
 | `mcp-cli call ... --want '<shape>' --where '<text>'` | Execute a tool and return only what you asked for  |
@@ -461,13 +461,17 @@ python3 -m venv ~/.mcp-compression-proxy/needle
 
 The proxy starts its bundled `needle_bridge.py` with that interpreter on first use, keeps it idle-unreferenced, and stops it after `idleTimeout` seconds (default 600). The first start downloads about 35 MB of weights from Hugging Face; after that it runs offline. Needle's usage telemetry is always switched off. Tool embeddings are cached in `~/.mcp-compression-proxy/embeddings.json`, and rebuilt in the background when `command`, `args` or `env` change, since vectors from different weights cannot be compared.
 
-What to expect, measured on a 43-tool catalog with 30 labelled queries (`tests/fixtures/search-catalog.ts`):
+As of 27 December 2026 a new `cactus-needle` installation (3.2.10) cannot start: the engine it downloads on first use is no longer published. Installations that already have it keep working, and search goes on without the model.
+
+What to expect, measured on a 43-tool catalog with 30 labelled queries:
 
 | Search                   | Right tool first | Right tool in top five |
 | ------------------------ | ---------------- | ---------------------- |
 | Previous substring match | 2 / 30           | 2 / 30                 |
 | BM25, no model           | 17 / 30          | 23 / 30                |
 | BM25 + Needle similarity | 15 / 30          | 26 / 30                |
+
+These were measured on names and descriptions. Search also reads the result fields of tools that declare an `outputSchema`; with those, BM25 alone puts the right tool in the top five for 25 of the 30. [benchmarks/discovery](https://github.com/kdpa-llc/mcp-compression-proxy/tree/main/benchmarks/discovery) has the catalog, a wider comparison and what search still gets wrong.
 
 The model finds paraphrases that share no word with the tool ("remember a fact about a person") at a small cost to first place. Its call proposals and its confidence are less reliable: it chose wrong tools while reporting 0.95-1.0, which is why `suggest --run` requires `readOnlyHint` and grounded arguments as well. `model.confirmAuthFailures` (opt-in) asks it whether a long result matching an auth error pattern is really a failure; the base weights were not accurate enough for that to change anything in testing, so it is meant for fine-tuned weights (`model.args` can point the bridge at them).
 

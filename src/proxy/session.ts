@@ -394,7 +394,7 @@ export class ProxySession {
         ]),
       ],
     ]);
-    for (const { serverName, ...tool } of tools) {
+    for (const { serverName, outputSchema: _notListed, ...tool } of tools) {
       const name = `${serverName}__${tool.toolName}`;
       if (lazy && !matchesIgnorePattern(name, config.pinnedTools ?? [])) continue;
       listed.set(serverName, `${listed.get(serverName) ?? ''}${JSON.stringify(tool)}\n`);

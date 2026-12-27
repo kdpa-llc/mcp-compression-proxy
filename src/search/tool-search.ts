@@ -37,20 +37,61 @@ const SEMANTIC_CANDIDATES = 10;
 const RRF_K = 10;
 /**
  * Semantic similarity counts half as much as a lexical match. Measured with
- * Needle 3 on tests/fixtures/search-catalog.ts (30 queries): lexical alone
- * put the right tool first 17 times and in the top five 23 times; equal
- * weights gave 14 and 26; half weight 15 and 26. Search shows a list, so the
- * top-five gain is worth the small top-one cost.
+ * Needle 3 on the 30 `task` requests of benchmarks/discovery, before search
+ * read result fields: lexical alone put the right tool first 17 times and in
+ * the top five 23 times; equal weights gave 14 and 26; half weight 15 and 26.
+ * Search shows a list, so the top-five gain is worth the small top-one cost.
  */
 const WEIGHTS = { lexical: 1, semantic: 0.5, usage: 0.5 };
+
+/** Result fields read from one schema; the outermost come first and say the most. */
+const MAX_RESULT_FIELDS = 100;
+
+/** A schema never changes, only gets replaced, so each is read once. */
+const resultTexts = new WeakMap<object, string>();
+
+/**
+ * The names and descriptions of the fields a tool's results have. A request
+ * often names what it wants back ("email address of a teammate"), and that
+ * may appear nowhere else: get_users says only "basic profile information".
+ * Measured in benchmarks/discovery.
+ */
+function resultText(schema: object | undefined): string {
+  if (!schema) return '';
+  const known = resultTexts.get(schema);
+  if (known !== undefined) return known;
+
+  const words: string[] = [];
+  const pending: unknown[] = [schema];
+  let fields = 0;
+  // Grows while it is walked: a level at a time, and no nesting is too deep.
+  for (const next of pending) {
+    if (typeof next !== 'object' || next === null) continue;
+    const node = next as Record<string, unknown>;
+    if (typeof node.description === 'string') words.push(node.description);
+    for (const [name, field] of Object.entries(node.properties ?? {})) {
+      if (++fields > MAX_RESULT_FIELDS) break;
+      words.push(name);
+      pending.push(field);
+    }
+    pending.push(node.items);
+    for (const key of ['anyOf', 'oneOf', 'allOf', '$defs', 'definitions']) {
+      pending.push(...Object.values(node[key] ?? {}));
+    }
+  }
+  const text = words.join(' ');
+  resultTexts.set(schema, text);
+  return text;
+}
 
 function normalise(text: string): string {
   return splitWords(text).join(' ');
 }
 
 /**
- * Ranked tool search: BM25 over names and descriptions, fused with model
- * similarity and learned usage when those are available.
+ * Ranked tool search: BM25 over names, descriptions and declared result
+ * fields, fused with model similarity and learned usage when those are
+ * available.
  *
  * Every signal is optional except the lexical one, so search works with no
  * model installed and nothing recorded, and each added signal can only add
@@ -162,7 +203,7 @@ export class ToolSearch {
         name: `${tool.serverName} ${tool.toolName} ${tool.title ?? ''}`,
         text: `${tool.description ?? ''} ${
           this.compression.getCompressedDescription(tool.serverName, tool.toolName, tool.description) ?? ''
-        }`,
+        } ${resultText(tool.outputSchema)}`,
       }))
     );
     if (index === this.index) return;

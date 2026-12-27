@@ -382,4 +382,14 @@ describe('MetaTools edges', () => {
     const described = JSON.parse(text(await bareMeta.call(META_TOOLS.getTool, { server: 'gh', tool: 'bare' })));
     expect(described).toEqual({ server: 'gh', tool: 'bare', description: '', inputSchema: { type: 'object' } });
   });
+
+  it('says what the results of a tool hold when its server does, in as few characters as it can', async () => {
+    const outputSchema = { type: 'object' as const, properties: { email: { type: 'string' } } };
+    const typed = { serverName: 'gh', toolName: 'typed', inputSchema: { type: 'object' as const }, outputSchema };
+    const { meta } = metaWith({ find: async () => typed });
+
+    const described = text(await meta.call(META_TOOLS.getTool, { server: 'gh', tool: 'typed' }));
+    expect(JSON.parse(described).outputSchema).toEqual(outputSchema);
+    expect(described).not.toContain('\n');
+  });
 });

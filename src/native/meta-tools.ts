@@ -50,7 +50,8 @@ const DEFINITIONS: Record<string, Tool> = {
   },
   [META_TOOLS.getTool]: {
     name: META_TOOLS.getTool,
-    description: "Get one backend tool's full description, input schema and annotations.",
+    description:
+      "Get one backend tool's full description, input schema, annotations and, if the server declares it, the outputSchema of its results (field names to use in want).",
     inputSchema: {
       type: 'object',
       properties: { server: { type: 'string' }, tool: { type: 'string' } },
@@ -163,8 +164,9 @@ export interface MetaToolDeps {
   ): Promise<TextResult>;
 }
 
+/** Not indented: a model reads it as well, and it is a third shorter. */
 function json(value: unknown): CallToolResult {
-  return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] };
+  return { content: [{ type: 'text', text: JSON.stringify(value) }] };
 }
 
 function errorText(message: string): CallToolResult {
@@ -247,6 +249,7 @@ export class MetaTools {
       inputSchema:
         this.deps.compression.applySchemaDescriptions?.(server, tool, found.inputSchema, found.description) ??
         found.inputSchema,
+      ...(found.outputSchema !== undefined ? { outputSchema: found.outputSchema } : {}),
       ...(found.title !== undefined ? { title: found.title } : {}),
       ...(found.annotations !== undefined ? { annotations: found.annotations } : {}),
     });
@@ -298,7 +301,7 @@ export class MetaTools {
     return {
       ...ran,
       content: [
-        { type: 'text', text: JSON.stringify({ suggestion }, null, 2) },
+        { type: 'text', text: JSON.stringify({ suggestion }) },
         ...ran.content,
       ],
     };

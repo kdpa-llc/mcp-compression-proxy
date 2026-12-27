@@ -191,6 +191,9 @@ describe('ProxySession', () => {
       expect(await signal()).toBe(1);
       delete servers.extra;
       expect(await signal()).toBe(1);
+      // The shape of results is not part of the listing.
+      servers.docs = [tool('read', 'Read a file.', { outputSchema: { type: 'object' } })];
+      expect(await signal()).toBe(0);
     });
 
     it('does not take the tools of a server out of reach for gone', async () => {

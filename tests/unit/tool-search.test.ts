@@ -121,6 +121,51 @@ describe('ToolSearch', () => {
     expect(top5).toBeGreaterThan(substringTop5 * 3);
   });
 
+  describe('by what a tool returns', () => {
+    const returning = (toolName: string, outputSchema: unknown): CatalogTool => ({
+      serverName: 's',
+      toolName,
+      description: 'Basic information.',
+      inputSchema: { type: 'object' },
+      outputSchema: outputSchema as CatalogTool['outputSchema'],
+    });
+
+    it('finds the names and descriptions of result fields, however they are nested', async () => {
+      const nested = {
+        type: 'object',
+        properties: {
+          users: { type: 'array', items: { $ref: '#/$defs/User' } },
+          odd: null,
+          team: { anyOf: [{ type: 'null' }, { type: 'object', properties: { budget: { type: 'number' } } }] },
+        },
+        $defs: { User: { type: 'object', properties: { mail: { type: 'string', description: 'Postal address' } } } },
+      };
+      const search = searchOver([returning('typed', nested), returning('other', undefined)]);
+
+      for (const query of ['users', 'budget', 'mail', 'postal address']) {
+        expect(keys(await search.search(query))).toEqual(['s/typed']);
+      }
+    });
+
+    it('reads the outermost fields of a schema with very many', async () => {
+      const many = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`field${i}x`, { type: 'string' }]));
+      const search = searchOver([returning('typed', { type: 'object', properties: many })]);
+
+      expect(keys(await search.search('field99x'))).toEqual(['s/typed']);
+      expect(keys(await search.search('field100x'))).toEqual([]);
+    });
+
+    it('notices when they change', async () => {
+      const tools = [returning('typed', { type: 'object', properties: { email: {} } })];
+      const search = searchOver(tools);
+      expect(keys(await search.search('email'))).toEqual(['s/typed']);
+
+      tools[0] = returning('typed', { type: 'object', properties: { phone: {} } });
+      expect(keys(await search.search('email'))).toEqual([]);
+      expect(keys(await search.search('phone'))).toEqual(['s/typed']);
+    });
+  });
+
   it('puts an exactly named tool first', async () => {
     const search = searchOver(catalogTools);
 

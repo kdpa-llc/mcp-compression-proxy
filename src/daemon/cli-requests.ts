@@ -362,6 +362,7 @@ export class CliRequests {
               tool.description,
               cli.policy()
             ),
+            ...(tool.outputSchema !== undefined ? { outputSchema: tool.outputSchema } : {}),
             ...(tool.title !== undefined ? { title: tool.title } : {}),
             ...(tool.annotations !== undefined ? { annotations: tool.annotations } : {}),
           },

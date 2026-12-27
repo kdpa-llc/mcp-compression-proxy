@@ -42,6 +42,19 @@ describe('CliRequests', () => {
     ...extra,
   });
 
+  it('finds a tool by a field of its results, and says what they hold', async () => {
+    const env = { MOCK_TOOL_COUNT: '3', MOCK_OUTPUT_SCHEMA: '1' };
+    const { ask } = setup({
+      mcpServers: [{ name: 'mock', command: process.execPath, args: [MOCK_SERVER], env }],
+    });
+
+    const found = (await ask('search', { query: 'email' })).result as { tools: Array<{ tool: string }> };
+    expect(found.tools.map(({ tool }) => tool)).toEqual(['tool_002']);
+    expect((await ask('info', { server: 'mock', tool: 'tool_002' })).result).toMatchObject({
+      outputSchema: { type: 'object', properties: { email: { type: 'string' } } },
+    });
+  });
+
   it("lists, searches, describes and calls the tools of the shell's own project", async () => {
     const { ask } = setup(mockConfig({ cli: { payloadThreshold: 20 } }));
 
@@ -54,6 +67,7 @@ describe('CliRequests', () => {
 
     const info = (await ask('info', { server: 'mock', tool: 'tool_001' })).result;
     expect(info).toMatchObject({ name: 'tool_001', title: 'Tool One', annotations: { readOnlyHint: true } });
+    expect(info).not.toHaveProperty('outputSchema');
     expect((await ask('info', { server: 'mock', tool: 'nope' })).error?.message).toContain('not found');
 
     const called = (await ask('call', { server: 'mock', tool: 'tool_000', arguments: { input: 'a long input value' } }))

@@ -54,6 +54,10 @@ function tool(index) {
     ...(index === 1
       ? { title: 'Tool One', annotations: { readOnlyHint: true } }
       : {}),
+    // MOCK_OUTPUT_SCHEMA=1: tool_002 says what its results hold.
+    ...(index === 2 && process.env.MOCK_OUTPUT_SCHEMA === '1'
+      ? { outputSchema: { type: 'object', properties: { email: { type: 'string' } } } }
+      : {}),
   };
 }
 

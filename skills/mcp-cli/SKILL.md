@@ -17,14 +17,16 @@ checks the setup.
 
 ```bash
 mcp-cli search "what you want to do"        # ranked, best first
-mcp-cli info <server>/<tool>                # description and input schema
+mcp-cli info <server>/<tool>                # description and schemas
 mcp-cli call <server>/<tool> '<json args>'  # run it
 ```
 
-- Search by what you want done, in plain words; exact tool names rank first.
-  `--limit N` shows more results.
+- Search by what you want done or want to know, in plain words; exact tool
+  names rank first. `--limit N` shows more results. Being listed does not mean
+  a tool can do it: `info` says what it does.
 - Always run `info` before the first call to a tool, and build arguments from
-  its `inputSchema`. Respect `required` and types.
+  its `inputSchema`. Respect `required` and types. An `outputSchema`, which
+  only some servers give, names the fields to use in `--want`.
 - For awkward quoting, pipe the arguments: `echo '{"path":"/tmp/a"}' | mcp-cli call fs/read_file`.
 - A tool whose `annotations.readOnlyHint` is false or absent may change
   things. Treat it like any other write: be sure it is what the user asked for.
