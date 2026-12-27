@@ -1,4 +1,5 @@
 import type { CatalogTool } from '../mcp/tool-catalog.js';
+import { splitToolPath } from '../mcp/tool-path.js';
 import type { ModelBackend } from '../models/types.js';
 import { Bm25Index } from '../search/bm25.js';
 import { toolKey } from '../search/usage-log.js';
@@ -216,7 +217,7 @@ export interface Review {
 }
 
 /** Accept an array, or {"tools": [...]}, of proposals; `tool` may be "server/tool". */
-export function parseProposals(input: unknown): Array<Partial<Proposal> & { raw: unknown }> {
+export function parseProposals(input: unknown, servers: string[] = []): Array<Partial<Proposal> & { raw: unknown }> {
   const list = Array.isArray(input)
     ? input
     : input && typeof input === 'object' && Array.isArray((input as { tools?: unknown }).tools)
@@ -230,8 +231,7 @@ export function parseProposals(input: unknown): Array<Partial<Proposal> & { raw:
     let server = typeof entry.server === 'string' ? entry.server : undefined;
     let tool = typeof entry.tool === 'string' ? entry.tool : undefined;
     if (!server && tool?.includes('/')) {
-      server = tool.slice(0, tool.indexOf('/'));
-      tool = tool.slice(tool.indexOf('/') + 1);
+      ({ server, tool } = splitToolPath(tool, servers));
     }
     const parameters =
       entry.parameters && typeof entry.parameters === 'object' && !Array.isArray(entry.parameters)
@@ -269,7 +269,7 @@ export async function reviewProposals(
 ): Promise<Review> {
   const mode = options.mode ?? 'rewrite';
   const byKey = new Map(tools.map((tool) => [toolKey(tool.serverName, tool.toolName), tool]));
-  const parsed = parseProposals(input);
+  const parsed = parseProposals(input, [...new Set(tools.map((tool) => tool.serverName))]);
 
   const latest = new Map<string, number>();
   parsed.forEach((entry, position) => {

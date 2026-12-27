@@ -190,3 +190,18 @@ export async function auditCompression(
     notes,
   };
 }
+
+/** Drop the compressions an audit found confusable, to be made again; says how many there were. */
+export async function requeueConfusable(
+  audit: CompressionAudit,
+  tools: CatalogTool[],
+  compression: { invalidate(serverName: string, toolName: string): boolean; saveToDisk(): Promise<unknown> }
+): Promise<number> {
+  const confusable = new Set(audit.confusable.map(({ tool }) => tool));
+  const requeued = tools.filter(
+    ({ serverName, toolName }) =>
+      confusable.has(toolKey(serverName, toolName)) && compression.invalidate(serverName, toolName)
+  ).length;
+  if (requeued > 0) await compression.saveToDisk();
+  return requeued;
+}

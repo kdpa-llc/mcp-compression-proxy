@@ -77,10 +77,11 @@ export class CompressionCache {
     compressedAt: string;
   }> {
     return Object.entries(this.cache).map(([key, value]) => {
-      const [serverName, toolName] = key.split(':');
+      const colon = key.indexOf(':');
       return {
-        serverName,
-        toolName,
+        serverName: key.slice(0, colon),
+        // A tool's own name may hold more of them.
+        toolName: key.slice(colon + 1),
         original: value.original,
         compressed: value.compressed,
         compressedAt: value.compressedAt,

@@ -9,6 +9,9 @@ import { daemonFixture, MOCK_SERVER } from '../helpers/daemon-fixture.js';
 
 type Fixture = ReturnType<typeof daemonFixture>;
 
+const ORIGINAL_000 =
+  'Original verbose description for tool_000, long enough that compressing it would visibly change the character count reported by the coverage numbers.';
+
 describe('CliRequests', () => {
   let fixture: Fixture | undefined;
   let views: CliViews | undefined;
@@ -194,6 +197,35 @@ describe('CliRequests', () => {
 
     const ran = (await ask('suggest', { request: 'run tool 001', run: true })).result as { ran: { output: string } };
     expect(ran.ran.output).toBe('tool_001 executed successfully');
+  }, 20000);
+
+  it('finds the tools of a server that has a slash in its name', async () => {
+    const name = 'github.com/up/docs';
+    const { ask, fixture } = setup({
+      mcpServers: { [name]: { command: process.execPath, args: [MOCK_SERVER], env: { MOCK_TOOL_COUNT: '2' } } },
+    });
+    // As mcp-cli splits it, not knowing the servers.
+    const split = (tool: string) => ({ server: 'github.com', tool: `up/docs${tool}` });
+    expect((await ask('info', split('/tool_001'))).result).toMatchObject({ server: name, name: 'tool_001' });
+    expect((await ask('call', { ...split('/tool_001'), arguments: {} })).result).toMatchObject({
+      output: 'tool_001 executed successfully',
+    });
+    expect((await ask('info', split(''))).error?.message).toBe(
+      `'${name}' is a server. \`mcp-cli tools ${name}\` lists its tools.`
+    );
+
+    const proposals = [{ tool: `${name}/tool_000`, description: 'Run tool zero; it only reports success.' }];
+    expect((await ask('describe', { action: 'apply', proposals })).result).toMatchObject({
+      applied: [`${name}/tool_000`],
+    });
+    expect((await ask('describe', { action: 'revert', tool: `${name}/tool_000` })).result).toEqual({
+      reverted: [`${name}/tool_000`],
+    });
+
+    fixture.compressionCache.saveCompressed(name, 'tool_000', 'Tool 001 thing.', ORIGINAL_000);
+    const audit = (await ask('audit', { requeue: true })).result as { requeued: number; confusable: unknown[] };
+    expect(audit.confusable).toHaveLength(1);
+    expect(audit.requeued).toBe(1);
   }, 20000);
 
   it('audits compressions and re-queues the confusable ones', async () => {

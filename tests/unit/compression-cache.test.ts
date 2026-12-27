@@ -459,6 +459,11 @@ describe('CompressionCache', () => {
       });
     });
 
+    it('gives a tool name with a colon back whole', () => {
+      cache.saveCompressed('server1', 'admin:users:list', 'short', 'long');
+      expect(cache.getCacheEntries()).toMatchObject([{ serverName: 'server1', toolName: 'admin:users:list' }]);
+    });
+
     describe('saveToDisk', () => {
       it('should save cache to persistence', async () => {
         cache.saveCompressed('server1', 'tool1', 'compressed', 'original');

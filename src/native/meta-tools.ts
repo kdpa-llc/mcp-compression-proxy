@@ -6,7 +6,7 @@ import type { ModelBackend } from '../models/types.js';
 import type { ToolSearch } from '../search/tool-search.js';
 import type { UsageLog } from '../search/usage-log.js';
 import { CallSuggester } from '../services/call-suggester.js';
-import { auditCompression } from '../services/compression-audit.js';
+import { auditCompression, requeueConfusable } from '../services/compression-audit.js';
 import { readShapeSpec, shapeAndStore, shapeCallResult } from '../services/shaped-call.js';
 import type { TextResult } from '../services/result-content.js';
 import { toolArguments } from '../utils/tool-arguments.js';
@@ -317,21 +317,10 @@ export class MetaTools {
   }
 
   private async audit(args: Record<string, unknown>): Promise<CallToolResult> {
-    const audit = await auditCompression(
-      await this.deps.catalog.list(),
-      this.deps.compression,
-      this.deps.embedder?.() ?? this.deps.model()
-    );
-    let requeued = 0;
-    if (args.requeue === true) {
-      for (const finding of audit.confusable) {
-        const slash = finding.tool.indexOf('/');
-        if (this.deps.compression.invalidate(finding.tool.slice(0, slash), finding.tool.slice(slash + 1))) {
-          requeued++;
-        }
-      }
-      if (requeued > 0) await this.deps.compression.saveToDisk();
-    }
+    const { catalog, compression } = this.deps;
+    const tools = await catalog.list();
+    const audit = await auditCompression(tools, compression, this.deps.embedder?.() ?? this.deps.model());
+    const requeued = args.requeue === true ? await requeueConfusable(audit, tools, compression) : 0;
     return json({ ...audit, requeued });
   }
 }
