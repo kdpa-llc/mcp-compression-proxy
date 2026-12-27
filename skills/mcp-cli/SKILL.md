@@ -78,6 +78,8 @@ earlier step. Steps accept `want`/`where` too. `--timeout` applies to each step.
 
 ## When something fails
 
+- `Did you mean ...?`: there is no tool or server by that name. Run `info` on the
+  one that fits before calling it; `mcp-cli tools <server>` lists all of one server.
 - `excluded by the excludeTools configuration`: the user has blocked that
   tool on purpose. Do not look for a way around it; tell the user.
 - `sent no result or progress for Ns and was cancelled`: the tool may still have

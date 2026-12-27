@@ -35,6 +35,8 @@ function text(result: CallToolResult): string {
   return result.content.map((item) => (item.type === 'text' ? item.text : '')).join('\n');
 }
 
+const describeUnknown = (server: string, tool: string) => `Tool '${tool}' not found on server '${server}'.`;
+
 describe('MetaTools', () => {
   const stores: PayloadStore[] = [];
   afterEach(() => {
@@ -48,6 +50,7 @@ describe('MetaTools', () => {
       list: async () => tools,
       find: async (server: string, tool: string) =>
         tools.find((entry) => entry.serverName === server && entry.toolName === tool),
+      describeUnknown,
     };
     const compression = {
       getCompressedDescription: jest.fn<(s: string, t: string) => string | undefined>(() => undefined),
@@ -231,6 +234,7 @@ describe('MetaTools edges', () => {
       list: async () => tools,
       find: async (server: string, tool: string) =>
         tools.find((entry) => entry.serverName === server && entry.toolName === tool),
+      describeUnknown,
       ...overrides,
     };
     return {
@@ -344,7 +348,7 @@ describe('MetaTools edges', () => {
       invalidate: () => false,
       saveToDisk: async () => undefined,
     };
-    const catalog = { list: async () => tools, find: async () => undefined };
+    const catalog = { list: async () => tools, find: async () => undefined, describeUnknown };
     const meta = new MetaTools({
       catalog,
       search: new ToolSearch(catalog, compression),

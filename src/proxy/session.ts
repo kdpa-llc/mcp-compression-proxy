@@ -18,6 +18,7 @@ import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
 import { CallCancelledError } from '../mcp/client-manager.js';
 import type { CatalogTool } from '../mcp/tool-catalog.js';
 import { callToolWithAuthRecovery, type CallOptions } from '../mcp/tool-call-executor.js';
+import { withNameHint } from '../mcp/unknown-tool.js';
 import type { LocalModel } from '../models/local-model.js';
 import { LAZY_KEPT_MANAGEMENT_TOOLS, MetaTools } from '../native/meta-tools.js';
 import { ToolSearch } from '../search/tool-search.js';
@@ -267,13 +268,8 @@ export class ProxySession {
     args: ToolArgs,
     options: CallOptions | undefined
   ): Promise<CallToolResult> {
-    return callToolWithAuthRecovery(
-      this.view.backends,
-      this.services.logger,
-      serverName,
-      toolName,
-      args,
-      options
+    return withNameHint(this.view.catalog, serverName, toolName, () =>
+      callToolWithAuthRecovery(this.view.backends, this.services.logger, serverName, toolName, args, options)
     );
   }
 

@@ -6,6 +6,7 @@ import { CallCancelledError } from '../mcp/client-manager.js';
 import type { UnavailableServer } from '../mcp/tool-catalog.js';
 import { VOLATILE_ENV, type BackendPool, type ClientContext } from '../mcp/backend-pool.js';
 import { callToolWithAuthRecovery, type CallOptions } from '../mcp/tool-call-executor.js';
+import { withNameHint } from '../mcp/unknown-tool.js';
 import type { LocalModel } from '../models/local-model.js';
 import type { ModelRegistry } from '../models/model-registry.js';
 import { ClientView } from '../proxy/client-view.js';
@@ -309,7 +310,10 @@ export class CliRequests {
 
     switch (method) {
       case 'tools': {
-        const tools = (await view.catalog.list()).map((tool) => ({
+        // One server on its own is not held up by the others.
+        const only = typeof params.server === 'string' ? params.server : undefined;
+        const listed = await (only === undefined ? view.catalog.list() : view.catalog.listServer(only));
+        const tools = listed.map((tool) => ({
           server: tool.serverName,
           tool: tool.toolName,
           description: shortDescription(
@@ -318,7 +322,7 @@ export class CliRequests {
               ''
           ),
         }));
-        return { result: { tools, count: tools.length, ...this.unavailable(cli) } };
+        return { result: { tools, count: tools.length, ...this.servers(cli), ...(only ? {} : this.unavailable(cli)) } };
       }
 
       case 'search': {
@@ -332,6 +336,7 @@ export class CliRequests {
             count: found.hits.length,
             total: found.total,
             signals: found.signals,
+            ...this.servers(cli),
             ...this.unavailable(cli),
           },
         };
@@ -347,7 +352,7 @@ export class CliRequests {
         const toolName = String(params.tool || '');
         const tool = await view.catalog.find(serverName, toolName);
         if (!tool) {
-          return { error: { code: -1, message: `Tool '${toolName}' not found on server '${serverName}'` } };
+          return { error: { code: -1, message: view.catalog.describeUnknown(serverName, toolName) } };
         }
         cli.usage.recordSelection(serverName, toolName);
         return {
@@ -500,6 +505,11 @@ export class CliRequests {
     }
   }
 
+  /** How many there are at all, so that an empty list is not misread. */
+  private servers(cli: CliView): { servers: number } {
+    return { servers: cli.view.backends.getConfiguredServerNames().length };
+  }
+
   private unavailable(cli: CliView): { unavailable?: UnavailableServer[] } {
     const unavailable = cli.view.catalog.unavailable();
     return unavailable.length > 0 ? { unavailable } : {};
@@ -513,13 +523,9 @@ export class CliRequests {
     args: Record<string, unknown>,
     options: CallOptions
   ): Promise<TextResult> {
-    const result = await callToolWithAuthRecovery(
-      cli.view.backends,
-      this.options.services.logger,
-      serverName,
-      toolName,
-      args,
-      options
+    const { logger } = this.options.services;
+    const result = await withNameHint(cli.view.catalog, serverName, toolName, () =>
+      callToolWithAuthRecovery(cli.view.backends, logger, serverName, toolName, args, options)
     );
     return textResult(result, this.options.services.payloadStore);
   }

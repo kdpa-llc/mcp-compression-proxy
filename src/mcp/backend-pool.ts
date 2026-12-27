@@ -5,6 +5,7 @@ import { DEFAULT_INHERITED_ENV_VARS } from '@modelcontextprotocol/sdk/client/std
 import type { Logger } from 'pino';
 import { CONFIG_CHAIN_ENV, extendedConfigChain } from '../config/config-chain.js';
 import { matchesIgnorePattern, type ConfigResult } from '../config/loader.js';
+import { unknownServer } from '../search/nearest.js';
 import type { MCPServerConfig, ServerStatus } from '../types/index.js';
 import { stableJson } from '../utils/stable-json.js';
 import type { BackendAccess } from './backend-access.js';
@@ -38,8 +39,8 @@ export const VOLATILE_ENV = [
   'SECURITYSESSIONID',
   'SSH_TTY',
   '*_SESSION_ID',
-];
   CONFIG_CHAIN_ENV,
+];
 
 /** Who is asking for backends: one client of the proxy. */
 export interface ClientContext {
@@ -425,7 +426,7 @@ export class PooledBackends implements BackendAccess {
   ): Promise<T> {
     const slot = this.slot(serverName);
     if (!slot) {
-      return Promise.reject(new Error(`Server '${serverName}' is not configured`));
+      return Promise.reject(new Error(unknownServer(serverName, this.getConfiguredServerNames())));
     }
     return this.pool.manager.withClient(slot, operation);
   }

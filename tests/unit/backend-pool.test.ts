@@ -250,7 +250,7 @@ describe('BackendPool', () => {
     expect(slot).toMatch(/^git#/);
     expect(manager.install.mock.calls[0][0][0].args).toEqual(['--later-wins']);
     expect(await one.withClient('git', async (context) => (context.client as unknown as { name: string }).name)).toBe(slot);
-    await expect(one.withClient('nope', async () => 1)).rejects.toThrow("Server 'nope' is not configured");
+    await expect(one.withClient('nope', async () => 1)).rejects.toThrow("Server 'nope' is not configured. Configured: git.");
     expect(one.isToolExcluded('git', 'push')).toBe(true);
     expect(one.getExcludePatterns()).toEqual(['git__push']);
     expect(one.getAuthRecoveryPolicy('git').authErrorPatterns).toEqual([slot]);

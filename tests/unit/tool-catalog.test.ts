@@ -109,6 +109,56 @@ describe('ToolCatalog', () => {
     ]);
   });
 
+  it('names what a wrong server or tool name may have meant', async () => {
+    const catalog = new ToolCatalog(manager, logger);
+    expect(catalog.describeUnknown('a', 'raed')).toBe("Tool 'raed' not found on server 'a'."); // not listed yet
+    expect(await catalog.find('a', 'delete')).toBeUndefined();
+    expect(catalog.describeUnknown('a', 'delete')).toBe(
+      "Tool 'delete' not found on server 'a'. Did you mean 'delete_all'?"
+    );
+    expect(catalog.describeUnknown('c', 'read')).toBe("Server 'c' is not configured. Configured: a, b.");
+  });
+
+  it('hints at a name only for a tool that is not there', async () => {
+    const catalog = new ToolCatalog(manager, logger);
+    expect(await catalog.nameHint('a', 'read')).toBeUndefined();
+    expect(await catalog.nameHint('a', 'Read_')).toBe("Did you mean 'read'?");
+    expect(await catalog.nameHint('a', 'xyz')).toBeUndefined();
+    listA.mockClear();
+    expect(await catalog.nameHint('a', 'read')).toBeUndefined();
+    expect(listA).not.toHaveBeenCalled(); // a call that fails for its own reasons costs no listing
+
+    listB.mockRejectedValue(new Error('gone'));
+    expect(await catalog.nameHint('b', 'sent')).toBeUndefined();
+  });
+
+  it('does not suggest a tool that has been excluded since it was listed', async () => {
+    const catalog = new ToolCatalog(manager, logger);
+    await catalog.list();
+    manager.setExcludePatterns(['a__delete_all']);
+    expect(await catalog.find('a', 'delete_all')).toBeUndefined();
+    expect(catalog.describeUnknown('a', 'delete_all')).toBe("Tool 'delete_all' not found on server 'a'.");
+    expect(await catalog.nameHint('a', 'delete')).toBeUndefined();
+  });
+
+  it('asks once for a tool it does not know, unless it was listed before', async () => {
+    const catalog = new ToolCatalog(manager, logger);
+    listA.mockClear();
+    expect(await catalog.find('a', 'xyz')).toBeUndefined();
+    expect(listA).toHaveBeenCalledTimes(1);
+    expect(await catalog.find('a', 'xyz')).toBeUndefined();
+    expect(listA).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not hold up an error, or a listing of one server, for a server that does not list', async () => {
+    listA.mockReturnValue(new Promise(() => undefined));
+    const catalog = new ToolCatalog(manager, logger, { waitMs: 1500 });
+    const startedAt = Date.now();
+    expect(await catalog.nameHint('a', 'raed')).toBeUndefined();
+    expect(Date.now() - startedAt).toBeLessThan(1400);
+    await expect(catalog.listServer('a')).rejects.toThrow("Server 'a' is unavailable: it has not answered yet");
+  });
+
   it('lists every backend and keeps title and annotations', async () => {
     const catalog = new ToolCatalog(manager, logger);
     const tools = await catalog.list();

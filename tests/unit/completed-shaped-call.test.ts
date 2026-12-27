@@ -67,7 +67,12 @@ function cli(
     }
   );
   const view = {
-    view: { current: async () => undefined, unusableConfig: () => undefined, backends },
+    view: {
+      current: async () => undefined,
+      unusableConfig: () => undefined,
+      backends,
+      catalog: { nameHint: async () => undefined },
+    },
     usage: { recordSelection() {} },
     threshold: () => options.threshold ?? 10_000,
     model: () => {

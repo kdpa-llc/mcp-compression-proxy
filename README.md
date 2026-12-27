@@ -513,6 +513,7 @@ mcp-cli daemon logs -n 100
 ```
 
 - When `servers.json` cannot be read, every CLI command says what is wrong with it. The fix takes effect on the next command, with no restart.
+- A wrong server or tool name is answered with the closest ones there are.
 - A listing that is missing a server's tools names that server and its error on stderr; `search_tools` returns the same as `unavailable`.
 - After changing daemon-specific settings, run `mcp-cli daemon restart`.
 - Clear saved descriptions with `mcp-compression-proxy --clear-cache`.

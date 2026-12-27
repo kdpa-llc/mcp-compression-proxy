@@ -68,7 +68,15 @@ describe('CliRequests', () => {
     const info = (await ask('info', { server: 'mock', tool: 'tool_001' })).result;
     expect(info).toMatchObject({ name: 'tool_001', title: 'Tool One', annotations: { readOnlyHint: true } });
     expect(info).not.toHaveProperty('outputSchema');
-    expect((await ask('info', { server: 'mock', tool: 'nope' })).error?.message).toContain('not found');
+    expect((await ask('info', { server: 'mock', tool: 'nope' })).error?.message).toBe(
+      "Tool 'nope' not found on server 'mock'."
+    );
+    expect((await ask('info', { server: 'mok', tool: 'tool_001' })).error?.message).toContain("Did you mean 'mock'?");
+    const wrong = (await ask('call', { server: 'mock', tool: 'tool001' })).result as { output: string; isError: boolean };
+    expect(wrong.isError).toBe(true);
+    expect((await ask('payload-read', { id: /ID: (\w+)/.exec(wrong.output)?.[1], all: true })).result).toMatchObject({
+      content: expect.stringMatching(/\nDid you mean 'tool_001'/),
+    });
 
     const called = (await ask('call', { server: 'mock', tool: 'tool_000', arguments: { input: 'a long input value' } }))
       .result as { output: string; payload?: { id: string } };
@@ -79,6 +87,16 @@ describe('CliRequests', () => {
       matches: unknown[];
     };
     expect(matches.matches.length).toBe(1);
+  }, 20000);
+
+  it('lists one server without waiting for the others, and says how many there are', async () => {
+    const mock = { name: 'mock', command: process.execPath, args: [MOCK_SERVER], env: { MOCK_TOOL_COUNT: '3' } };
+    const { ask } = setup({ mcpServers: [mock, { name: 'broken', command: '/nowhere/at-all' }] });
+    const one = (await ask('tools', { server: 'mock' })).result;
+    expect(one).toMatchObject({ count: 3, servers: 2 });
+    expect(one).not.toHaveProperty('unavailable');
+    expect((await ask('tools', { server: 'moc' })).error?.message).toContain("Did you mean 'mock'?");
+    expect((await ask('search', { query: 'nothing alike' })).result).toMatchObject({ count: 0, servers: 2 });
   }, 20000);
 
   it.each([
@@ -303,7 +321,7 @@ describe('CliRequests', () => {
     try {
       const { ask, fixture } = setup(mockConfig({ compressor: { url: 'http://localhost:1/v1', model: 'tiny' } }));
       expect((await ask('search')).result).toMatchObject({ tools: [] });
-      expect((await ask('info')).error?.message).toContain("Tool '' not found");
+      expect((await ask('info')).error?.message).toBe("Server '' is not configured. Configured: mock.");
       expect((await ask('call')).error?.message).toContain('not configured');
       expect((await ask('payload-shape', { where: 'x' })).error).toBeDefined();
       expect((await ask('suggest')).result).toMatchObject({ suggestion: { runnable: false } });

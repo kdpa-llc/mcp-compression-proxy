@@ -1,7 +1,7 @@
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { PayloadStore } from '../cli/payload-interceptor.js';
 import type { CallOptions } from '../mcp/tool-call-executor.js';
-import type { CatalogTool, UnavailableServer } from '../mcp/tool-catalog.js';
+import type { ToolCatalog, UnavailableServer } from '../mcp/tool-catalog.js';
 import type { ModelBackend } from '../models/types.js';
 import type { ToolSearch } from '../search/tool-search.js';
 import type { UsageLog } from '../search/usage-log.js';
@@ -130,7 +130,7 @@ export const LAZY_KEPT_MANAGEMENT_TOOLS = [
 ];
 
 export interface MetaToolDeps {
-  catalog: { list(): Promise<CatalogTool[]>; find(server: string, tool: string): Promise<CatalogTool | undefined> };
+  catalog: Pick<ToolCatalog, 'list' | 'find' | 'describeUnknown'>;
   search: ToolSearch;
   /** Current client default; undefined keeps ToolSearch's default. */
   searchLimit?(): number | undefined;
@@ -240,7 +240,7 @@ export class MetaTools {
     const server = String(args.server ?? '');
     const tool = String(args.tool ?? '');
     const found = await this.deps.catalog.find(server, tool);
-    if (!found) return errorText(`Error: Tool '${tool}' not found on server '${server}'`);
+    if (!found) return errorText(`Error: ${this.deps.catalog.describeUnknown(server, tool)}`);
     this.deps.usage?.recordSelection(server, tool);
     return json({
       server,
