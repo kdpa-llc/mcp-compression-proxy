@@ -1,7 +1,7 @@
 import { testProcessEnv } from '../helpers/test-process-env.js';
 import { describe, it, expect, beforeAll, afterAll } from '@jest/globals';
 import { execFile } from 'child_process';
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync, existsSync, statSync } from 'fs';
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync, existsSync, statSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 
@@ -133,6 +133,23 @@ describe('mcp-cli search and tool policy', () => {
     }
     expect(existsSync(cache)).toBe(true);
     expect(statSync(cache).mode & 0o777).toBe(0o600);
+  }, 30000);
+
+  it('stops a call at --timeout, and when the command is interrupted', async () => {
+    const slow = JSON.stringify({ input: '@wait:4000' });
+    const limited = await runCli(['call', 'multi/tool_000', slow, '--timeout', '0.2']);
+    expect(limited.code).toBe(1);
+    expect(limited.stderr).toContain('sent no result or progress for 0.2s and was cancelled');
+
+    // Killed after a second, long before the tool would have answered.
+    await runCli(['call', 'multi/tool_000', slow], 1000);
+    const log = join(testHome, '.mcp-compression-proxy', 'daemon.log');
+    let text = '';
+    for (let attempt = 0; attempt < 50 && !text.includes('mcp-cli disconnected'); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      text = readFileSync(log, 'utf-8');
+    }
+    expect(text).toContain('Request cancelled: mcp-cli disconnected');
   }, 30000);
 
   it('returns only the requested fields, then reshapes the saved source', async () => {

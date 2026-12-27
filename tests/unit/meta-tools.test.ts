@@ -3,6 +3,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { PayloadStore } from '../../src/cli/payload-interceptor.js';
 import { MetaTools, META_TOOLS, LAZY_KEPT_MANAGEMENT_TOOLS } from '../../src/native/meta-tools.js';
 import { ToolSearch } from '../../src/search/tool-search.js';
+import type { CallOptions } from '../../src/mcp/tool-call-executor.js';
 import type { CatalogTool } from '../../src/mcp/tool-catalog.js';
 import type { ModelBackend } from '../../src/models/types.js';
 
@@ -55,7 +56,12 @@ describe('MetaTools', () => {
     };
     const usage = { recordSelection: jest.fn(), recordSearch: jest.fn(), scores: () => new Map() };
     const callBackend = jest.fn(
-      async (_s: string, tool: string, _args: Record<string, unknown>): Promise<CallToolResult> => ({
+      async (
+        _s: string,
+        tool: string,
+        _args: Record<string, unknown>,
+        _options?: CallOptions
+      ): Promise<CallToolResult> => ({
         content: [{ type: 'text', text: `ran ${tool}` }],
       })
     );
@@ -118,7 +124,7 @@ describe('MetaTools', () => {
     const { meta, callBackend, payloadStore } = setup();
 
     expect(text(await meta.call(META_TOOLS.callTool, { server: 'gh', tool: 'list_issues' }))).toBe('ran list_issues');
-    expect(callBackend).toHaveBeenCalledWith('gh', 'list_issues', {});
+    expect(callBackend).toHaveBeenCalledWith('gh', 'list_issues', {}, undefined);
 
     const shaped = JSON.parse(
       text(
@@ -147,9 +153,9 @@ describe('MetaTools', () => {
     const { meta, callBackend } = setup();
 
     await meta.call(META_TOOLS.callTool, { server: 'gh', tool: 'list_issues', arguments: '{"repo":"a/b"}' });
-    expect(callBackend).toHaveBeenLastCalledWith('gh', 'list_issues', { repo: 'a/b' });
+    expect(callBackend).toHaveBeenLastCalledWith('gh', 'list_issues', { repo: 'a/b' }, undefined);
     await meta.call(META_TOOLS.callTool, { server: 'gh', tool: 'list_issues', arguments: '' });
-    expect(callBackend).toHaveBeenLastCalledWith('gh', 'list_issues', {});
+    expect(callBackend).toHaveBeenLastCalledWith('gh', 'list_issues', {}, undefined);
 
     for (const bad of ['{nope', '[1]', 42, ['a']]) {
       const result = await meta.call(META_TOOLS.callTool, { server: 'gh', tool: 'list_issues', arguments: bad });
@@ -182,7 +188,7 @@ describe('MetaTools', () => {
     expect(callBackend).not.toHaveBeenCalled();
 
     const ran = await meta.call(META_TOOLS.suggestTool, { request: 'list issues in a/b', run: true });
-    expect(callBackend).toHaveBeenCalledWith('gh', 'list_issues', { repo: 'a/b' });
+    expect(callBackend).toHaveBeenCalledWith('gh', 'list_issues', { repo: 'a/b' }, undefined);
     expect(text(ran)).toContain('ran list_issues');
 
     expect((await meta.call(META_TOOLS.suggestTool, {})).isError).toBe(true);

@@ -50,7 +50,7 @@ missing build fails them with `MODULE_NOT_FOUND`.
 
 | Location | Covers |
 |---|---|
-| `tests/unit/` | modules in isolation, 41 suites |
+| `tests/unit/` | modules in isolation, 49 suites |
 | `tests/integration/` | spawns the built binaries over stdio |
 | `tests/e2e/` | full workflows against mocked clients |
 | `tests/e2e-real/` | real Ollama, and real Needle when `NEEDLE_PYTHON` is set; excluded from the default run |
@@ -147,6 +147,15 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   `excludeTools` matches; a call path that bypasses it would let a hidden
   tool run again. List tools through `ToolCatalog`, which follows
   `tools/list` cursors; a bare `client.listTools()` reads only page one.
+- **A tool result is reduced to text only by `src/services/result-content.ts`.**
+  Picking out `type: 'text'` items by hand silently drops embedded files,
+  images and structured content.
+- **Pass `CallOptions` down every call path.** It carries the caller's
+  `AbortSignal`, progress and time limit; a path that drops it leaves the
+  backend working for a client that has gone. A `CallCancelledError` is not a
+  backend failure and must not be recorded or retried as one.
+- **Decode sockets with `LineSplitter`, not `chunk.toString()`.** A character
+  cut by a chunk boundary turns into U+FFFD.
 - **`skills/mcp-cli/` is shipped and user-facing.** It must match the real
   CLI: a renamed command or flag is a broken skill. `mcp-cli install-skill`
   copies it; `describe` is the no-API-key path for compressing and rewriting

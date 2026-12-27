@@ -183,6 +183,8 @@ Exact savings depend on the number of servers, their schema sizes, and which too
 - **Progressive discovery:** Ranked search (BM25 over names and descriptions, optionally blended with a local model) and only the schema needed for the next call.
 - **Shaped results:** `--want` a shape and `--where` a topic to get back only the fields and items you need, with the full output kept for checking.
 - **Large-output control:** Store results above a configurable threshold in private local files, then search or page through them.
+- **Complete results:** Embedded files, images, links and structured content all reach the caller, as text or as a saved file where only text can be shown.
+- **Cancellation and progress:** Stopping a call stops it at the backend, and the backend's progress reports reach the client.
 - **Warm, replaceable connections:** Reuse backend processes while draining old generations without interrupting active calls.
 - **Authentication recovery:** Reconnect after configured authentication failures and retry only tools explicitly marked safe.
 - **Declarative call chains:** Run dependent MCP calls with JSON Pointer references and no arbitrary shell or JavaScript execution.
@@ -246,7 +248,9 @@ mcp-cli output read <payload-id> 0 10000
 mcp-cli output read <payload-id> 10000 all
 ```
 
-The payload directory is mode `0700` and payload files are mode `0600`. Up to 100 entries are retained by the running process; the oldest are evicted first.
+Files a server embeds in its answer count as text here: `mcp-cli` prints them, and large ones are stored. Images, audio and other binary parts cannot be printed, so `mcp-cli` saves them in the same directory and prints the path. Native clients receive them unchanged.
+
+The payload directory is mode `0700` and payload files are mode `0600`. Up to 100 outputs and 100 binary files are retained; the oldest are evicted first.
 
 ### Return only what you need
 
@@ -262,6 +266,7 @@ mcp-cli call github/list_issues '{"owner":"o","repo":"r"}' \
 - Leaf types are `string`, `number`, `integer`, `boolean`, `object`, `array` or `any`; `open|closed` means one of those values; a trailing `?` makes a field optional.
 - JSON output is projected with no model: nothing is invented, missing fields come back as `null` and are listed in `meta.missing`.
 - `--where` ranks items by shared words, blended with meaning when the local model is configured, and keeps up to `--limit` (default 20). It can return nothing.
+- When a tool answers with a sentence and puts the data in `structuredContent`, the data is what gets shaped.
 - Text output needs the local model to extract fields; those answers are labelled `model-extraction` with the model's confidence.
 - The full output is always saved: `source.id` works with `output read`, `output find` and `output shape`.
 
@@ -359,7 +364,8 @@ Local servers inherit the proxy's environment by default. Set `inheritEnv` to `f
 
 | Option                        | Default      | Purpose                                                            |
 | ----------------------------- | ------------ | ------------------------------------------------------------------ |
-| `defaultTimeout`              | `30`         | Backend timeout in seconds; overridable per server                 |
+| `defaultTimeout`              | `30`         | Seconds a server gets to start and connect; `timeout` per server   |
+| `callTimeout`                 | `300`        | Seconds a call may go without a result or progress; `0` no limit   |
 | `excludeTools`                | `[]`         | Hide matching `server__tool` names and refuse calls to them        |
 | `noCompressTools`             | `[]`         | Always show original descriptions for matching tools               |
 | `compressionFallbackBehavior` | `"original"` | Show `"original"` or `"blank"` before compression exists           |
@@ -382,6 +388,8 @@ Local servers inherit the proxy's environment by default. Set `inheritEnv` to `f
 | `search.learnFromUsage`       | `false`      | Record which result was used, to rank it higher next time          |
 | `model`                       | none         | Optional [local model](#-optional-local-model)                     |
 | `compressor`                  | none         | [OpenAI-compatible endpoint](#compressor-endpoint) for compression |
+
+`callTimeout` may also be set per server, and `mcp-cli call` and `mcp-cli script` take `--timeout SECONDS` for one command. Each progress report from the backend starts the limit again, so a long job that reports what it is doing is not cut off. When the limit passes, the client cancels, or an `mcp-cli` command is interrupted, the backend is told to stop. Clients have limits of their own, which this does not extend.
 
 Set either connection age to `0` to disable that policy. Lifecycle and authentication options may also be set per server. Authentication failures always replace the backend generation that produced them, but automatic replay occurs only for names matching `authRetryTools`.
 

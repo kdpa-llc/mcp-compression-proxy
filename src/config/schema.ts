@@ -59,7 +59,13 @@ export const serverConfigSchema = {
           },
           timeout: {
             type: 'number',
-            description: 'Server timeout in seconds',
+            description: 'Seconds to wait for this server to start and connect.',
+          },
+          callTimeout: {
+            type: 'number',
+            description:
+              'Seconds a call to one of this server\'s tools may go without a result or a progress report before it is cancelled. Overrides the top-level "callTimeout". 0 disables.',
+            minimum: 0,
           },
           // Accepted but never read. Presence of `url` is the transport
           // discriminator; keeping `type` declared only stops configs that
@@ -157,8 +163,14 @@ export const serverConfigSchema = {
     defaultTimeout: {
       type: 'number',
       description:
-        'Default timeout in seconds for all servers (can be overridden per-server). Default is 30 seconds if not specified.',
+        'Seconds to wait for a server to start and connect (can be overridden per-server). Default is 30 seconds if not specified.',
       minimum: 1,
+    },
+    callTimeout: {
+      type: 'number',
+      description:
+        'Seconds a tool call may go without a result or a progress report from its server before it is cancelled (can be overridden per-server). Default: 300. 0 disables.',
+      minimum: 0,
     },
     softMaxConnectionAgeSeconds: {
       type: 'number',
@@ -425,6 +437,7 @@ export type ServerConfigJSON = {
   excludeTools?: string[];
   noCompressTools?: string[];
   defaultTimeout?: number;
+  callTimeout?: number;
   softMaxConnectionAgeSeconds?: number;
   hardMaxConnectionAgeSeconds?: number;
   maxConnectionAgeSeconds?: number;

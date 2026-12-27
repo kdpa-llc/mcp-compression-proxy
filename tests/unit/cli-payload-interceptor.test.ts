@@ -11,6 +11,7 @@ import {
   rmSync,
   unlinkSync,
   statSync,
+  utimesSync,
 } from 'fs';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
@@ -40,7 +41,7 @@ describe('PayloadInterceptor', () => {
     const output = 'x'.repeat(501);
     const result = interceptPayload(output, 500);
 
-    expect(result).toMatch(/^Output saved to .*mcp_output_.*\.txt \(501 chars\)\. Payload ID: [a-f0-9]+\. Use mcp_find_output or mcp_read_output to inspect it\.$/);
+    expect(result).toMatch(/^Output saved to .*mcp_output_.*\.txt \(501 chars\)\. Payload ID: [a-f0-9]+\. Use find_output or read_output to inspect it \(with mcp-cli: output find, output read\)\.$/);
 
     // Extract file path and verify file exists with correct content
     const match = result.match(/Output saved to (.*?) \(/);
@@ -221,6 +222,60 @@ describe('PayloadInterceptor', () => {
         match: 'NEEDLE',
       }));
 
+      store.destroy();
+    });
+
+    it('keeps offsets right after letters whose lower case is longer', () => {
+      const store = new PayloadStore();
+      const captured = store.capture('İİİ [Needle] (x)\nneedle', 5);
+
+      const result = store.find(captured.reference!.id, 'needle', { contextChars: 1 });
+      expect(result.matches.map(({ offset, line, match, context }) => [offset, line, match, context])).toEqual([
+        [5, 1, 'Needle', '[Needle]'],
+        [17, 2, 'needle', '\nneedle'],
+      ]);
+      // The query is text to look for, not a pattern.
+      expect(store.find(captured.reference!.id, '(x)').matches).toHaveLength(1);
+      expect(store.find(captured.reference!.id, '.').matches).toHaveLength(0);
+
+      store.destroy();
+    });
+
+    it('says when there are more matches than it returned', () => {
+      const store = new PayloadStore();
+      const { id } = store.capture('a a a', 1).reference!;
+      expect(store.find(id, 'a', { maxMatches: 2 })).toMatchObject({ truncated: true });
+      expect(store.find(id, 'a', { maxMatches: 3 })).toMatchObject({ truncated: false });
+      store.destroy();
+    });
+
+    it('saves media once, privately, under an extension its type suggests', () => {
+      const store = new PayloadStore();
+      const data = Buffer.from('picture').toString('base64');
+      const saved = store.saveMedia(data, 'image/PNG; charset=binary');
+
+      expect(saved.bytes).toBe(7);
+      expect(saved.path).toMatch(/mcp_media_[a-f0-9]{64}\.png$/);
+      expect(readFileSync(saved.path, 'utf-8')).toBe('picture');
+      expect(statSync(saved.path).mode & 0o777).toBe(0o600);
+      expect(store.saveMedia(data, 'image/png')).toEqual(saved);
+      expect(store.saveMedia(data, undefined).path).toMatch(/\.bin$/);
+
+      store.destroy();
+    });
+
+    it('removes the oldest media past the entry limit, and no payloads', () => {
+      const store = new PayloadStore({ maxEntries: 2 });
+      const payload = store.capture('kept payload', 1).reference!;
+      const save = (text: string, age: number) => {
+        const { path } = store.saveMedia(Buffer.from(text).toString('base64'), 'image/png');
+        utimesSync(path, new Date(age), new Date(age));
+        return path;
+      };
+      const paths = [save('one', 1000), save('two', 2000), save('three', 3000)];
+
+      expect(paths.map((path) => existsSync(path))).toEqual([false, true, true]);
+      expect(store.read(payload.id).content).toBe('kept payload');
       store.destroy();
     });
 

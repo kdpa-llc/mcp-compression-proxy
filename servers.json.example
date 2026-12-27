@@ -32,6 +32,7 @@
   ],
   "inheritEnv": true,
   "compressionFallbackBehavior": "original",
+  "callTimeout": 300,
   "softMaxConnectionAgeSeconds": 3600,
   "hardMaxConnectionAgeSeconds": 28800,
   "cli": {

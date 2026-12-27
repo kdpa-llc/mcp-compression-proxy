@@ -95,6 +95,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   // A JSON input is echoed back, so shaping can be tested on real output.
   // @pid, @cwd and @env:NAME report on this process, so a test can see which
   // process answered and what directory and environment it was given.
+  // @wait:MS answers late, for limits on how long a call may take.
   let text = `${name} executed successfully`;
   if (typeof input === 'string' && /^[[{]/.test(input.trim())) {
     text = input;
@@ -104,6 +105,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     text = process.cwd();
   } else if (typeof input === 'string' && input.startsWith('@env:')) {
     text = process.env[input.slice(5)] ?? '(unset)';
+  } else if (typeof input === 'string' && input.startsWith('@wait:')) {
+    await new Promise((resolve) => setTimeout(resolve, Number(input.slice(6))));
   }
 
   return {

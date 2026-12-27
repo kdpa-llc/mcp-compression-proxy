@@ -4,7 +4,7 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import { unlinkSync, existsSync } from 'fs';
 import { randomUUID } from 'crypto';
-import { sendRequest, isDaemonRunning } from '../../src/cli/ipc-client.js';
+import { NO_TIMEOUT, sendRequest, isDaemonRunning } from '../../src/cli/ipc-client.js';
 import type { IPCRequest, IPCResponse } from '../../src/types/index.js';
 
 describe('IPC Client', () => {
@@ -92,6 +92,31 @@ describe('IPC Client', () => {
 
       await expect(sendRequest(badPath, 'tools', undefined, 1000))
         .rejects.toThrow('Daemon is not running');
+    });
+
+    it('reads a response cut in the middle of a character', async () => {
+      const text = 'é漢😀';
+      server = net.createServer((socket) => {
+        socket.setNoDelay(true);
+        socket.once('data', () => {
+          const bytes = Buffer.from(JSON.stringify({ id: '1', result: text }) + '\n');
+          const cut = bytes.indexOf(Buffer.from('漢')) + 1;
+          socket.write(bytes.subarray(0, cut));
+          setTimeout(() => socket.write(bytes.subarray(cut)), 20);
+        });
+      });
+      await new Promise<void>((resolve) => server!.listen(socketPath, () => resolve()));
+      expect((await sendRequest(socketPath, 'tools')).result).toBe(text);
+    });
+
+    it('waits without a limit when asked to, until the daemon hangs up', async () => {
+      server = net.createServer((socket) => {
+        socket.once('data', () => setTimeout(() => socket.destroy(), 30));
+      });
+      await new Promise<void>((resolve) => server!.listen(socketPath, () => resolve()));
+      await expect(sendRequest(socketPath, 'call', {}, NO_TIMEOUT)).rejects.toThrow(
+        'Connection closed before response'
+      );
     });
 
     it('should timeout on slow responses', async () => {

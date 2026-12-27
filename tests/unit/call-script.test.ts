@@ -1,6 +1,7 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import { PayloadStore } from '../../src/cli/payload-interceptor.js';
 import { runCallScript } from '../../src/mcp/call-script.js';
+import { CallCancelledError } from '../../src/mcp/client-manager.js';
 
 describe('runCallScript', () => {
   it('executes sequential calls and resolves JSON Pointer references', async () => {
@@ -151,6 +152,40 @@ describe('runCallScript', () => {
     )).rejects.toThrow(message);
 
     expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('points references into structured data, and gives a whole step as its text', async () => {
+    const execute = jest.fn(async (_s: string, tool: string, _args: Record<string, unknown>) =>
+      tool === 'find' ? { output: 'Found 1', structured: { items: [{ id: 7 }] } } : { output: 'ok' }
+    );
+    await runCallScript(
+      [
+        { id: 'find', server: 's', tool: 'find' },
+        {
+          id: 'use',
+          server: 's',
+          tool: 'use',
+          arguments: { id: { $ref: 'find#/items/0/id' }, text: { $ref: 'find' } },
+        },
+      ],
+      execute,
+      new PayloadStore()
+    );
+    expect(execute).toHaveBeenLastCalledWith('s', 'use', { id: 7, text: 'Found 1' });
+  });
+
+  it('stops when cancelled, whatever continueOnError says', async () => {
+    const steps = ['a', 'b'].map((id) => ({ id, server: 's', tool: 't', continueOnError: true }));
+    const controller = new AbortController();
+    const execute = jest.fn(async () => {
+      controller.abort();
+      return { output: 'ok' };
+    });
+    const run = runCallScript(steps, execute, new PayloadStore(), undefined, undefined, {
+      signal: controller.signal,
+    });
+    await expect(run).rejects.toBeInstanceOf(CallCancelledError);
+    expect(execute).toHaveBeenCalledTimes(1);
   });
 
   it('treats null arguments as none', async () => {

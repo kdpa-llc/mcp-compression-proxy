@@ -2,8 +2,9 @@ import { createHash } from 'crypto';
 import { DEFAULT_PAYLOAD_THRESHOLD } from '../cli/payload-interceptor.js';
 import { matchesIgnorePattern } from '../config/loader.js';
 import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
+import { CallCancelledError } from '../mcp/client-manager.js';
 import { VOLATILE_ENV, type BackendPool, type ClientContext } from '../mcp/backend-pool.js';
-import { callToolWithAuthRecovery } from '../mcp/tool-call-executor.js';
+import { callToolWithAuthRecovery, type CallOptions } from '../mcp/tool-call-executor.js';
 import type { LocalModel } from '../models/local-model.js';
 import type { ModelRegistry } from '../models/model-registry.js';
 import { ClientView } from '../proxy/client-view.js';
@@ -21,6 +22,7 @@ import {
   type DescribeMode,
 } from '../services/description-rewrite.js';
 import { openAiSamplingHost } from '../services/openai-compressor.js';
+import { shapeSource, textResult, type TextResult } from '../services/result-content.js';
 import { SessionManager } from '../services/session-manager.js';
 import { readShapeSpec, shapeAndStore, shapeCompletedCall } from '../services/shaped-call.js';
 import { StatsService } from '../services/stats-service.js';
@@ -184,6 +186,11 @@ function failure(id: string, error: unknown): IPCResponse {
   return { id, error: { code: -1, message: error instanceof Error ? error.message : 'Unknown error' } };
 }
 
+/** The `--timeout` a command gave, in seconds; anything unusable leaves the configured limit. */
+function timeoutSeconds(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
 /**
  * The mcp-cli request protocol, answered from the view of the shell each
  * request came from. A request without a context - from an older mcp-cli -
@@ -201,7 +208,8 @@ export class CliRequests {
     }
   ) {}
 
-  async handle(request: IPCRequest): Promise<IPCResponse> {
+  /** `signal` aborts when the command that sent the request has gone away. */
+  async handle(request: IPCRequest, options: { signal?: AbortSignal } = {}): Promise<IPCResponse> {
     const { id, method, params } = request;
     const status = method === 'daemon-status' ? this.options.status() : undefined;
     // A liveness ping must stay cheap: no view, no backends started for it.
@@ -225,9 +233,16 @@ export class CliRequests {
       };
     }
     try {
-      const result = await this.dispatch(cli, method, params ?? {});
+      const result = await this.dispatch(cli, method, params ?? {}, {
+        signal: options.signal,
+        timeoutSeconds: timeoutSeconds(params?.timeout),
+      });
       return 'error' in result ? { id, error: result.error } : { id, result: result.result };
     } catch (error) {
+      if (error instanceof CallCancelledError) {
+        this.options.services.logger.info({ method }, 'Request cancelled: mcp-cli disconnected');
+        return failure(id, error);
+      }
       this.options.services.logger.error(
         { method, error: error instanceof Error ? error.message : 'Unknown error' },
         'Request handler error'
@@ -239,7 +254,8 @@ export class CliRequests {
   private async dispatch(
     cli: CliView,
     method: IPCRequest['method'],
-    params: Record<string, unknown>
+    params: Record<string, unknown>,
+    options: CallOptions
   ): Promise<{ result: unknown } | { error: { code: number; message: string } }> {
     const { compressionCache, payloadStore } = this.options.services;
     const { view } = cli;
@@ -312,10 +328,12 @@ export class CliRequests {
         if (!view.backends.isToolExcluded(serverName, toolName)) {
           cli.usage.recordSelection(serverName, toolName);
         }
-        const { output, isError } = await this.executeText(cli, serverName, toolName, args);
+        const executed = await this.executeText(cli, serverName, toolName, args, options);
+        const { output, isError } = executed;
         if (spec && !isError) {
-          const shaped = await shapeCompletedCall(output, payloadStore, () =>
-            shapeAndStore(output, spec, payloadStore, cli.threshold(), cli.model()?.backend)
+          const source = shapeSource(executed);
+          const shaped = await shapeCompletedCall(source, payloadStore, () =>
+            shapeAndStore(source, spec, payloadStore, cli.threshold(), cli.model()?.backend)
           );
           return { result: { output: '', isError, payload: shaped.source, shaped } };
         }
@@ -344,7 +362,7 @@ export class CliRequests {
         }
         const { server, tool, arguments: args } = suggestion.proposal;
         cli.usage.recordSelection(server, tool);
-        const { output, isError } = await this.executeText(cli, server, tool, args);
+        const { output, isError } = await this.executeText(cli, server, tool, args, options);
         const captured = payloadStore.capture(output, cli.threshold());
         return {
           result: { suggestion, ran: { output: captured.output, isError, payload: captured.reference } },
@@ -405,10 +423,11 @@ export class CliRequests {
         return {
           result: await runCallScript(
             params.steps as CallScriptStep[],
-            (server, tool, args) => this.executeText(cli, server, tool, args),
+            (server, tool, args) => this.executeText(cli, server, tool, args, options),
             payloadStore,
             threshold,
-            (output, spec) => shapeAndStore(output, spec, payloadStore, threshold, cli.model()?.backend)
+            (output, spec) => shapeAndStore(output, spec, payloadStore, threshold, cli.model()?.backend),
+            { signal: options.signal }
           ),
         };
       }
@@ -426,24 +445,23 @@ export class CliRequests {
     }
   }
 
-  /** Run a backend tool and join its text content. */
+  /** Run a backend tool and reduce its result to what a terminal can show. */
   private async executeText(
     cli: CliView,
     serverName: string,
     toolName: string,
-    args: Record<string, unknown>
-  ): Promise<{ output: string; isError?: boolean }> {
+    args: Record<string, unknown>,
+    options: CallOptions
+  ): Promise<TextResult> {
     const result = await callToolWithAuthRecovery(
       cli.view.backends,
       this.options.services.logger,
       serverName,
       toolName,
-      args
+      args,
+      options
     );
-    const output = (result.content as Array<{ type: string; text?: string }>)
-      .flatMap((item) => (item.type === 'text' && item.text ? [item.text] : []))
-      .join('\n');
-    return { output, isError: result.isError };
+    return textResult(result, this.options.services.payloadStore);
   }
 
   private async describe(

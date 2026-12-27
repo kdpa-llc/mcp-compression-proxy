@@ -7,6 +7,7 @@ import { join } from 'path';
 jest.mock('../../src/cli/ipc-client.js', () => ({
   sendRequest: jest.fn(),
   isDaemonRunning: jest.fn(),
+  NO_TIMEOUT: 0,
 }));
 
 jest.mock('../../src/config/loader.js', () => ({
@@ -27,6 +28,7 @@ import {
   handleCompress,
   handlePayloadShape,
   takeShapeOptions,
+  takeTimeout,
   handleDescribe,
   formatReview,
   installSkill,
@@ -498,7 +500,7 @@ describe('CLI commands', () => {
         want: { a: 'number' },
         where: 'x',
         limit: 2,
-      });
+      }, 0);
       expect(JSON.parse(stdoutLines.join('\n')).data).toEqual({ a: 1 });
     });
 
@@ -529,7 +531,7 @@ describe('CLI commands', () => {
         request: 'list files',
         run: true,
         candidates: 3,
-      });
+      }, 0);
       expect(stdoutLines.join('\n')).toContain('listing');
     });
 
@@ -643,7 +645,7 @@ describe('CLI commands', () => {
         server: 'fs',
         tool: 'read_file',
         arguments: { path: '/tmp/a' },
-      });
+      }, 0);
       expect(stdoutLines.some(l => l.includes('file contents'))).toBe(true);
     });
 
@@ -682,6 +684,27 @@ describe('CLI commands', () => {
       expect(mockSendRequest).not.toHaveBeenCalled();
     });
 
+    it('sends --timeout with the call, and waits for as long as the daemon does', async () => {
+      mockSendRequest.mockResolvedValue({ id: '1', result: { output: 'ok' } });
+      await handleCall(SOCKET, 'fs/read_file', '{}', { timeout: 90 });
+      expect(mockSendRequest).toHaveBeenCalledWith(
+        SOCKET,
+        'call',
+        { server: 'fs', tool: 'read_file', arguments: {}, timeout: 90 },
+        0
+      );
+    });
+
+    it('takes --timeout out of the arguments and refuses one that is not a number', () => {
+      expect(takeTimeout(['a/b', '{}'])).toEqual({ rest: ['a/b', '{}'] });
+      expect(takeTimeout(['a/b', '--timeout', '2.5', '{}'])).toEqual({ rest: ['a/b', '{}'], timeout: 2.5 });
+      expect(takeTimeout(['--timeout=0'])).toEqual({ rest: [], timeout: 0 });
+      for (const args of [['--timeout'], ['--timeout='], ['--timeout', 'soon'], ['--timeout', '-1']]) {
+        expect(() => takeTimeout(args)).toThrow('process.exit(1)');
+      }
+      expect(stderrLines.join('\n')).toContain('--timeout must be a number of seconds');
+    });
+
     it('defaults to empty args when payload is empty', async () => {
       mockSendRequest.mockResolvedValue({
         id: '1',
@@ -694,7 +717,7 @@ describe('CLI commands', () => {
         server: 'fs',
         tool: 'list',
         arguments: {},
-      });
+      }, 0);
     });
 
     it('exits with 1 on error response', async () => {
@@ -769,9 +792,16 @@ describe('CLI commands', () => {
       expect(mockSendRequest).toHaveBeenCalledWith(
         SOCKET,
         'script',
-        { steps: [{ id: 'one', server: 's', tool: 't' }] }
+        { steps: [{ id: 'one', server: 's', tool: 't' }] },
+        0
       );
       expect(stdoutLines.join('\n')).toContain('"one"');
+    });
+
+    it('sends a time limit with a script', async () => {
+      mockSendRequest.mockResolvedValue({ id: '1', result: { steps: [] } });
+      await handleScript(SOCKET, '[]', { timeout: 0 });
+      expect(mockSendRequest).toHaveBeenCalledWith(SOCKET, 'script', { steps: [], timeout: 0 }, 0);
     });
 
     it('rejects invalid script JSON before IPC', async () => {

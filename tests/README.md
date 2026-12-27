@@ -33,11 +33,11 @@ tests/
 ├── __mocks__/              # Mock implementations and test helpers
 │   ├── mcp-mocks.ts        # Mock MCP clients and utilities
 │   ├── single-tool-server.js  # Minimal real MCP server for subprocess tests
-│   ├── multi-tool-server.js   # N tools; paginates, carries annotations, echoes JSON
+│   ├── multi-tool-server.js   # N tools; paginates, carries annotations, echoes JSON, answers late
 │   └── fake-model-bridge.js   # Stand-in for python/needle_bridge.py
 ├── fixtures/
 │   └── search-catalog.ts   # 43 tools and 30 labelled queries for search quality
-├── unit/                   # Unit tests for individual modules (35 files)
+├── unit/                   # Unit tests for individual modules (49 files)
 │   ├── auth-confirmer.test.ts             # Model second opinion on auth errors
 │   ├── call-script.test.ts
 │   ├── call-suggester.test.ts             # Proposals and the --run gates
@@ -62,6 +62,10 @@ tests/
 │   ├── meta-tools.test.ts                 # search/get/call/suggest/shape/audit tools
 │   ├── openai-compressor.test.ts          # Compressor endpoint
 │   ├── output-shaper.test.ts              # --want / --where
+│   ├── line-splitter.test.ts              # Lines from sockets, characters kept whole
+│   ├── live-calls.test.ts                 # Time limits, cancellation, progress over real MCP
+│   ├── result-content.test.ts             # Every kind of tool result as text
+│   ├── serve-requests.test.ts             # The daemon's side of an mcp-cli connection
 │   ├── session-manager.test.ts
 │   ├── shaped-call.test.ts
 │   ├── stats-service.test.ts

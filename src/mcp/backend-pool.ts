@@ -281,6 +281,7 @@ export class PooledBackends implements BackendAccess {
   private catalogRevision = 0;
   private catalogReady: Promise<void> = Promise.resolve();
   private excludePatterns: string[] = [];
+  private callTimeouts = new Map<string, number | undefined>();
   private watchTimer: ReturnType<typeof setInterval> | undefined;
   private released = false;
 
@@ -304,6 +305,11 @@ export class PooledBackends implements BackendAccess {
       : [];
     this.aliases = new Map([...servers.keys()].map((name, index) => [name, specs[index].id]));
     this.excludePatterns = [...(config?.excludePatterns ?? [])];
+    // How long this client waits, not what the backend is: clients with
+    // different limits still share it.
+    this.callTimeouts = new Map(
+      [...servers].map(([name, server]) => [name, server.callTimeout ?? config?.callTimeout])
+    );
     const key = stableJson([[...this.aliases].sort(), this.excludePatterns]);
     if (key !== this.catalogKey) {
       this.catalogKey = key;
@@ -390,6 +396,10 @@ export class PooledBackends implements BackendAccess {
 
   getAuthFailureConfirmer(): AuthFailureConfirmer | undefined {
     return this.options.authConfirmer?.();
+  }
+
+  getCallTimeout(serverName: string): number | undefined {
+    return this.callTimeouts.get(serverName);
   }
 
   /** The pool's status of each backend, under this client's name for it. */

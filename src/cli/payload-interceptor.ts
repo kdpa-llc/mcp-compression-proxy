@@ -53,6 +53,20 @@ export interface PayloadFindResult {
   truncated: boolean;
 }
 
+/** File extensions for the media types tools commonly return. */
+const MEDIA_EXTENSIONS: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/svg+xml': 'svg',
+  'audio/mpeg': 'mp3',
+  'audio/wav': 'wav',
+  'audio/ogg': 'ogg',
+  'application/pdf': 'pdf',
+  'application/zip': 'zip',
+};
+
 interface PayloadEntry extends PayloadReference {
   hash: string;
 }
@@ -227,8 +241,47 @@ export class PayloadStore {
   private referenceMessage(reference: PayloadReference): string {
     return (
       `Output saved to ${reference.path} (${reference.chars} chars). ` +
-      `Payload ID: ${reference.id}. Use mcp_find_output or mcp_read_output to inspect it.`
+      `Payload ID: ${reference.id}. Use find_output or read_output to inspect it ` +
+      '(with mcp-cli: output find, output read).'
     );
+  }
+
+  /**
+   * Keep a binary part of a result - an image, audio, a file - as a file a
+   * caller without the bytes can open. Bounded like payloads: past the entry
+   * limit the oldest is removed.
+   */
+  saveMedia(data: string, mimeType: string | undefined): { path: string; bytes: number } {
+    const content = Buffer.from(data, 'base64');
+    const hash = createHash('sha256').update(content).digest('hex');
+    const extension = MEDIA_EXTENSIONS[mimeType?.split(';')[0].trim().toLowerCase() ?? ''] ?? 'bin';
+    const directory = this.getPayloadDir();
+    const filename = `mcp_media_${hash}.${extension}`;
+    const path = join(directory, filename);
+    if (!existsSync(path)) {
+      this.evictMedia(directory);
+      writeFileSync(path, content, { mode: 0o600 });
+    }
+    return { path, bytes: content.length };
+  }
+
+  /** Make room for one more media file. */
+  private evictMedia(directory: string): void {
+    const files = readdirSync(directory).filter((name) => name.startsWith('mcp_media_'));
+    if (files.length < this.maxEntries) return;
+    const byAge = files
+      .flatMap((name) => {
+        const path = join(directory, name);
+        try {
+          return [{ path, savedAt: statSync(path).mtimeMs }];
+        } catch {
+          return []; // another process removed it
+        }
+      })
+      .sort((left, right) => left.savedAt - right.savedAt);
+    for (const { path } of byAge.slice(0, byAge.length - this.maxEntries + 1)) {
+      rmSync(path, { force: true });
+    }
   }
 
   read(
@@ -280,15 +333,26 @@ export class PayloadStore {
       2000,
       Math.max(0, Math.trunc(options.contextChars ?? 200))
     );
-    const haystack = caseSensitive ? content : content.toLowerCase();
-    const needle = caseSensitive ? query : query.toLowerCase();
+    // Not by lower-casing the content: that changes the length of some
+    // letters, and every offset after one would then point at the wrong text.
+    const pattern = new RegExp(
+      query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+      caseSensitive ? 'g' : 'gi'
+    );
     const matches: PayloadFindMatch[] = [];
-    let fromIndex = 0;
+    let truncated = false;
+    let line = 1;
+    let counted = 0;
 
-    while (matches.length < maxMatches) {
-      const offset = haystack.indexOf(needle, fromIndex);
-      if (offset === -1) break;
-
+    for (const found of content.matchAll(pattern)) {
+      if (matches.length === maxMatches) {
+        truncated = true;
+        break;
+      }
+      const offset = found.index;
+      for (; counted < offset; counted++) {
+        if (content.charCodeAt(counted) === 10) line++;
+      }
       const contextStart = Math.max(0, offset - contextChars);
       const contextEnd = Math.min(
         content.length,
@@ -296,11 +360,10 @@ export class PayloadStore {
       );
       matches.push({
         offset,
-        line: content.slice(0, offset).split('\n').length,
-        match: content.slice(offset, offset + query.length),
+        line,
+        match: found[0],
         context: content.slice(contextStart, contextEnd),
       });
-      fromIndex = offset + Math.max(1, query.length);
     }
 
     return {
@@ -308,7 +371,7 @@ export class PayloadStore {
       query,
       totalChars: content.length,
       matches,
-      truncated: haystack.indexOf(needle, fromIndex) !== -1,
+      truncated,
     };
   }
 

@@ -24,5 +24,10 @@ export interface BackendAccess {
     authRetryTools: string[];
   };
   getAuthFailureConfirmer(): AuthFailureConfirmer | undefined;
+  /**
+   * This client's `callTimeout` for a server, in seconds; 0 means no limit.
+   * Undefined, or absent, leaves the default to the caller.
+   */
+  getCallTimeout?(serverName: string): number | undefined;
   getServerStatuses(): ServerStatus[];
 }

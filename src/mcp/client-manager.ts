@@ -18,6 +18,17 @@ import { SERVER_NAME, VERSION } from '../version.js';
  */
 export type AuthFailureConfirmer = (resultText: string) => Promise<boolean>;
 
+/**
+ * Whoever asked for a call stopped waiting for it. Not a backend failure, so
+ * it does not count against the server's health.
+ */
+export class CallCancelledError extends Error {
+  constructor(message = 'The call was cancelled') {
+    super(message);
+    this.name = 'CallCancelledError';
+  }
+}
+
 export const DEFAULT_SOFT_MAX_CONNECTION_AGE_SECONDS = 3600;
 export const DEFAULT_HARD_MAX_CONNECTION_AGE_SECONDS = 28_800;
 
@@ -1012,7 +1023,7 @@ export class MCPClientManager {
       }
       return result;
     } catch (error) {
-      this.recordFailure(slot, error);
+      if (!(error instanceof CallCancelledError)) this.recordFailure(slot, error);
       throw error;
     } finally {
       await this.releaseConnection(slot, connection);

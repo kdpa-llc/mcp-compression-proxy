@@ -583,7 +583,7 @@ describe('ProxySession', () => {
       expect(textOf(await call(`${P}get_uncompressed_tools`))).toContain('"description": ""');
     });
 
-    it('joins only the text parts of a result', async () => {
+    it('keeps every part of a result a script step can report', async () => {
       const { call } = await start({
         respond: () => ({
           content: [
@@ -596,7 +596,62 @@ describe('ProxySession', () => {
       const result = JSON.parse(
         textOf(await call(`${P}run_script`, { steps: [{ id: 'a', server: 'web', tool: 'fetch' }] }))
       );
-      expect(result.steps[0].output).toBe('hello');
+      expect(result.steps[0].output).toMatch(/^\[image: image\/png, 3 bytes, saved to .*\.png\]\nhello$/);
+    });
+
+    it('stores a large embedded file and keeps the parts that are not text', async () => {
+      const body = 'x'.repeat(200);
+      const image = { type: 'image' as const, data: 'AAAA', mimeType: 'image/png' };
+      const { call, payloads } = await start({
+        config: { cli: { payloadThreshold: 100 } },
+        respond: () => ({
+          content: [
+            { type: 'text', text: 'downloaded' },
+            { type: 'resource', resource: { uri: 'repo://a.txt', text: body } },
+            image,
+          ],
+          isError: true,
+        }),
+      });
+      const result = await call('web__fetch');
+      expect(result.content).toHaveLength(2);
+      expect(result.content[1]).toEqual(image);
+      expect(result.isError).toBe(true);
+      const { payload } = result.structuredContent as { payload: { id: string } };
+      expect(payloads.read(payload.id, { all: true }).content).toBe(`downloaded\n${body}`);
+    });
+
+    it('stores large structured content and leaves small structured content alone', async () => {
+      let rows = 1;
+      const { call, payloads } = await start({
+        config: { cli: { payloadThreshold: 100 } },
+        respond: () => ({
+          content: [{ type: 'text', text: 'Found rows' }],
+          structuredContent: { rows: Array.from({ length: rows }, (_, id) => ({ id })) },
+        }),
+      });
+      expect((await call('web__fetch')).structuredContent).toEqual({ rows: [{ id: 0 }] });
+
+      rows = 50;
+      const large = await call('web__fetch');
+      expect(large.content[0]).toEqual({ type: 'text', text: 'Found rows' });
+      expect(large.content).toHaveLength(2);
+      const { payload } = large.structuredContent as { payload: { id: string } };
+      expect(JSON.parse(payloads.read(payload.id, { all: true }).content).rows).toHaveLength(50);
+    });
+
+    it('shapes the structured data behind a summary', async () => {
+      const { call } = await start({
+        respond: () => ({
+          content: [{ type: 'text', text: 'Found 1 issue' }],
+          structuredContent: { issues: [{ id: 7, body: 'long' }] },
+        }),
+      });
+      const shaped = JSON.parse(
+        textOf(await call(`${P}call_tool`, { server: 'web', tool: 'fetch', want: { issues: [{ id: 'integer' }] } }))
+      );
+      expect(shaped.data).toEqual({ issues: [{ id: 7 }] });
+      expect(shaped.meta.method).toBe('projection');
     });
 
     it('logs a failure to persist sampled compressions', async () => {

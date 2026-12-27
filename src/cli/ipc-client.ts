@@ -2,8 +2,17 @@ import net from 'net';
 import { randomUUID } from 'crypto';
 import type { IPCRequest, IPCResponse, IPCMethod, RequestContext } from '../types/index.js';
 import { stringEnv } from '../daemon/protocol.js';
+import { LineSplitter } from '../utils/line-splitter.js';
 
 const DEFAULT_TIMEOUT_MS = 30000;
+
+/**
+ * For requests that run a backend tool: wait for as long as the daemon does.
+ * It limits each call itself (callTimeout), and closes the socket if it dies,
+ * so a shorter limit here would only drop the answer to a slow call that is
+ * still running.
+ */
+export const NO_TIMEOUT = 0;
 
 /**
  * Where this process runs, sent with each request so the daemon answers from
@@ -16,7 +25,7 @@ export function currentContext(): RequestContext {
 
 /**
  * Sends a request to the daemon via Unix domain socket
- * and waits for the response.
+ * and waits for the response, forever when `timeoutMs` is NO_TIMEOUT.
  */
 export async function sendRequest(
   socketPath: string,
@@ -34,37 +43,35 @@ export async function sendRequest(
 
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ path: socketPath });
-    let buffer = '';
+    const splitter = new LineSplitter();
     let settled = false;
 
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        socket.destroy();
-        reject(new Error(`Request timed out after ${timeoutMs}ms`));
-      }
-    }, timeoutMs);
+    const timer =
+      timeoutMs === NO_TIMEOUT
+        ? undefined
+        : setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              socket.destroy();
+              reject(new Error(`Request timed out after ${timeoutMs}ms`));
+            }
+          }, timeoutMs);
 
     socket.on('connect', () => {
       socket.write(JSON.stringify(request) + '\n');
     });
 
     socket.on('data', (data) => {
-      buffer += data.toString();
-
-      const newlineIndex = buffer.indexOf('\n');
-      if (newlineIndex !== -1) {
-        const line = buffer.slice(0, newlineIndex);
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          socket.destroy();
-          try {
-            const response: IPCResponse = JSON.parse(line);
-            resolve(response);
-          } catch {
-            reject(new Error('Invalid response from daemon'));
-          }
+      const found = splitter.take(data);
+      if (found && !settled) {
+        settled = true;
+        clearTimeout(timer);
+        socket.destroy();
+        try {
+          const response: IPCResponse = JSON.parse(found.line);
+          resolve(response);
+        } catch {
+          reject(new Error('Invalid response from daemon'));
         }
       }
     });

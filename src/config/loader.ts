@@ -286,6 +286,7 @@ export type ConfigResult = {
   excludePatterns: string[];
   noCompressPatterns: string[];
   defaultTimeout?: number;
+  callTimeout?: number;
   softMaxConnectionAgeSeconds?: number;
   hardMaxConnectionAgeSeconds?: number;
   authErrorPatterns?: string[];
@@ -320,6 +321,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
   let aggregatedExcludePatterns: string[] = [];
   let aggregatedNoCompressPatterns: string[] = [];
   let defaultTimeout: number | undefined;
+  let callTimeout: number | undefined;
   let softMaxConnectionAgeSeconds: number | undefined;
   let hardMaxConnectionAgeSeconds: number | undefined;
   let authErrorPatterns: string[] | undefined;
@@ -353,6 +355,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     if (userConfig.defaultTimeout) {
       defaultTimeout = userConfig.defaultTimeout;
     }
+    callTimeout = userConfig.callTimeout;
     const userSoftMaxAge =
       userConfig.softMaxConnectionAgeSeconds ??
       userConfig.maxConnectionAgeSeconds;
@@ -414,6 +417,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     if (projectConfig.defaultTimeout) {
       defaultTimeout = projectConfig.defaultTimeout;
     }
+    callTimeout = projectConfig.callTimeout ?? callTimeout;
 
     const projectSoftMaxAge =
       projectConfig.softMaxConnectionAgeSeconds ??
@@ -538,6 +542,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     excludePatterns: aggregatedExcludePatterns,
     noCompressPatterns: aggregatedNoCompressPatterns,
     defaultTimeout,
+    callTimeout,
     softMaxConnectionAgeSeconds,
     hardMaxConnectionAgeSeconds,
     authErrorPatterns,

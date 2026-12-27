@@ -241,6 +241,24 @@ describe('BackendPool', () => {
     expect(pool.client(client()).getAuthFailureConfirmer()).toBeUndefined();
   });
 
+  it("answers with each client's own call limit without splitting the backend they share", async () => {
+    const { manager, typed } = fakeManager();
+    const pool = new BackendPool(makeLogger(), { manager: typed });
+    const patient = pool.client(client());
+    const hasty = pool.client(client({ id: 'two' }));
+    await patient.apply(configOf([{ ...git, callTimeout: 0 }], { callTimeout: 60 }));
+    await hasty.apply(configOf([git], { callTimeout: 60 }));
+
+    expect(patient.getCallTimeout('git')).toBe(0);
+    expect(hasty.getCallTimeout('git')).toBe(60);
+    expect(manager.reconcile.mock.lastCall?.[0]).toHaveLength(1);
+
+    await hasty.apply(configOf([git]));
+    expect(hasty.getCallTimeout('git')).toBeUndefined();
+    await hasty.apply(null);
+    expect(hasty.getCallTimeout('git')).toBeUndefined();
+  });
+
   it('follows config changes while watched, and stops after release', async () => {
     jest.useFakeTimers();
     const { running, typed } = fakeManager();

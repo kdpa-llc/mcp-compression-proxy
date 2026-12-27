@@ -1,5 +1,6 @@
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { PayloadStore } from '../cli/payload-interceptor.js';
+import type { CallOptions } from '../mcp/tool-call-executor.js';
 import type { CatalogTool } from '../mcp/tool-catalog.js';
 import type { ModelBackend } from '../models/types.js';
 import type { ToolSearch } from '../search/tool-search.js';
@@ -7,6 +8,7 @@ import type { UsageLog } from '../search/usage-log.js';
 import { CallSuggester } from '../services/call-suggester.js';
 import { auditCompression } from '../services/compression-audit.js';
 import { readShapeSpec, shapeAndStore, shapeCompletedCall } from '../services/shaped-call.js';
+import { shapeSource, type TextResult } from '../services/result-content.js';
 import { toolArguments } from '../utils/tool-arguments.js';
 
 const PREFIX = 'mcp-compression-proxy__';
@@ -144,9 +146,19 @@ export interface MetaToolDeps {
   /** Embeddings for the audit, cached when the model has an index; defaults to model(). */
   embedder?(): Pick<ModelBackend, 'embed'> | undefined;
   /** A backend call as the client would see it, payload capture applied. */
-  callBackend(server: string, tool: string, args: Record<string, unknown>): Promise<CallToolResult>;
-  /** A backend call's joined text, for shaping. */
-  executeText(server: string, tool: string, args: Record<string, unknown>): Promise<{ output: string; isError?: boolean }>;
+  callBackend(
+    server: string,
+    tool: string,
+    args: Record<string, unknown>,
+    options?: CallOptions
+  ): Promise<CallToolResult>;
+  /** A backend call reduced to text and structured data, for shaping. */
+  executeText(
+    server: string,
+    tool: string,
+    args: Record<string, unknown>,
+    options?: CallOptions
+  ): Promise<TextResult>;
 }
 
 function json(value: unknown): CallToolResult {
@@ -176,7 +188,11 @@ export class MetaTools {
     return name in DEFINITIONS;
   }
 
-  async call(name: string, args: Record<string, unknown>): Promise<CallToolResult> {
+  async call(
+    name: string,
+    args: Record<string, unknown>,
+    options?: CallOptions
+  ): Promise<CallToolResult> {
     try {
       switch (name) {
         case META_TOOLS.searchTools:
@@ -184,9 +200,9 @@ export class MetaTools {
         case META_TOOLS.getTool:
           return await this.getTool(args);
         case META_TOOLS.callTool:
-          return await this.callTool(args);
+          return await this.callTool(args, options);
         case META_TOOLS.suggestTool:
-          return await this.suggestTool(args);
+          return await this.suggestTool(args, options);
         case META_TOOLS.shapeOutput:
           return await this.shapeSaved(args);
         case META_TOOLS.auditCompression:
@@ -232,7 +248,10 @@ export class MetaTools {
     });
   }
 
-  private async callTool(args: Record<string, unknown>): Promise<CallToolResult> {
+  private async callTool(
+    args: Record<string, unknown>,
+    options: CallOptions | undefined
+  ): Promise<CallToolResult> {
     const server = String(args.server ?? '');
     const tool = String(args.tool ?? '');
     if (!server || !tool) return errorText('Error: server and tool are required');
@@ -241,19 +260,23 @@ export class MetaTools {
 
     const spec = readShapeSpec(args);
     if (!spec) {
-      return this.deps.callBackend(server, tool, toolArgs);
+      return this.deps.callBackend(server, tool, toolArgs, options);
     }
 
-    const { output, isError } = await this.deps.executeText(server, tool, toolArgs);
-    if (isError) return errorText(output);
+    const executed = await this.deps.executeText(server, tool, toolArgs, options);
+    if (executed.isError) return errorText(executed.output);
+    const source = shapeSource(executed);
     return json(
-      await shapeCompletedCall(output, this.deps.payloadStore, () =>
-        shapeAndStore(output, spec, this.deps.payloadStore, this.deps.threshold(), this.deps.model())
+      await shapeCompletedCall(source, this.deps.payloadStore, () =>
+        shapeAndStore(source, spec, this.deps.payloadStore, this.deps.threshold(), this.deps.model())
       )
     );
   }
 
-  private async suggestTool(args: Record<string, unknown>): Promise<CallToolResult> {
+  private async suggestTool(
+    args: Record<string, unknown>,
+    options: CallOptions | undefined
+  ): Promise<CallToolResult> {
     const request = String(args.request ?? '').trim();
     if (!request) return errorText('Error: request is required');
     const suggestion = await new CallSuggester(
@@ -268,7 +291,7 @@ export class MetaTools {
 
     const { server, tool, arguments: toolArgs } = suggestion.proposal;
     this.deps.usage?.recordSelection(server, tool);
-    const ran = await this.deps.callBackend(server, tool, toolArgs);
+    const ran = await this.deps.callBackend(server, tool, toolArgs, options);
     return {
       ...ran,
       content: [

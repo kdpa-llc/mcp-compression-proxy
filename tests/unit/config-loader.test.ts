@@ -477,6 +477,7 @@ describe('Config Loader', () => {
 
     it('loads lifecycle defaults and lets project configuration override them', async () => {
       const userConfig = {
+        callTimeout: 600,
         softMaxConnectionAgeSeconds: 7200,
         hardMaxConnectionAgeSeconds: 43_200,
         authErrorPatterns: ['user auth'],
@@ -484,6 +485,7 @@ describe('Config Loader', () => {
         mcpServers: [{ name: 'user-server', command: 'npx' }],
       };
       const projectConfig = {
+        callTimeout: 0,
         softMaxConnectionAgeSeconds: 3600,
         hardMaxConnectionAgeSeconds: 28_800,
         authErrorPatterns: ['project auth'],
@@ -502,6 +504,7 @@ describe('Config Loader', () => {
       const result = loadJSONServers();
 
       expect(result).toEqual(expect.objectContaining({
+        callTimeout: 0,
         softMaxConnectionAgeSeconds: 3600,
         hardMaxConnectionAgeSeconds: 28_800,
         authErrorPatterns: ['project auth'],

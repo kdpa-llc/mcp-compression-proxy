@@ -28,6 +28,10 @@ mcp-cli call <server>/<tool> '<json args>'  # run it
 - For awkward quoting, pipe the arguments: `echo '{"path":"/tmp/a"}' | mcp-cli call fs/read_file`.
 - A tool whose `annotations.readOnlyHint` is false or absent may change
   things. Treat it like any other write: be sure it is what the user asked for.
+- A slow tool gets 300 seconds between signs of life unless the user configured
+  otherwise. Give one call longer with `--timeout SECONDS` (`0`: no limit).
+- Images and other binary results are saved to a file and printed as
+  `[image: image/png, N bytes, saved to <path>]`. Open the path to see them.
 - Not sure which tool fits? `mcp-cli suggest "<request>"` returns candidates
   with schemas, and a proposed call when a local model is configured. A
   proposal is a draft to check, never a decision.
@@ -67,12 +71,14 @@ mcp-cli script '[{"id":"s","server":"docs","tool":"search","arguments":{"q":"x"}
 ```
 
 Steps run in order; `{"$ref":"step#/json/pointer"}` passes a value from an
-earlier step. Steps accept `want`/`where` too.
+earlier step. Steps accept `want`/`where` too. `--timeout` applies to each step.
 
 ## When something fails
 
 - `excluded by the excludeTools configuration`: the user has blocked that
   tool on purpose. Do not look for a way around it; tell the user.
+- `sent no result or progress for Ns and was cancelled`: the tool may still have
+  taken effect. Check before repeating a write; if it is only slow, use `--timeout`.
 - A backend error: `mcp-cli doctor`, then `mcp-cli daemon logs -n 50`.
 
 ## Compressing or rewriting tool descriptions

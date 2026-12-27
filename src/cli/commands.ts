@@ -1,6 +1,6 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'fs';
 import { dirname, join, relative } from 'path';
-import { sendRequest, isDaemonRunning } from './ipc-client.js';
+import { NO_TIMEOUT, sendRequest, isDaemonRunning } from './ipc-client.js';
 import { loadJSONServers } from '../config/loader.js';
 import type { ServerStatus, ToolEntry, ToolInfoResult } from '../types/index.js';
 import type { SearchQuality } from '../search/usage-log.js';
@@ -53,6 +53,21 @@ export function takeLimit(args: string[]): { rest: string[]; limit?: number } {
   const { rest, value } = takeOption(args, 'limit');
   const limit = value === undefined ? NaN : Number.parseInt(value, 10);
   return { rest, limit: Number.isInteger(limit) && limit > 0 ? limit : undefined };
+}
+
+/**
+ * `--timeout N` in seconds, 0 for no limit. A value that is not a number is
+ * an error: ignoring it would run the call with a limit nobody asked for.
+ */
+export function takeTimeout(args: string[]): { rest: string[]; timeout?: number } {
+  const { rest, value } = takeOption(args, 'timeout');
+  if (value === undefined && rest.length === args.length) return { rest };
+  const timeout = Number(value);
+  if (!value?.trim() || !Number.isFinite(timeout) || timeout < 0) {
+    console.error('Error: --timeout must be a number of seconds, 0 for no limit');
+    process.exit(1);
+  }
+  return { rest, timeout };
 }
 
 /**
@@ -218,7 +233,7 @@ export async function handleCall(
   socketPath: string,
   serverTool: string,
   jsonPayload: string,
-  shape: ShapeOptions = {}
+  options: ShapeOptions & { timeout?: number } = {}
 ): Promise<void> {
   const slashIndex = serverTool.indexOf('/');
   if (slashIndex === -1) {
@@ -247,12 +262,18 @@ export async function handleCall(
     process.exit(1);
   }
 
-  const response = await sendRequest(socketPath, 'call', {
-    server,
-    tool,
-    arguments: args as Record<string, unknown>,
-    ...shapeParams(shape),
-  });
+  const response = await sendRequest(
+    socketPath,
+    'call',
+    {
+      server,
+      tool,
+      arguments: args as Record<string, unknown>,
+      ...shapeParams(options),
+      ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+    },
+    NO_TIMEOUT
+  );
 
   if (response.error) {
     console.error(`Error: ${response.error.message}`);
@@ -309,11 +330,14 @@ export async function handleSuggest(
     process.exit(1);
   }
 
-  const response = await sendRequest(socketPath, 'suggest', {
+  const params = {
     request,
     ...(options.run ? { run: true } : {}),
     ...(options.candidates !== undefined ? { candidates: options.candidates } : {}),
-  });
+  };
+  const response = options.run
+    ? await sendRequest(socketPath, 'suggest', params, NO_TIMEOUT)
+    : await sendRequest(socketPath, 'suggest', params);
 
   if (response.error) {
     console.error(`Error: ${response.error.message}`);
@@ -468,7 +492,11 @@ export async function handlePayloadFind(
   console.log(JSON.stringify(response.result, null, 2));
 }
 
-export async function handleScript(socketPath: string, jsonPayload: string): Promise<void> {
+export async function handleScript(
+  socketPath: string,
+  jsonPayload: string,
+  options: { timeout?: number } = {}
+): Promise<void> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonPayload);
@@ -483,7 +511,12 @@ export async function handleScript(socketPath: string, jsonPayload: string): Pro
     process.exit(1);
   }
 
-  const response = await sendRequest(socketPath, 'script', { steps });
+  const response = await sendRequest(
+    socketPath,
+    'script',
+    { steps, ...(options.timeout !== undefined ? { timeout: options.timeout } : {}) },
+    NO_TIMEOUT
+  );
   if (response.error) {
     console.error(`Error: ${response.error.message}`);
     process.exit(1);

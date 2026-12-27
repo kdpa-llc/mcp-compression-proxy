@@ -81,6 +81,19 @@ describe('CliRequests', () => {
     expect(response.error?.message).toContain('arguments must be a JSON object');
   }, 20000);
 
+  it('passes on a hang-up and the limit a command gives', async () => {
+    const { cli, ask, fixture: current } = setup();
+    const context = { cwd: current.project, env: current.env };
+    const params = { server: 'mock', tool: 'tool_000', arguments: { input: '@wait:400' } };
+    const response = await cli.handle({ id: '1', method: 'call', params, context }, { signal: AbortSignal.abort() });
+    expect(response).toEqual({ id: '1', error: { code: -1, message: 'The call was cancelled' } });
+    expect(current.logger.error).not.toHaveBeenCalled();
+
+    expect((await ask('call', { ...params, timeout: 0.05 })).error?.message).toContain('sent no result');
+    // A limit that is not a number of seconds leaves the configured one.
+    expect((await ask('call', { ...params, timeout: 'soon' })).error).toBeUndefined();
+  }, 20000);
+
   it('shapes a call, reshapes its saved source, and refuses to shape without want or where', async () => {
     const { ask } = setup();
     const input = JSON.stringify({ items: [{ id: 1, title: 'login bug' }, { id: 2, title: 'docs' }] });
@@ -162,7 +175,7 @@ describe('CliRequests', () => {
     expect(tools.tools).toContainEqual(expect.objectContaining({ tool: 'bare', description: '' }));
     expect((await ask('info', { server: 'mock', tool: 'bare' })).result).toMatchObject({ description: '' });
     const called = (await ask('call', { server: 'mock', tool: 'bare', arguments: {} })).result as { output: string };
-    expect(called.output).toBe('bare done');
+    expect(called.output).toMatch(/^\[image: image\/png, 3 bytes, saved to .*mcp_media_.*\.png\]\nbare done$/);
   }, 20000);
 
   it('runs the describe workflow: next, review, apply and revert', async () => {

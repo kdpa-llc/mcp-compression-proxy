@@ -1,11 +1,34 @@
 import {
   CallToolResultSchema,
+  ErrorCode,
   type CallToolResult,
+  type Progress,
 } from '@modelcontextprotocol/sdk/types.js';
 import type { Logger } from 'pino';
 import { matchesIgnorePattern } from '../config/loader.js';
-import type { AuthFailureConfirmer } from './client-manager.js';
+import { CallCancelledError, type AuthFailureConfirmer } from './client-manager.js';
 import type { BackendAccess } from './backend-access.js';
+
+/**
+ * How long a call may go without a result or a progress report when nothing
+ * configures it. Longer than most clients wait: a client that gives up first
+ * cancels the call, and one that is willing to wait should not be cut off by
+ * the proxy in between.
+ */
+export const DEFAULT_CALL_TIMEOUT_SECONDS = 300;
+
+/** The longest delay setTimeout can hold; past it, it fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** What the caller of a tool knows about waiting for it. */
+export interface CallOptions {
+  /** Aborted when whoever asked for the call stops waiting; the backend is told. */
+  signal?: AbortSignal;
+  /** Receives the backend's progress reports. */
+  onProgress?: (progress: Progress) => void;
+  /** Overrides the configured callTimeout, in seconds; 0 means no limit. */
+  timeoutSeconds?: number;
+}
 
 /** Raised for a call to a tool matched by `excludeTools`. */
 export class ToolExcludedError extends Error {
@@ -102,6 +125,27 @@ function isRetrySafe(
   );
 }
 
+function callTimeoutMs(manager: BackendAccess, serverName: string, options: CallOptions): number {
+  const seconds =
+    options.timeoutSeconds ?? manager.getCallTimeout?.(serverName) ?? DEFAULT_CALL_TIMEOUT_SECONDS;
+  return seconds > 0 ? Math.min(seconds * 1000, MAX_TIMER_MS) : MAX_TIMER_MS;
+}
+
+/**
+ * Replaces the SDK's bare "Request timed out" with what to do about it. A
+ * backend can report the same code for a limit of its own; only the SDK's
+ * error carries the limit set here.
+ */
+function describeTimeout(error: unknown, serverName: string, toolName: string, timeoutMs: number): unknown {
+  const { code, data } = (error ?? {}) as { code?: unknown; data?: { timeout?: unknown } };
+  if (code !== ErrorCode.RequestTimeout || data?.timeout !== timeoutMs) return error;
+  return new Error(
+    `Tool '${serverName}__${toolName}' sent no result or progress for ${timeoutMs / 1000}s and was cancelled. ` +
+      'It may still have taken effect. Raise callTimeout in servers.json if it needs longer.',
+    { cause: error }
+  );
+}
+
 async function attemptToolCall(
   manager: BackendAccess,
   logger: Logger,
@@ -109,9 +153,11 @@ async function attemptToolCall(
   toolName: string,
   args: Record<string, unknown>,
   authErrorPatterns: string[],
+  options: CallOptions,
   retry = false
 ): Promise<AttemptResult> {
   let authFailure = false;
+  const { signal } = options;
 
   try {
     const result = await manager.withClient(
@@ -128,14 +174,24 @@ async function attemptToolCall(
         ) {
           throw new RetryAuthorizationRevokedError();
         }
+        if (signal?.aborted) throw new CallCancelledError();
 
+        const timeout = callTimeoutMs(manager, serverName, options);
         try {
           const rawResult = await client.callTool(
             {
               name: toolName,
               arguments: args,
             },
-            CallToolResultSchema
+            CallToolResultSchema,
+            {
+              signal,
+              timeout,
+              // Asking for progress is also what lets a report extend the
+              // limit, so it is asked for even when no one is listening.
+              onprogress: (progress) => options.onProgress?.(progress),
+              resetTimeoutOnProgress: true,
+            }
           );
           if (!isCallToolResult(rawResult)) {
             throw new Error('Task-based MCP tool results are not supported by the proxy');
@@ -158,11 +214,12 @@ async function attemptToolCall(
           }
           return callResult;
         } catch (error) {
+          if (signal?.aborted) throw new CallCancelledError();
           if (matchesAuthenticationFailure(error, authErrorPatterns)) {
             authFailure = true;
             invalidate('auth-error');
           }
-          throw error;
+          throw describeTimeout(error, serverName, toolName, timeout);
         }
       }
     );
@@ -183,7 +240,8 @@ export async function callToolWithAuthRecovery(
   logger: Logger,
   serverName: string,
   toolName: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  options: CallOptions = {}
 ): Promise<CallToolResult> {
   if (manager.isToolExcluded(serverName, toolName)) {
     throw new ToolExcludedError(serverName, toolName);
@@ -202,7 +260,8 @@ export async function callToolWithAuthRecovery(
     serverName,
     toolName,
     args,
-    policy.authErrorPatterns
+    policy.authErrorPatterns,
+    options
   );
 
   if (
@@ -232,6 +291,7 @@ export async function callToolWithAuthRecovery(
     toolName,
     args,
     policy.authErrorPatterns,
+    options,
     true
   );
 

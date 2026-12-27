@@ -4,7 +4,9 @@ import {
   type PayloadStore,
 } from '../cli/payload-interceptor.js';
 import type { ShapeSpec } from '../services/output-shaper.js';
+import { shapeSource, structuredBeyondText, type TextResult } from '../services/result-content.js';
 import { readShapeSpec, shapeCompletedCall, type ShapedOutput, type CompletedShapedOutput } from '../services/shaped-call.js';
+import { CallCancelledError } from './client-manager.js';
 
 export const MAX_CALL_SCRIPT_STEPS = 20;
 
@@ -44,7 +46,21 @@ export type ScriptCallExecutor = (
   server: string,
   tool: string,
   args: Record<string, unknown>
-) => Promise<{ output: string; isError?: boolean }>;
+) => Promise<TextResult>;
+
+export interface CallScriptOptions {
+  /** Aborted when whoever asked for the script stops waiting; no further step starts. */
+  signal?: AbortSignal;
+  /** Called between steps with how many are done and the last of them. */
+  onStep?: (done: number, step: CallScriptStep) => void;
+}
+
+/** What a finished step offers to references from later ones. */
+interface PriorResult {
+  value: unknown;
+  /** Structured data the step returned beside a text that is not JSON. */
+  structured?: unknown;
+}
 
 function decodePointerSegment(segment: string): string {
   return segment.replace(/~1/g, '/').replace(/~0/g, '~');
@@ -88,20 +104,22 @@ function resolveJsonPointer(value: unknown, pointer: string): unknown {
 
 function resolveReference(
   reference: string,
-  priorResults: Map<string, unknown>
+  priorResults: Map<string, PriorResult>
 ): unknown {
   const hashIndex = reference.indexOf('#');
   const stepId = hashIndex === -1 ? reference : reference.slice(0, hashIndex);
   const pointer = hashIndex === -1 ? '' : reference.slice(hashIndex + 1);
-  if (!priorResults.has(stepId)) {
+  const prior = priorResults.get(stepId);
+  if (!prior) {
     throw new Error(`Unknown prior step "${stepId}" in reference "${reference}"`);
   }
-  return resolveJsonPointer(priorResults.get(stepId), pointer);
+  // A pointer needs data to point into; the whole step is still its text.
+  return resolveJsonPointer(pointer === '' ? prior.value : (prior.structured ?? prior.value), pointer);
 }
 
 function resolveReferences(
   value: unknown,
-  priorResults: Map<string, unknown>
+  priorResults: Map<string, PriorResult>
 ): unknown {
   if (Array.isArray(value)) {
     return value.map((item) => resolveReferences(item, priorResults));
@@ -151,7 +169,8 @@ export async function runCallScript(
   execute: ScriptCallExecutor,
   payloadStore: PayloadStore,
   payloadThreshold = DEFAULT_PAYLOAD_THRESHOLD,
-  shape?: ScriptOutputShaper
+  shape?: ScriptOutputShaper,
+  options: CallScriptOptions = {}
 ): Promise<CallScriptResult> {
   if (steps.length > MAX_CALL_SCRIPT_STEPS) {
     throw new Error(`Call scripts may contain at most ${MAX_CALL_SCRIPT_STEPS} steps`);
@@ -178,10 +197,13 @@ export async function runCallScript(
     shapes.set(step.id, readShapeSpec(step as unknown as Record<string, unknown>));
   }
 
-  const priorResults = new Map<string, unknown>();
+  const priorResults = new Map<string, PriorResult>();
   const results: CallScriptStepResult[] = [];
 
   for (const step of steps) {
+    // continueOnError covers a step that failed, not a script nobody wants.
+    if (options.signal?.aborted) throw new CallCancelledError();
+    if (results.length > 0) options.onStep?.(results.length, steps[results.length - 1]);
     let resolvedArguments: Record<string, unknown>;
     try {
       const resolved = resolveReferences(
@@ -208,7 +230,7 @@ export async function runCallScript(
       if (!step.continueOnError) {
         return { steps: results, stoppedAt: step.id };
       }
-      priorResults.set(step.id, output);
+      priorResults.set(step.id, { value: output });
       continue;
     }
 
@@ -220,12 +242,14 @@ export async function runCallScript(
       );
       // References always see the full output, so a later step can use any
       // field even when this step's report was narrowed.
-      priorResults.set(step.id, parseOutput(callResult.output));
+      priorResults.set(step.id, {
+        value: parseOutput(callResult.output),
+        structured: structuredBeyondText(callResult),
+      });
       const spec = shapes.get(step.id);
       if (spec && shape && !callResult.isError) {
-        const shaped = await shapeCompletedCall(callResult.output, payloadStore, () =>
-          shape(callResult.output, spec)
-        );
+        const source = shapeSource(callResult);
+        const shaped = await shapeCompletedCall(source, payloadStore, () => shape(source, spec));
         results.push({
           id: step.id,
           server: step.server,
@@ -253,6 +277,7 @@ export async function runCallScript(
         return { steps: results, stoppedAt: step.id };
       }
     } catch (error) {
+      if (error instanceof CallCancelledError) throw error;
       const output = error instanceof Error ? error.message : String(error);
       results.push({
         id: step.id,
@@ -264,7 +289,7 @@ export async function runCallScript(
       if (!step.continueOnError) {
         return { steps: results, stoppedAt: step.id };
       }
-      priorResults.set(step.id, output);
+      priorResults.set(step.id, { value: output });
     }
   }
 

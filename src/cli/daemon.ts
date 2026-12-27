@@ -8,7 +8,6 @@ import { fileURLToPath } from 'url';
 import { CompressionCache } from '../services/compression-cache.js';
 import { createConfigLoader } from '../config/loader.js';
 import { PayloadStore } from './payload-interceptor.js';
-import type { IPCRequest, IPCResponse } from '../types/index.js';
 import { getDaemonRuntimePaths } from './runtime-paths.js';
 import { BackendPool } from '../mcp/backend-pool.js';
 import { ModelRegistry } from '../models/model-registry.js';
@@ -16,6 +15,7 @@ import type { ProxyServices } from '../proxy/view.js';
 import { SessionHost } from '../daemon/session-host.js';
 import { CliRequests, CliViews, cliViewFactory } from '../daemon/cli-requests.js';
 import { claimPidFile } from '../daemon/launcher.js';
+import { serveRequests } from '../daemon/serve-requests.js';
 import { isAttachRequest, readLine, stringEnv } from '../daemon/protocol.js';
 import { VERSION } from '../version.js';
 
@@ -152,45 +152,6 @@ async function startDaemon(): Promise<void> {
     fs.unlinkSync(SOCKET_PATH);
   }
 
-  /** Serve mcp-cli's newline-delimited requests, starting with one already read. */
-  function serveRequests(socket: net.Socket, firstLine: string, rest: Buffer): void {
-    let buffer = rest.toString('utf-8');
-    const handleLine = (line: string) => {
-      if (!line.trim()) return;
-      let request: IPCRequest;
-      try {
-        request = JSON.parse(line) as IPCRequest;
-      } catch {
-        logger.error({ line: line.slice(0, 200) }, 'Failed to parse IPC request');
-        return;
-      }
-      touch();
-      cli
-        .handle(request)
-        .catch(
-          (error): IPCResponse => ({
-            id: request.id,
-            error: { code: -1, message: error instanceof Error ? error.message : 'Unknown error' },
-          })
-        )
-        .then((response) => {
-          touch();
-          if (!socket.destroyed) socket.write(JSON.stringify(response) + '\n');
-        });
-    };
-
-    handleLine(firstLine);
-    socket.on('data', (data) => {
-      buffer += data.toString();
-      let newline: number;
-      while ((newline = buffer.indexOf('\n')) !== -1) {
-        handleLine(buffer.slice(0, newline));
-        buffer = buffer.slice(newline + 1);
-      }
-    });
-    socket.resume();
-  }
-
   const server = net.createServer((socket) => {
     socket.on('error', (error) => logger.debug({ error: error.message }, 'Socket error'));
     readLine(socket)
@@ -204,7 +165,11 @@ async function startDaemon(): Promise<void> {
         if (isAttachRequest(parsed)) {
           return host.attach(socket, parsed, rest);
         }
-        serveRequests(socket, line, rest);
+        serveRequests(
+          socket,
+          { line, rest },
+          { logger, handle: (request, options) => cli.handle(request, options), onActivity: touch }
+        );
         return undefined;
       })
       .catch((error) => {
