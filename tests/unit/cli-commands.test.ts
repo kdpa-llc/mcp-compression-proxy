@@ -663,10 +663,23 @@ describe('CLI commands', () => {
       expect(exitCode).toBe(1);
     });
 
+    it.each(['/read_file', 'fs/'])('exits with 1 when serverTool is incomplete: %s', async (serverTool) => {
+      await expect(handleCall(SOCKET, serverTool, '{}')).rejects.toThrow('process.exit(1)');
+      expect(exitCode).toBe(1);
+      expect(mockSendRequest).not.toHaveBeenCalled();
+    });
+
     it('exits with 1 for invalid JSON payload', async () => {
       await expect(handleCall(SOCKET, 'fs/read_file', 'not-json')).rejects.toThrow('process.exit(1)');
       expect(exitCode).toBe(1);
       expect(stderrLines.some(l => l.includes('Invalid JSON'))).toBe(true);
+    });
+
+    it.each(['null', '"a string"', '[]'])('exits with 1 for a non-object JSON payload: %s', async (payload) => {
+      await expect(handleCall(SOCKET, 'fs/read_file', payload)).rejects.toThrow('process.exit(1)');
+      expect(exitCode).toBe(1);
+      expect(stderrLines.some(l => l.includes('must be an object'))).toBe(true);
+      expect(mockSendRequest).not.toHaveBeenCalled();
     });
 
     it('defaults to empty args when payload is empty', async () => {

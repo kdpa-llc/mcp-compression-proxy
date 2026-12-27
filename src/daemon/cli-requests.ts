@@ -26,6 +26,7 @@ import { readShapeSpec, shapeAndStore, shapeCompletedCall } from '../services/sh
 import { StatsService } from '../services/stats-service.js';
 import type { IPCRequest, IPCResponse, RequestContext } from '../types/index.js';
 import { stableJson } from '../utils/stable-json.js';
+import { toolArguments } from '../utils/tool-arguments.js';
 
 /** A CLI view no command has used for this long is closed. */
 export const CLI_VIEW_IDLE_MS = 10 * 60_000;
@@ -306,7 +307,7 @@ export class CliRequests {
       case 'call': {
         const serverName = String(params.server || '');
         const toolName = String(params.tool || '');
-        const args = (params.arguments || {}) as Record<string, unknown>;
+        const args = toolArguments(params.arguments);
         const spec = readShapeSpec(params);
         if (!view.backends.isToolExcluded(serverName, toolName)) {
           cli.usage.recordSelection(serverName, toolName);

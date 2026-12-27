@@ -136,6 +136,10 @@ function parseOutput(output: string): unknown {
   }
 }
 
+function isName(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
 /**
  * Execute a bounded, declarative call chain.
  *
@@ -156,8 +160,15 @@ export async function runCallScript(
   const ids = new Set<string>();
   const shapes = new Map<string, ShapeSpec | undefined>();
   for (const step of steps) {
-    if (!step.id) {
+    if (!isName(step?.id)) {
       throw new Error('Every call script step requires a non-empty id');
+    }
+    if (!isName(step.server) || !isName(step.tool)) {
+      throw new Error(`Step "${step.id}" requires non-empty server and tool names`);
+    }
+    // null means no arguments, as it does when the step runs.
+    if (typeof (step.arguments ?? {}) !== 'object' || Array.isArray(step.arguments)) {
+      throw new Error(`Arguments for step "${step.id}" must be an object`);
     }
     if (ids.has(step.id)) {
       throw new Error(`Duplicate script step id: "${step.id}"`);

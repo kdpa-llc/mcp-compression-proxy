@@ -228,8 +228,12 @@ export async function handleCall(
 
   const server = serverTool.slice(0, slashIndex);
   const tool = serverTool.slice(slashIndex + 1);
+  if (!server || !tool) {
+    console.error("Usage: mcp-cli call <server>/<tool> '<json_payload>'");
+    process.exit(1);
+  }
 
-  let args: Record<string, unknown> = {};
+  let args: unknown = {};
   if (jsonPayload) {
     try {
       args = JSON.parse(jsonPayload);
@@ -238,11 +242,15 @@ export async function handleCall(
       process.exit(1);
     }
   }
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    console.error('Error: JSON payload must be an object');
+    process.exit(1);
+  }
 
   const response = await sendRequest(socketPath, 'call', {
     server,
     tool,
-    arguments: args,
+    arguments: args as Record<string, unknown>,
     ...shapeParams(shape),
   });
 

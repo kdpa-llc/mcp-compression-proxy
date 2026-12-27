@@ -134,6 +134,32 @@ describe('runCallScript', () => {
     )).rejects.toThrow('at most 20 steps');
   });
 
+  it.each([
+    ['a step that is null', null, 'requires a non-empty id'],
+    ['a numeric id', { id: 1, server: 's', tool: 't' }, 'requires a non-empty id'],
+    ['a blank server', { id: 'bad', server: ' ', tool: 't' }, 'requires non-empty server and tool names'],
+    ['a missing tool', { id: 'bad', server: 's' }, 'requires non-empty server and tool names'],
+    ['array arguments', { id: 'bad', server: 's', tool: 't', arguments: [] }, 'must be an object'],
+    ['string arguments', { id: 'bad', server: 's', tool: 't', arguments: '{}' }, 'must be an object'],
+  ])('refuses %s before any backend call', async (_label, step, message) => {
+    const execute = jest.fn(async () => ({ output: 'ok' }));
+
+    await expect(runCallScript(
+      [{ id: 'valid', server: 's', tool: 't' }, step] as unknown as Parameters<typeof runCallScript>[0],
+      execute,
+      new PayloadStore()
+    )).rejects.toThrow(message);
+
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('treats null arguments as none', async () => {
+    const execute = jest.fn(async (_s: string, _t: string, _a: Record<string, unknown>) => ({ output: 'ok' }));
+    const steps = [{ id: 'a', server: 's', tool: 't', arguments: null }];
+    await runCallScript(steps as unknown as Parameters<typeof runCallScript>[0], execute, new PayloadStore());
+    expect(execute).toHaveBeenCalledWith('s', 't', {});
+  });
+
   it('caches large step output while retaining it for later references', async () => {
     const largeValue = 'x'.repeat(12_000);
     const execute = jest.fn(async (

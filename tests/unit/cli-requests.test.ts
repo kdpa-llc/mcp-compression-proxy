@@ -67,6 +67,20 @@ describe('CliRequests', () => {
     expect(matches.matches.length).toBe(1);
   }, 20000);
 
+  it.each([
+    ['a scalar', 'not an object'],
+    ['an array', ['not', 'an object']],
+    ['invalid JSON', '{'],
+  ])('refuses %s as tool arguments', async (_label, argumentsValue) => {
+    const { ask } = setup();
+    const response = await ask('call', {
+      server: 'mock',
+      tool: 'tool_000',
+      arguments: argumentsValue,
+    });
+    expect(response.error?.message).toContain('arguments must be a JSON object');
+  }, 20000);
+
   it('shapes a call, reshapes its saved source, and refuses to shape without want or where', async () => {
     const { ask } = setup();
     const input = JSON.stringify({ items: [{ id: 1, title: 'login bug' }, { id: 2, title: 'docs' }] });
