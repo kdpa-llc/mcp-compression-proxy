@@ -127,7 +127,9 @@ export function captureCallResult(
 ): CapturedPayload {
   if (!data || output.length <= threshold) return payloadStore.capture(output, threshold);
   const beside = payloadStore.capture(data.beside, threshold);
-  const value = payloadStore.capture(JSON.stringify(data.value), threshold);
+  // Whatever the first part leaves of the threshold: both end up in one answer.
+  const left = Math.max(0, threshold - beside.output.length);
+  const value = payloadStore.capture(JSON.stringify(data.value), left);
   return {
     output: [beside.output, value.output].filter((part) => part !== '').join('\n'),
     reference: value.reference ?? beside.reference,

@@ -12,6 +12,8 @@ export interface MediaStore {
 export interface TextResult {
   /** All of it, as text. */
   output: string;
+  /** What the tool itself said; absent when that is all of the output. */
+  text?: string;
   isError?: boolean;
   /** Set when the output holds data and something else: what to shape and point into. */
   data?: ResultData;
@@ -19,8 +21,6 @@ export interface TextResult {
 
 export interface ResultData {
   value: object;
-  /** The tool's text. */
-  text: string;
   /** The part of the output that is not in the data. */
   beside: string;
 }
@@ -42,9 +42,12 @@ export function isInlineText(item: ContentItem): boolean {
  * are named only when there are several to tell apart, so a lone JSON file
  * still parses as JSON.
  */
-function joinParts(result: CallToolResult, describe: (item: ContentItem) => string | undefined): string {
-  const files = result.content.filter((item) => resourceText(item) !== undefined).length;
-  return result.content
+function joinParts(
+  content: ContentItem[],
+  describe: (item: ContentItem) => string | undefined = () => undefined
+): string {
+  const files = content.filter((item) => resourceText(item) !== undefined).length;
+  return content
     .flatMap((item) => {
       if (item.type === 'text') return item.text ? [item.text] : [];
       const text = resourceText(item);
@@ -59,7 +62,7 @@ function joinParts(result: CallToolResult, describe: (item: ContentItem) => stri
 
 /** The text a result puts in a client's context: text parts and embedded files. */
 export function inlineText(result: CallToolResult): string {
-  return joinParts(result, () => undefined);
+  return joinParts(result.content);
 }
 
 function describeMedia(data: string, mimeType: string | undefined, name: string, store: MediaStore): string {
@@ -98,29 +101,38 @@ function describePart(item: ContentItem, store: MediaStore): string | undefined 
  * part that cannot be shown is always mentioned, never dropped.
  */
 export function textResult(result: CallToolResult, store: MediaStore): TextResult {
-  const { isError, structuredContent } = result;
-  const described: string[] = [];
-  const text = joinParts(result, (item) => {
-    const line = describePart(item, store);
-    if (line !== undefined) described.push(line);
-    return line;
-  });
-  if (text === '') {
+  const { content, isError, structuredContent } = result;
+  const described = new Map(
+    content
+      .filter((item) => !isInlineText(item))
+      .map((item) => [item, describePart(item, store)] as const)
+  );
+  const describe = (item: ContentItem) => described.get(item);
+  const all = joinParts(content, describe);
+  if (all === '') {
     return { output: structuredContent ? JSON.stringify(structuredContent) : '', isError };
   }
-  const others = described.join('\n');
+  const beside = joinParts(content.filter((item) => item.type !== 'text'), describe);
   const structured = structuredData(result);
   if (structured) {
     const { value, repeatsText } = structured;
     return {
-      output: repeatsText ? text : `${text}\n${JSON.stringify(value)}`,
+      output: repeatsText ? all : `${all}\n${JSON.stringify(value)}`,
+      text: inlineText(result) || all,
       isError,
-      data: { value, text, beside: repeatsText ? others : text },
+      data: { value, beside: repeatsText ? beside : all },
     };
   }
-  const said = inlineText(result);
-  const value = others === '' ? undefined : parseData(said);
-  return { output: text, isError, ...(value ? { data: { value, text: said, beside: others } } : {}) };
+  const said = ownText(content);
+  const value = beside === '' ? undefined : parseData(said);
+  return value
+    ? { output: all, text: said, isError, data: { value, beside } }
+    : { output: all, text: inlineText(result) || all, isError };
+}
+
+/** The text parts alone, without embedded files. */
+function ownText(content: ContentItem[]): string {
+  return joinParts(content.filter((item) => item.type === 'text'));
 }
 
 function parseJson(text: string): unknown {
@@ -157,13 +169,13 @@ export function structuredData(
   result: CallToolResult
 ): { value: object; repeatsText: boolean } | undefined {
   const value = result.structuredContent;
-  const text = inlineText(result);
-  if (!value || parseData(text)) return undefined;
+  const texts = [ownText(result.content), inlineText(result)];
+  if (!value || texts.some(parseData)) return undefined;
   const values = Object.values(value);
   if (values.length === 0) return undefined;
   if (values.length > 1) return { value, repeatsText: false };
   const [only] = values;
-  if (gives(text, only)) return undefined;
+  if (texts.some((text) => gives(text, only))) return undefined;
   const parts = result.content.flatMap((item) => (item.type === 'text' ? [item.text] : []));
   const repeatsText =
     Array.isArray(only) &&

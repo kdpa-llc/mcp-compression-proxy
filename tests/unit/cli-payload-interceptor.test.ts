@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from '@jest/globals';
+import { describe, it, expect, afterEach, jest } from '@jest/globals';
 import {
   DEFAULT_PAYLOAD_THRESHOLD,
   PayloadStore,
@@ -327,6 +327,21 @@ describe('PayloadInterceptor', () => {
       expect(store.read(third.id).content).toBe('third payload');
 
       store.destroy();
+    });
+
+    it('does not evict a payload it has just handed out again', () => {
+      const store = new PayloadStore({ maxEntries: 2 });
+      const notice = store.capture('the same notice', 1).reference!;
+      store.capture('first data', 1);
+      jest.useFakeTimers({ now: Date.now() + 1000 });
+      try {
+        store.capture('the same notice', 1);
+        store.capture('second data', 1);
+        expect(store.read(notice.id).content).toBe('the same notice');
+      } finally {
+        jest.useRealTimers();
+        store.destroy();
+      }
     });
 
     it('lets a new daemon generation read payloads written by the old one', () => {

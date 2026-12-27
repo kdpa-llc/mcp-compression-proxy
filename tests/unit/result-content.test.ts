@@ -101,7 +101,8 @@ describe('result content', () => {
       const structuredContent = { items: [1, 2] };
       expect(render(says('Found 2 items'), { structuredContent })).toMatchObject({
         output: 'Found 2 items\n{"items":[1,2]}',
-        data: { value: structuredContent, text: 'Found 2 items', beside: 'Found 2 items' },
+        text: 'Found 2 items',
+        data: { value: structuredContent, beside: 'Found 2 items' },
       });
       expect(render([image], { structuredContent })).toMatchObject({
         output: `${saved}\n{"items":[1,2]}`,
@@ -133,7 +134,8 @@ describe('result content', () => {
       const structuredContent = { result: ['a', { id: 2 }] };
       expect(render([...says('a', '{"id": 2}'), image], { structuredContent })).toMatchObject({
         output: `a\n{"id": 2}\n${saved}`,
-        data: { value: structuredContent, text: `a\n{"id": 2}\n${saved}`, beside: saved },
+        text: 'a\n{"id": 2}',
+        data: { value: structuredContent, beside: saved },
       });
       expect(structuredData({ content: says('a', 'other'), structuredContent })).toEqual({
         value: structuredContent,
@@ -141,10 +143,35 @@ describe('result content', () => {
       });
     });
 
+    it('never hides an embedded file', () => {
+      const report = file('repo://report', 'EMBEDDED REPORT');
+      const structuredContent = { result: ['a', 'b'] };
+      expect(render([...says('a', 'b'), report], { structuredContent })).toMatchObject({
+        output: 'a\nb\nEMBEDDED REPORT',
+        data: { value: structuredContent, beside: 'EMBEDDED REPORT' },
+      });
+      expect(render([...says('{"id":7}'), report])).toMatchObject({
+        text: '{"id":7}',
+        data: { value: { id: 7 }, beside: 'EMBEDDED REPORT' },
+      });
+      // The file itself can be what the structured content repeats.
+      expect(render([report], { structuredContent: { content: 'EMBEDDED REPORT' } }).data).toBeUndefined();
+    });
+
+    it('leaves what the tool said apart from descriptions of its other parts', () => {
+      const link: Content[number] = { type: 'resource_link', uri: 'https://x/r', name: 'r' };
+      expect(render([...says('abc123'), link])).toMatchObject({
+        output: 'abc123\n[link: r https://x/r]',
+        text: 'abc123',
+      });
+      expect(render([link]).text).toBe('[link: r https://x/r]');
+    });
+
     it('can be a JSON text with an image', () => {
       expect(render([...says('{"id":7}'), image])).toMatchObject({
         output: `{"id":7}\n${saved}`,
-        data: { value: { id: 7 }, text: '{"id":7}', beside: saved },
+        text: '{"id":7}',
+        data: { value: { id: 7 }, beside: saved },
       });
       expect(render([...says('a photo'), image]).data).toBeUndefined();
     });

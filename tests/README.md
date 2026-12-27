@@ -34,6 +34,7 @@ tests/
 │   ├── mcp-mocks.ts        # Mock MCP clients and utilities
 │   ├── single-tool-server.js  # Minimal real MCP server for subprocess tests
 │   ├── growing-server.js      # Gains a tool per call, and announces it
+│   ├── stubborn-server.js     # Does not stop when its input ends
 │   ├── multi-tool-server.js   # N tools; paginates, carries annotations, echoes JSON, answers late
 │   └── fake-model-bridge.js   # Stand-in for python/needle_bridge.py
 ├── fixtures/

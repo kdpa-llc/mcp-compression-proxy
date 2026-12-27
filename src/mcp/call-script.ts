@@ -249,7 +249,7 @@ export async function runCallScript(
       // References always see the full output, so a later step can use any
       // field even when this step's report was narrowed.
       priorResults.set(step.id, {
-        value: parseOutput(callResult.data?.text ?? callResult.output),
+        value: parseOutput(callResult.text ?? callResult.output),
         structured: callResult.data?.value,
       });
       const spec = shapes.get(step.id);

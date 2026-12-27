@@ -197,16 +197,24 @@ async function runLocal(): Promise<void> {
   // client that crashed leaves behind, and running backends keep this process
   // alive. A script may close it right after its last request, though, and
   // still read the answer.
+  let clientGone = false;
   for (const event of ['end', 'close'] as const) {
     process.stdin.once(event, () => {
+      clientGone = true;
       void session.answered(LAST_ANSWERS_MS).then(() => shutdown('client disconnected'));
     });
   }
   session.server.onclose = () => {
     void shutdown('client disconnected');
   };
+  // Nobody reads the answers any more.
+  process.stdout.on('error', () => {
+    void shutdown('client disconnected');
+  });
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => {
+      // A client that has closed our input, or asks again, kills us next.
+      if (clientGone || shuttingDown) pool.hurry();
       void shutdown(signal);
     });
   }

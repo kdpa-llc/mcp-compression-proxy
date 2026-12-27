@@ -3,6 +3,8 @@ import type { MCPServerConfig } from '../types/index.js';
 const HIDDEN = '[hidden]';
 /** Shorter values also occur in ordinary words, and would hide those. */
 const MIN_SECRET_CHARS = 4;
+/** Headers that say how to talk, not who is talking. */
+const PLAIN_HEADERS = /^(accept|content|user-agent)/i;
 
 /**
  * The parts of a server's address and headers that may be credentials.
@@ -13,10 +15,14 @@ const MIN_SECRET_CHARS = 4;
  * pieces.
  */
 export function connectionSecrets({ url, headers }: Pick<MCPServerConfig, 'url' | 'headers'>): string[] {
-  const secrets = Object.values(headers ?? {}).flatMap((value) => [value, ...value.split(/\s+/)]);
+  const secrets = Object.entries(headers ?? {})
+    .filter(([name]) => !PLAIN_HEADERS.test(name))
+    // Also what follows a scheme such as "Bearer", which is no secret itself.
+    .flatMap(([, value]) => [value, ...value.split(/\s+/).slice(1)]);
   if (url && URL.canParse(url)) {
-    const { username, password, search, searchParams } = new URL(url);
+    const { username, password, pathname, search, searchParams } = new URL(url);
     secrets.push(username, password, search, ...searchParams.values());
+    secrets.push(...pathname.split('/').filter(looksGenerated));
     // As the config file gives them, before the URL encodes them.
     const [, userInfo = ''] = /^[^:]+:\/\/([^/?#]*)@/.exec(url) ?? [];
     secrets.push(...userInfo.split(':'));
@@ -28,9 +34,15 @@ export function connectionSecrets({ url, headers }: Pick<MCPServerConfig, 'url' 
     .sort((left, right) => right.length - left.length);
 }
 
+/** Some hosted servers are addressed by a token in the path: `/s/<token>/mcp`. */
+function looksGenerated(segment: string): boolean {
+  return segment.length >= 24 || (segment.length >= 12 && /\d/.test(segment));
+}
+
 /**
- * The same failure without these values in its message, stack or cause.
- * Anything it does not mention them in is returned as it is.
+ * The same failure without these values in its message, stack or cause: an
+ * error of the same class, since callers tell failures apart by that. One
+ * that does not mention them is returned as it is.
  */
 export function redactError(error: unknown, secrets: string[]): unknown {
   const hide = (text: string) =>
@@ -38,16 +50,18 @@ export function redactError(error: unknown, secrets: string[]): unknown {
   if (typeof error === 'string') return hide(error);
   if (typeof error !== 'object' || error === null) return error;
 
-  const { name, message, stack, cause, code } = error as Error & { code?: unknown };
+  const { message, stack, cause } = error as Error;
   if (typeof message !== 'string') return error;
-  const shown = hide(message);
-  const safeStack = stack === undefined ? undefined : hide(stack);
-  const safeCause = redactError(cause, secrets);
-  if (shown === message && safeStack === stack && safeCause === cause) return error;
-  return Object.assign(new Error(shown), {
-    name,
-    stack: safeStack,
-    ...(code !== undefined ? { code } : {}),
-    ...(safeCause !== undefined ? { cause: safeCause } : {}),
-  });
+  const safe = {
+    message: hide(message),
+    stack: stack === undefined ? undefined : hide(stack),
+    cause: redactError(cause, secrets),
+  };
+  if (safe.message === message && safe.stack === stack && safe.cause === cause) return error;
+  const copy = Object.create(Object.getPrototypeOf(error), Object.getOwnPropertyDescriptors(error));
+  for (const [key, value] of Object.entries(safe)) {
+    if (value === undefined) continue;
+    Object.defineProperty(copy, key, { value, configurable: true, writable: true });
+  }
+  return copy;
 }

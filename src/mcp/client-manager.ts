@@ -35,6 +35,9 @@ export const DEFAULT_CONNECT_TIMEOUT_SECONDS = 30;
 export const DEFAULT_SOFT_MAX_CONNECTION_AGE_SECONDS = 3600;
 export const DEFAULT_HARD_MAX_CONNECTION_AGE_SECONDS = 28_800;
 
+/** What a backend gets to stop once there is no time left to ask nicely. */
+const HURRIED_STOP_MS = 1000;
+
 type ManagedConnectionState = 'ready' | 'draining' | 'closed';
 
 export type ResolvedServerConfig = MCPServerConfig & {
@@ -163,22 +166,12 @@ function describeError(error: unknown): string {
   return 'Unknown error';
 }
 
-/**
- * Let every close of a transport wait for the one under way. The SDK's returns
- * at once when called again, while the server may take seconds to stop: a
- * process that exits on that answer leaves the server running.
- */
-function withSharedClose(transport: Transport): Transport {
-  const close = transport.close.bind(transport);
-  let closing: Promise<void> | undefined;
-  transport.close = () => {
-    closing ??= close().catch((error) => {
-      closing = undefined; // so that it can be tried again
-      throw error;
-    });
-    return closing;
-  };
-  return transport;
+function signalProcess(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // It has just ended by itself.
+  }
 }
 
 /**
@@ -257,6 +250,9 @@ export class MCPClientManager {
   private toolsRevisions = 0;
   private readonly toolsListeners = new Set<(serverName: string) => void>();
   private authFailureConfirmer: AuthFailureConfirmer | undefined;
+  /** Processes of backends that were asked to stop and have not yet. */
+  private readonly stopping = new Set<number>();
+  private hurried = false;
 
   constructor(logger: Logger) {
     this.logger = logger;
@@ -417,7 +413,7 @@ export class MCPClientManager {
     };
 
     try {
-      transport = withSharedClose(this.buildTransport(config));
+      transport = this.withSharedClose(this.buildTransport(config));
       slot.connecting = transport;
 
       // Without a limit of its own the SDK gives up after 60 seconds, however
@@ -514,6 +510,54 @@ export class MCPClientManager {
     } finally {
       slot.connecting = undefined;
     }
+  }
+
+  /**
+   * Let every close of a transport wait for the one under way. The SDK's
+   * returns at once when called again, while the server may take seconds to
+   * stop: a process that exits on that answer leaves the server running.
+   */
+  private withSharedClose(transport: Transport): Transport {
+    const close = transport.close.bind(transport);
+    let closing: Promise<void> | undefined;
+    transport.close = () => {
+      closing ??= this.untilStopped((transport as StdioClientTransport).pid, close).catch((error) => {
+        closing = undefined; // so that it can be tried again
+        throw error;
+      });
+      return closing;
+    };
+    return transport;
+  }
+
+  /** `pid` is empty for a server that is not a process of ours. */
+  private async untilStopped(pid: number | null | undefined, close: () => Promise<void>): Promise<void> {
+    if (!pid) return close();
+    this.stopping.add(pid);
+    try {
+      const closed = close();
+      if (this.hurried) this.terminate(pid);
+      await closed;
+    } finally {
+      this.stopping.delete(pid);
+    }
+  }
+
+  /**
+   * Stop backends without the time they usually get to do it themselves, now
+   * and from here on. Clients kill a server that takes long to stop, and any
+   * backend that is then still running would be left behind.
+   */
+  hurry(): void {
+    this.hurried = true;
+    for (const pid of this.stopping) this.terminate(pid);
+  }
+
+  private terminate(pid: number): void {
+    signalProcess(pid, 'SIGTERM');
+    setTimeout(() => {
+      if (this.stopping.has(pid)) signalProcess(pid, 'SIGKILL');
+    }, HURRIED_STOP_MS).unref?.();
   }
 
   /**
@@ -1065,7 +1109,8 @@ export class MCPClientManager {
         this.recordSuccess(slot);
       }
       return result;
-    } catch (error) {
+    } catch (thrown) {
+      const error = redactError(thrown, connectionSecrets(connection.config));
       if (!(error instanceof CallCancelledError)) this.recordFailure(slot, error);
       throw error;
     } finally {

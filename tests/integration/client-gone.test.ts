@@ -1,6 +1,6 @@
 import { spawn } from 'child_process';
 import { once } from 'events';
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { createInterface } from 'readline';
@@ -14,14 +14,18 @@ const initialize = {
 };
 
 describe('a client that goes away without a word', () => {
-  function start() {
+  function start(mock = 'multi-tool-server.js', ...mode: string[]) {
     const home = mkdtempSync(join(tmpdir(), 'mcp-client-gone-'));
     const configPath = join(home, 'servers.json');
     writeFileSync(
       configPath,
       JSON.stringify({
         mcpServers: [
-          { name: 'multi', command: process.execPath, args: [join(process.cwd(), 'tests/__mocks__/multi-tool-server.js')] },
+          {
+            name: 'multi',
+            command: process.execPath,
+            args: [join(process.cwd(), 'tests/__mocks__', mock), join(home, 'pid'), ...mode],
+          },
         ],
       })
     );
@@ -33,8 +37,71 @@ describe('a client that goes away without a word', () => {
       proxy.kill('SIGKILL');
       rmSync(home, { recursive: true, force: true });
     };
-    return { proxy, exited: once(proxy, 'exit'), stop };
+    const backend = () => Number(readFileSync(join(home, 'pid'), 'utf-8'));
+    return { proxy, exited: once(proxy, 'exit'), stop, backend };
   }
+
+  /** Whether a process ended; one that did not is stopped, so as not to stay behind. */
+  function ended(pid: number): boolean {
+    try {
+      process.kill(pid, 'SIGKILL');
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
+  /** A proxy that is waiting for its backend to answer a call. */
+  async function busy(...mode: string[]) {
+    const started = start('stubborn-server.js', ...mode);
+    const { proxy } = started;
+    proxy.stderr.resume();
+    const send = (message: Record<string, unknown>) =>
+      proxy.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+    const answer = once(createInterface({ input: proxy.stdout }), 'line');
+    send(initialize);
+    await answer;
+    const listed = once(proxy.stdout, 'data');
+    send({ id: 2, method: 'tools/list' });
+    await listed;
+    send({ id: 3, method: 'tools/call', params: { name: 'multi__wait', arguments: {} } });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    return started;
+  }
+
+  // As the MCP SDK's client stops a server: it closes the input, sends SIGTERM
+  // when that is not enough, and kills the server two seconds later.
+  it.each([
+    ['one that stops when told to', []],
+    ['one that has to be killed', ['deaf']],
+  ])('leaves no backend behind when it is stopped in the middle of a call: %s', async (_label, mode) => {
+    const { proxy, exited, stop, backend } = await busy(...mode);
+    const pid = backend();
+    try {
+      proxy.stdin.end();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      proxy.kill('SIGTERM');
+      expect(await settledWithin(exited, 1900)).toBe(true);
+      expect(proxy.exitCode).toBe(0);
+    } finally {
+      stop();
+    }
+    expect(ended(pid)).toBe(true);
+  }, 20000);
+
+  it('leaves no backend behind when the client crashes in the middle of a call', async () => {
+    const { proxy, exited, stop, backend } = await busy();
+    const pid = backend();
+    try {
+      proxy.stdin.destroy();
+      proxy.stdout.destroy();
+      expect(await settledWithin(exited, 10_000)).toBe(true);
+      expect(proxy.exitCode).toBe(0);
+    } finally {
+      stop();
+    }
+    expect(ended(pid)).toBe(true);
+  }, 20000);
 
   it('takes the proxy and its backends with it', async () => {
     const { proxy, exited, stop } = start();

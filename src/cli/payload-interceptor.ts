@@ -200,6 +200,10 @@ export class PayloadStore {
     const id = hash;
     const existing = this.entries.get(id);
     if (existing && existing.hash === hash && existsSync(existing.path)) {
+      // Handed out again, so not the next to go.
+      const now = new Date();
+      utimesSync(existing.path, now, now);
+      existing.createdAt = now.getTime();
       return {
         output: this.referenceMessage(existing),
         reference: existing,

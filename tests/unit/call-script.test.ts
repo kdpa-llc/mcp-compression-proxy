@@ -159,7 +159,8 @@ describe('runCallScript', () => {
       tool === 'find'
         ? {
             output: 'Found 1\n{"items":[{"id":7}]}',
-            data: { value: { items: [{ id: 7 }] }, text: 'Found 1', beside: 'Found 1' },
+            text: 'Found 1',
+            data: { value: { items: [{ id: 7 }] }, beside: 'Found 1' },
           }
         : { output: 'ok' }
     );

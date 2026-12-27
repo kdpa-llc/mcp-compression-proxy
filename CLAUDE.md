@@ -168,6 +168,9 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   `AbortSignal`, progress and time limit; a path that drops it leaves the
   backend working for a client that has gone. A `CallCancelledError` is not a
   backend failure and must not be recorded or retried as one.
+- **A client gives us four seconds to stop.** The SDK's closes our input, sends
+  SIGTERM after two seconds and SIGKILL after four; a backend still running
+  then is left behind. `MCPClientManager.hurry` skips the usual grace period.
 - **Decode sockets with `LineSplitter`, not `chunk.toString()`.** A character
   cut by a chunk boundary turns into U+FFFD.
 - **`skills/mcp-cli/` is shipped and user-facing.** It must match the real

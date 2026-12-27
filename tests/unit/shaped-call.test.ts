@@ -84,7 +84,7 @@ describe('a finished call whose output is not all data', () => {
   const rows = (count: number) => ({ rows: Array.from({ length: count }, (_, id) => ({ id, name: `row ${id}` })) });
   const resultOf = (value: object, beside: string): { output: string; data: ResultData } => ({
     output: `${beside}\n${JSON.stringify(value)}`,
-    data: { value, text: beside, beside },
+    data: { value, beside },
   });
   const shape = (result: Parameters<typeof shapeCallResult>[0]) =>
     shapeCallResult(result, payloads, (source) =>
@@ -128,6 +128,11 @@ describe('a finished call whose output is not all data', () => {
     const wordy = captureCallResult(resultOf(rows(1), 'word '.repeat(300)), payloads, 1000);
     expect(wordy.output).toContain(JSON.stringify(rows(1)));
     expect(read(wordy.reference?.id)).toBe('word '.repeat(300));
+
+    // Each part would fit, but not both.
+    const both = captureCallResult(resultOf({ copy: 'x'.repeat(900) }, 'x'.repeat(900)), payloads, 1000);
+    expect(both.output.length).toBeLessThan(1500);
+    expect(JSON.parse(read(both.reference?.id))).toEqual({ copy: 'x'.repeat(900) });
 
     const plain = captureCallResult({ output: 'x'.repeat(2000) }, payloads, 1000);
     expect(read(plain.reference?.id)).toHaveLength(2000);

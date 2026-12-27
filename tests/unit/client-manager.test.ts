@@ -840,6 +840,62 @@ describe('MCPClientManager', () => {
       (StdioClientTransport as unknown as jest.Mock).mockReset();
     });
 
+    it('should stop backends at once when there is no time to wait for them', async () => {
+      const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+      const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+      let last: { close: () => Promise<void> } | undefined;
+      (Client as unknown as jest.Mock).mockImplementation(() => {
+        const client = { ...mockClient, close: () => last?.close() };
+        return client;
+      });
+      const ends = new Map<number, () => void>();
+      const pids = [101, 102];
+      const transports: Array<{ close: () => Promise<void> }> = [];
+      (StdioClientTransport as unknown as jest.Mock).mockImplementation(() => {
+        const pid = pids[transports.length];
+        const transport = {
+          pid,
+          close: () => new Promise<void>((resolve) => ends.set(pid, resolve)),
+        };
+        transports.push(transport);
+        last = transport;
+        return transport;
+      });
+      const signals: Array<[number, unknown]> = [];
+      const kill = jest.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+        signals.push([pid, signal]);
+        if (pid === 102) throw new Error('ESRCH');
+        return true;
+      });
+      try {
+        await clientManager.initializeServers([{ name: 'one', command: 'cmd' }]);
+        jest.useFakeTimers();
+        const removed = clientManager.install([]);
+        await jest.advanceTimersByTimeAsync(1500);
+        expect(signals).toEqual([]);
+        clientManager.hurry();
+        expect(signals).toEqual([[101, 'SIGTERM']]);
+        await jest.advanceTimersByTimeAsync(1000);
+        expect(signals).toEqual([[101, 'SIGTERM'], [101, 'SIGKILL']]);
+        ends.get(101)?.();
+        await removed;
+
+        // From here on without waiting first; this one stops when told to.
+        await clientManager.install([{ name: 'two', command: 'cmd' }]);
+        await clientManager.connected();
+        const disconnected = clientManager.disconnectAll();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(signals.slice(2)).toEqual([[102, 'SIGTERM']]);
+        ends.get(102)?.();
+        await disconnected;
+        await jest.advanceTimersByTimeAsync(2000);
+        expect(signals).toHaveLength(3);
+      } finally {
+        kill.mockRestore();
+        (StdioClientTransport as unknown as jest.Mock).mockReset();
+      }
+    });
+
     it('should not repeat the credentials of a server that cannot be reached', async () => {
       const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
       const client = {
@@ -861,6 +917,14 @@ describe('MCPClientManager', () => {
       await clientManager.withClient('remote', async () => undefined);
       client.onerror?.(new Error('refused tok-123'));
       expect(clientManager.getServerStatuses()[0].lastError).toBe('refused [hidden]');
+
+      // Nor once it is connected, and as an error of the same class.
+      const failed = clientManager.withClient('remote', async () => {
+        throw new RangeError('404 for /?key=tok-123');
+      });
+      await expect(failed).rejects.toThrow(new RangeError('404 for /?key=[hidden]'));
+      await expect(failed).rejects.toBeInstanceOf(RangeError);
+      expect(clientManager.getServerStatuses()[0].lastError).toBe('404 for /?key=[hidden]');
       const logged = (['info', 'warn', 'error', 'debug'] as const)
         .flatMap((level) => (mockLogger[level] as jest.Mock).mock.calls)
         .map(([fields]) => (fields as { error?: Error }).error?.message ?? '')

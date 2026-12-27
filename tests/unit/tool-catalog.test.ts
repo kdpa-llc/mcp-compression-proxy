@@ -538,6 +538,25 @@ describe('ToolCatalog with slow, failing and changing backends', () => {
     expect((await catalog.list())[0].toolName).toBe('changed');
   });
 
+  it('looks again for a listener that was shown tools that changed while they were listed', async () => {
+    const { names, listen, fakes } = setup({ a: {}, b: {} });
+    await names();
+    const seen: string[][] = [];
+    const listener: CatalogListener = (tools) => {
+      seen.push(tools.map((t) => t.toolName));
+      return true;
+    };
+    listen(listener)();
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(seen).toEqual([]);
+
+    fakes.a.revision = 2;
+    fakes.a.tools = ['newer'];
+    listen(listener);
+    await jest.advanceTimersByTimeAsync(300);
+    expect(seen).toEqual([['newer', 'b_tool']]);
+  });
+
   it('looks again when a backend answers too late for whoever waited', async () => {
     let answer!: () => void;
     const { signal, listen, fakes } = setup({ a: {} });

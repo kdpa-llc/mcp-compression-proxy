@@ -226,6 +226,11 @@ export class BackendPool {
     }));
   }
 
+  /** Give backends no more time to stop by themselves; see MCPClientManager.hurry. */
+  hurry(): void {
+    this.manager.hurry();
+  }
+
   async close(): Promise<void> {
     this.closed = true;
     for (const entry of this.entries.values()) {

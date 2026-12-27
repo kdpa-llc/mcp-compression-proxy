@@ -132,6 +132,7 @@ function fakeManager() {
     getAuthRecoveryPolicy: (name: string) => ({ authErrorPatterns: [name], authRetryTools: [] }),
     getServerStatuses: () => current.map((server) => ({ name: server.name, connected: true })),
     disconnectAll: jest.fn(async () => undefined),
+    hurry: jest.fn(),
     connected: async () => undefined,
     getToolsRevision: (name: string) => revisions.get(name),
     onToolsChanged: (listener: (name: string) => void) => {
@@ -302,6 +303,15 @@ describe('BackendPool', () => {
     await mine.apply(configOf([]));
     expect(changed).not.toHaveBeenCalled();
     expect(listeners.size).toBe(0);
+  });
+
+  it('passes on that there is no time left for backends to stop', async () => {
+    const { manager, typed } = fakeManager();
+    const pool = new BackendPool(makeLogger(), { manager: typed });
+    const closing = pool.close();
+    pool.hurry();
+    await closing;
+    expect(manager.hurry).toHaveBeenCalledTimes(1);
   });
 
   it('follows config changes while watched, and stops after release', async () => {
