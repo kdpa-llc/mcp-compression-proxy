@@ -5,6 +5,11 @@ export interface Bm25Document {
   /** Identifier-like text, weighted above the description. */
   name: string;
   text: string;
+  /**
+   * More words to find it by, that do not make it longer. BM25 ranks a long
+   * document lower for the same match, and only some documents have these.
+   */
+  extra?: string;
 }
 
 export interface Bm25Hit {
@@ -29,12 +34,15 @@ const NAME_WEIGHT = 3;
 function indexDocument(document: Bm25Document): IndexedDocument {
   const frequencies = new Map<string, number>();
   let length = 0;
-  const add = (token: string, weight: number) => {
-    frequencies.set(token, (frequencies.get(token) ?? 0) + weight);
-    length += weight;
+  const add = (text: string, weight: number, lengthens = true) => {
+    for (const token of tokenize(text)) {
+      frequencies.set(token, (frequencies.get(token) ?? 0) + weight);
+      if (lengthens) length += weight;
+    }
   };
-  for (const token of tokenize(document.name)) add(token, NAME_WEIGHT);
-  for (const token of tokenize(document.text)) add(token, 1);
+  add(document.name, NAME_WEIGHT);
+  add(document.text, 1);
+  add(document.extra ?? '', 1, false);
   return { ...document, frequencies, length };
 }
 
@@ -111,5 +119,5 @@ export class Bm25Index {
 }
 
 function sameDocument(a: Bm25Document, b: Bm25Document): boolean {
-  return a.id === b.id && a.name === b.name && a.text === b.text;
+  return a.id === b.id && a.name === b.name && a.text === b.text && a.extra === b.extra;
 }

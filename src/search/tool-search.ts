@@ -84,6 +84,11 @@ function resultText(schema: object | undefined): string {
   return text;
 }
 
+/** What a listing shows of a description: about 60 characters. */
+export function shortDescription(description: string): string {
+  return description.length > 60 ? description.slice(0, 57) + '...' : description;
+}
+
 function normalise(text: string): string {
   return splitWords(text).join(' ');
 }
@@ -180,7 +185,7 @@ export class ToolSearch {
       return {
         server: tool.serverName,
         tool: tool.toolName,
-        description: description.length > 60 ? description.slice(0, 57) + '...' : description,
+        description: shortDescription(description),
         score: Math.round(score * 1000) / 1000,
       };
     });
@@ -203,7 +208,8 @@ export class ToolSearch {
         name: `${tool.serverName} ${tool.toolName} ${tool.title ?? ''}`,
         text: `${tool.description ?? ''} ${
           this.compression.getCompressedDescription(tool.serverName, tool.toolName, tool.description) ?? ''
-        } ${resultText(tool.outputSchema)}`,
+        }`,
+        extra: resultText(tool.outputSchema),
       }))
     );
     if (index === this.index) return;

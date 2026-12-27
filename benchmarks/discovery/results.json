@@ -84,7 +84,7 @@
       },
       "ms": {
         "median": 0.015,
-        "p95": 0.021
+        "p95": 0.023
       },
       "missed": [
         {
@@ -182,11 +182,11 @@
     {
       "mode": "BM25 with result fields (default)",
       "tools": {
-        "hit": 51,
+        "hit": 50,
         "of": 60
       },
       "inputs": {
-        "hit": 90,
+        "hit": 88,
         "of": 107
       },
       "outputs": {
@@ -203,12 +203,12 @@
       },
       "shortlist": 3.57,
       "bytes": {
-        "contracts": 2680,
-        "onDemand": 1005
+        "contracts": 2732,
+        "onDemand": 995
       },
       "ms": {
         "median": 0.017,
-        "p95": 0.023
+        "p95": 0.043
       },
       "missed": [
         {
@@ -236,6 +236,10 @@
           "tool": "calendar/create_event"
         },
         {
+          "query": "download an article and keep it in a file",
+          "tool": "filesystem/write_file"
+        },
+        {
           "query": "commit my work and tell the channel the hash",
           "tool": "slack/post_message"
         },
@@ -259,7 +263,7 @@
         "reset a workspace member password"
       ],
       "first": {
-        "hit": 30,
+        "hit": 31,
         "of": 44
       }
     }

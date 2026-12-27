@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'child_process';
 import type { CatalogTool } from '../../src/mcp/tool-catalog.js';
-import type { SemanticScorer, ToolSearchResult } from '../../src/search/tool-search.js';
+import { shortDescription, type SemanticScorer, type ToolSearchResult } from '../../src/search/tool-search.js';
 import { LineSplitter } from '../../src/utils/line-splitter.js';
 import type { DiscoveryCatalog } from './measure.js';
 
@@ -23,6 +23,7 @@ export class RouterProcess implements SemanticScorer {
   name = '';
   private readonly child: ChildProcess;
   private readonly waiting = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
+  private descriptions = new Map<string, string>();
   private failure: Error | undefined;
   private nextId = 1;
 
@@ -43,12 +44,19 @@ export class RouterProcess implements SemanticScorer {
 
   async load(catalog: DiscoveryCatalog): Promise<void> {
     this.name = (await this.ask<{ name: string }>('load', { tools: catalog.tools })).name;
+    this.descriptions = new Map(catalog.tools.map((tool) => [`${tool.server}/${tool.name}`, tool.description]));
   }
 
   async search(query: string, limit = CANDIDATES): Promise<ToolSearchResult> {
     const tools = await this.retrieve(query, limit);
     return {
-      hits: tools.map(({ server, tool, score }) => ({ server, tool, description: '', score })),
+      // Described as the proxy's own hits are: a client would read that too.
+      hits: tools.map(({ server, tool, score }) => ({
+        server,
+        tool,
+        description: shortDescription(this.descriptions.get(`${server}/${tool}`) ?? ''),
+        score,
+      })),
       total: tools.length,
       signals: ['semantic'],
     };

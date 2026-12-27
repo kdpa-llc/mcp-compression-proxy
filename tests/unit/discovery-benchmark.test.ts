@@ -90,7 +90,7 @@ describe('the frozen discovery catalog', () => {
   it('is searched as well as when it was measured', async () => {
     const report = await measure(DISCOVERY_CATALOG, { name: 'BM25', search: searching(DISCOVERY_CATALOG) });
 
-    // Measured at 30 of 44, 51 of 60 and 8 of 16, with room for small changes.
+    // Measured at 31 of 44, 50 of 60 and 8 of 16, with room for small changes.
     expect(report.first?.hit).toBeGreaterThanOrEqual(27);
     expect(report.tools.hit).toBeGreaterThanOrEqual(48);
     expect(report.rejected.hit).toBeGreaterThanOrEqual(7);
@@ -177,6 +177,10 @@ describe('a router in another process', () => {
 
     const alone = await measure(small, { name: router.name, search: router });
     expect(alone).toMatchObject({ tools: { hit: 2, of: 3 }, rejected: { hit: 2, of: 2 } });
+
+    // What a client reads is the same whoever ranked the tools.
+    const { hits } = await router.search('email');
+    expect(hits).toEqual([{ server: 'people', tool: 'get_users', description: 'List people.', score: 1 }]);
 
     const scorer = watched(router);
     const composed = await measure(small, {

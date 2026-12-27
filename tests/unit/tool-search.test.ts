@@ -155,6 +155,19 @@ describe('ToolSearch', () => {
       expect(keys(await search.search('field100x'))).toEqual([]);
     });
 
+    it('does not rank a tool lower for having many', async () => {
+      const many = Object.fromEntries(
+        Array.from({ length: 80 }, (_, i) => [`node${i}`, { type: 'string', description: 'An opaque value' }])
+      );
+      const tools = [
+        { ...returning('list_folder', { type: 'object', properties: many }), description: 'Shows a folder.' },
+        { ...returning('other', undefined), description: 'Shows a folder of the archive, and more of the same.' },
+      ];
+      expect(keys(await searchOver(tools).search('folder'))[0]).toBe('s/list_folder');
+      const named = tools.map((tool) => ({ ...tool, toolName: tool.toolName.replace('list_folder', 'show') }));
+      expect(keys(await searchOver(named).search('folder'))).toEqual(['s/show', 's/other']);
+    });
+
     it('notices when they change', async () => {
       const tools = [returning('typed', { type: 'object', properties: { email: {} } })];
       const search = searchOver(tools);

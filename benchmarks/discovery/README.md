@@ -19,15 +19,15 @@ Measured on 27 December 2026 with five tools listed per request
 
 | | Every tool listed | BM25, names and descriptions | BM25 with result fields (default) |
 | --- | --- | --- | --- |
-| Right tool first | – | 21 / 44 | **30 / 44** |
-| Needed tools found | 60 / 60 | 41 / 60 | **51 / 60** |
-| Needed arguments readable | 107 / 107 | 79 / 107 | 90 / 107 |
+| Right tool first | – | 21 / 44 | **31 / 44** |
+| Needed tools found | 60 / 60 | 41 / 60 | **50 / 60** |
+| Needed arguments readable | 107 / 107 | 79 / 107 | 88 / 107 |
 | Needed result fields readable | 53 / 53 | 38 / 53 | 47 / 53 |
 | Unsupported requests rejected | 0 / 16 | 8 / 16 | 8 / 16 |
 | Supported requests rejected | 0 / 52 | 4 / 52 | 1 / 52 |
 | Tools listed per request | 43 | 2.9 | 3.6 |
-| Bytes read, schemas on demand | – | 822 | 1005 |
-| Bytes read, whole contracts | 32084 | 2155 | 2680 |
+| Bytes read, schemas on demand | – | 822 | 995 |
+| Bytes read, whole contracts | 32084 | 2155 | 2732 |
 | Median time per search | – | 0.01 ms | 0.02 ms |
 
 What came of it:
@@ -37,8 +37,8 @@ What came of it:
   teammate") and the description does not.
 - **`get_tool` and `mcp-cli info` now show `outputSchema`.** Before, not one of
   the 53 needed result fields could be read through them.
-- **The discovery tools answer in JSON without indentation**, which took the
-  bytes read per request from 1512 to 1005 with the same content.
+- **The discovery tools answer in JSON without indentation**, which took a
+  third off the bytes read per request (1512 to 1005 when that was changed).
 
 What it does badly:
 
@@ -48,7 +48,8 @@ What it does badly:
   repository" lists GitHub tools, none of which can.
 - Paraphrases that share no word with a tool are still missed ("save text to
   disk", "remember a fact about a person").
-- When a request needs two tools, one of them was missing in 4 of 8.
+- When a request needs two tools, one of them was missing in 5 of 8, with or
+  without result fields.
 
 ## Not measured yet
 
@@ -91,15 +92,19 @@ Read the numbers with this in mind:
 
 - The labels were written and committed before any mode was run on them, but by
   the same hand that maintains the proxy.
-- Every tool here declares its result fields; few real servers do. For one that
-  does not, search works as in the "names and descriptions" column.
+- Every tool here declares its result fields; few real servers do. One that does
+  not is found a little less often once the others do: with each server in turn
+  left without, its own tools came first for 19 requests instead of 21, and were
+  found for 40 instead of 41.
 - Some `field` requests use words close to the schemas'. On the 30 older `task`
-  requests alone, result fields took the needed tools found from 23 to 25 and
-  left the right tool first in 17.
-- Six ways of adding argument and result fields to the search were tried on
-  these requests, and the one that found most without rejecting less was kept,
-  so its figures flatter it a little. Arguments on top of results found no more
-  tools.
+  requests alone, result fields took the needed tools found from 23 to 25, and
+  the right tool first from 17 to 18.
+- Several ways of adding argument and result fields to the search were tried on
+  these requests, so the figures flatter the one that was kept a little.
+  Arguments on top of results found no more tools. Result fields do not count
+  towards a tool's length, by which BM25 marks it down: that finds one tool
+  fewer here than counting them, but a server with very large schemas keeps its
+  place (50 of its tools found instead of 42, summed over the servers).
 
 ## Adding a router
 
