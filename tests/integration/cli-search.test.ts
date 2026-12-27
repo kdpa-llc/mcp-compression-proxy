@@ -19,7 +19,8 @@ describe('mcp-cli search and tool policy', () => {
 
   function runCli(
     args: string[],
-    timeoutMs = 30000
+    timeoutMs = 30000,
+    signal?: AbortSignal
   ): Promise<{ code: number | null; stdout: string; stderr: string }> {
     return new Promise((resolve) => {
       const child = execFile(
@@ -28,6 +29,7 @@ describe('mcp-cli search and tool policy', () => {
         {
           env: { ...testProcessEnv(testHome), MOCK_TOOL_COUNT: '3' },
           timeout: timeoutMs,
+          signal,
         },
         (error, stdout, stderr) => {
           const code =
@@ -141,8 +143,17 @@ describe('mcp-cli search and tool policy', () => {
     expect(limited.code).toBe(1);
     expect(limited.stderr).toContain('sent no result or progress for 0.2s and was cancelled');
 
-    // Killed after a second, long before the tool would have answered.
-    await runCli(['call', 'multi/tool_000', slow], 1000);
+    // Killed once the tool has the call, long before it would have answered.
+    const arrived = join(testHome, 'arrived');
+    const interrupt = new AbortController();
+    const waiting = JSON.stringify({ input: `@wait:8000:${arrived}` });
+    const interrupted = runCli(['call', 'multi/tool_000', waiting], 30000, interrupt.signal);
+    for (let attempt = 0; attempt < 200 && !existsSync(arrived); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(existsSync(arrived)).toBe(true);
+    interrupt.abort();
+    await interrupted;
     const log = join(testHome, '.mcp-compression-proxy', 'daemon.log');
     let text = '';
     for (let attempt = 0; attempt < 50 && !text.includes('mcp-cli disconnected'); attempt++) {
