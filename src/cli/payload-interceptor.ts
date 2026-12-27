@@ -236,6 +236,9 @@ export class PayloadStore {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
         throw error;
       }
+      // Stored by an earlier or another process: handed out again as well.
+      const now = new Date();
+      utimesSync(path, now, now);
     }
 
     const entry: PayloadEntry = {

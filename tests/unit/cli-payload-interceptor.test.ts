@@ -368,6 +368,26 @@ describe('PayloadInterceptor', () => {
       }
     });
 
+    it('does not evict one it hands out from an earlier process', () => {
+      const directory = mkdtempSync(join(tmpdir(), 'mcp-shared-payload-test-'));
+      const options = { directory, maxEntries: 3 };
+      const earlier = new PayloadStore(options);
+      try {
+        const [notice, other] = ['the same notice', 'other data'].map((text) => earlier.capture(text, 1).reference!);
+        const anHourAgo = Date.now() / 1000 - 3600;
+        for (const { path } of [notice, other]) utimesSync(path, anHourAgo, anHourAgo);
+
+        const store = new PayloadStore(options);
+        store.capture('the same notice', 1);
+        store.capture('first data', 1);
+        store.capture('second data', 1);
+        expect(store.read(notice.id).content).toBe('the same notice');
+        expect(existsSync(other.path)).toBe(false);
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
     it('counts what other processes stored towards the limit, but no media', () => {
       const directory = mkdtempSync(join(tmpdir(), 'mcp-shared-payload-test-'));
       const options = { directory, maxEntries: 2 };
