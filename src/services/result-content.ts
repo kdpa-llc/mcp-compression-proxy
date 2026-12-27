@@ -15,22 +15,21 @@ export interface TextResult {
   text?: string;
   isError?: boolean;
   /** Set when the output holds data and something else: what to shape and point into. */
-  data?: ResultData;
+  data?: DataView;
+  /**
+   * A second form of it. SDKs wrap a list or a value as `{"result": ...}` and
+   * write it without that as text, and a tool may declare less, or something
+   * else, than it prints. A caller may go by the text or by the outputSchema.
+   */
+  alternative?: DataView;
 }
 
 /** Data to work on, and the part of the output that is not in it. */
 export interface DataView {
   value: object;
+  /** The same as JSON. */
+  json: string;
   beside: string;
-}
-
-export interface ResultData extends DataView {
-  /**
-   * The JSON the text holds, where that is put together differently: SDKs wrap
-   * a list as `{"result": [...]}` and write only the list, or its one item, as
-   * text. A caller may go by either, so both can be asked for.
-   */
-  asSaid?: DataView;
 }
 
 /** An embedded file's text, or undefined for every other kind of content. */
@@ -128,27 +127,34 @@ export function textResult(result: CallToolResult, store: MediaStore): TextResul
     content.filter((item) => (own ? item.type !== 'text' : !isInlineText(item))),
     describe
   );
-  const text = inlineText(result) || all;
-  const structured = structuredData(result);
-  if (structured) {
-    const { value, repeatsText } = structured;
-    const json = JSON.stringify(value);
-    return {
-      output: repeatsText ? all : `${all}\n${json}`,
-      text,
-      isError,
-      data: {
-        value,
-        beside: repeatsText ? beside : all,
-        ...(saidValue
-          ? { asSaid: { value: saidValue, beside: repeatsText ? beside : [beside, json].filter(Boolean).join('\n') } }
-          : {}),
-      },
-    };
+  const text = saidValue ? said : inlineText(result) || all;
+  const inText = saidValue && { value: saidValue, json: said, beside };
+  const declared = structuredData(result);
+  if (!declared) {
+    return { output: all, text, isError, ...(inText && beside !== '' ? { data: inText } : {}) };
   }
-  return saidValue && beside !== ''
-    ? { output: all, text: said, isError, data: { value: saidValue, beside } }
-    : { output: all, text, isError };
+  const { value, relation } = declared;
+  const json = JSON.stringify(value);
+  switch (relation) {
+    case 'new':
+      return {
+        output: `${all}\n${json}`,
+        text,
+        isError,
+        data: { value, json, beside: all },
+        alternative: inText && { ...inText, beside: [beside, json].filter(Boolean).join('\n') },
+      };
+    case 'same':
+      return { output: all, text, isError, data: { value, json, beside }, alternative: inText };
+    case 'held':
+      return {
+        output: all,
+        text,
+        isError,
+        data: inText,
+        alternative: { value, json, beside: inText ? all : beside },
+      };
+  }
 }
 
 /** The text parts alone, without embedded files. */
@@ -170,9 +176,16 @@ function parseData(text: string): object | undefined {
   return typeof parsed === 'object' && parsed !== null ? parsed : undefined;
 }
 
-/** Whether a text is this value: the string itself, or JSON with all of it. */
+/** Whether a text holds this value: the string itself, or JSON with all of it and maybe more. */
 function gives(text: string, value: unknown): boolean {
   return text === value || covers(parseJson(text), value);
+}
+
+/** Whether a text is this value, and holds nothing else. */
+function repeats(text: string, value: unknown): boolean {
+  if (text === value) return true;
+  const said = parseJson(text);
+  return covers(said, value) && covers(value, said);
 }
 
 /** Whether nothing of `value` is missing from `said`; a null may be left out. */
@@ -180,9 +193,21 @@ function covers(said: unknown, value: unknown): boolean {
   if (typeof value !== 'object' || value === null) return said === value;
   if (typeof said !== 'object' || said === null || Array.isArray(said) !== Array.isArray(value)) return false;
   if (Array.isArray(value) && value.length !== (said as unknown[]).length) return false;
-  return Object.entries(value).every(([key, item]) =>
-    covers((said as Record<string, unknown>)[key] ?? null, item ?? null)
-  );
+  for (const [key, item] of Object.entries(value)) {
+    if (!covers((said as Record<string, unknown>)[key] ?? null, item ?? null)) return false;
+  }
+  return true;
+}
+
+/** Structured content, and what it is to the text of the same result. */
+export interface StructuredData {
+  value: object;
+  /**
+   * - `new`: it has something the text does not have.
+   * - `same`: the text is its list or object without the wrapper around it.
+   * - `held`: the text has its only value, and may have more.
+   */
+  relation: 'new' | 'same' | 'held';
 }
 
 /**
@@ -193,23 +218,24 @@ function covers(said: unknown, value: unknown): boolean {
  * as JSON text too, or repeat the text as `{"result": "..."}`, which adds
  * nothing to it. A list or object may be wrapped like that as well, its text
  * being the bare list or one part per item: then the structured form is what
- * the tool's outputSchema describes, but holds nothing new to read.
+ * the tool's outputSchema describes, but holds nothing new to read. A text
+ * that says more than that is never taken for a repetition.
  */
-export function structuredData(
-  result: CallToolResult
-): { value: object; repeatsText: boolean } | undefined {
+export function structuredData(result: CallToolResult): StructuredData | undefined {
   const value = result.structuredContent;
-  const texts = [ownText(result.content), inlineText(result)];
+  const own = ownText(result.content);
+  const texts = [own, inlineText(result)];
   if (!value || Object.keys(value).length === 0) return undefined;
   if (texts.some((text) => gives(text, value))) return undefined;
   const [only, ...others] = Object.values(value);
-  if (others.length > 0) return { value, repeatsText: false };
-  const repeated = texts.some((text) => gives(text, only));
-  if (typeof only !== 'object' || only === null) return repeated ? undefined : { value, repeatsText: false };
+  if (others.length > 0) return { value, relation: 'new' };
   const parts = result.content.flatMap((item) => (item.type === 'text' ? [item.text] : []));
   const itemByItem =
+    own !== '' &&
     Array.isArray(only) &&
     only.length === parts.length &&
-    only.every((item, index) => gives(parts[index], item));
-  return { value, repeatsText: repeated || itemByItem };
+    only.every((item, index) => repeats(parts[index], item));
+  const isData = typeof only === 'object' && only !== null;
+  if (itemByItem || (isData && texts.some((text) => repeats(text, only)))) return { value, relation: 'same' };
+  return { value, relation: texts.some((text) => gives(text, only)) ? 'held' : 'new' };
 }

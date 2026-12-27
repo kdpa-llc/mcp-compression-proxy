@@ -3,6 +3,8 @@ import { PayloadStore } from '../../src/cli/payload-interceptor.js';
 import { runCallScript } from '../../src/mcp/call-script.js';
 import { CallCancelledError } from '../../src/mcp/client-manager.js';
 
+const view = (value: object) => ({ value, json: JSON.stringify(value), beside: '' });
+
 describe('runCallScript', () => {
   it('executes sequential calls and resolves JSON Pointer references', async () => {
     const execute = jest.fn(async (
@@ -160,7 +162,7 @@ describe('runCallScript', () => {
         ? {
             output: 'Found 1\n{"items":[{"id":7}]}',
             text: 'Found 1',
-            data: { value: { items: [{ id: 7 }] }, beside: 'Found 1' },
+            data: view({ items: [{ id: 7 }] }),
           }
         : { output: 'ok' }
     );
@@ -185,7 +187,8 @@ describe('runCallScript', () => {
       tool === 'one'
         ? {
             output: '{"id":7}',
-            data: { value: { result: [{ id: 7 }] }, beside: '', asSaid: { value: { id: 7 }, beside: '' } },
+            data: view({ result: [{ id: 7 }] }),
+            alternative: view({ id: 7 }),
           }
         : { output: 'ok' }
     );
@@ -203,6 +206,26 @@ describe('runCallScript', () => {
       new PayloadStore()
     );
     expect(execute).toHaveBeenLastCalledWith('s', 'use', { declared: 7, said: 7, whole: { id: 7 } });
+  });
+
+  it.each<[string, string, unknown]>([
+    ['a part only the text has', '{"user":{"id":1,"email":"e"}}', 'e'],
+    ['nothing in text that is no data', 'Found 1', undefined],
+  ])('looks past the first name of a reference: %s', async (_label, text, email) => {
+    const value = { user: { id: 1 }, trace: 'r' };
+    const execute = jest.fn(async (_s: string, tool: string, _args: Record<string, unknown>) =>
+      tool === 'one' ? { output: text, text, data: view(value) } : { output: 'ok' }
+    );
+    const result = await runCallScript(
+      [
+        { id: 'one', server: 's', tool: 'one' },
+        { id: 'use', server: 's', tool: 'use', arguments: { email: { $ref: 'one#/user/email' } } },
+      ],
+      execute,
+      new PayloadStore()
+    );
+    if (email) expect(execute).toHaveBeenLastCalledWith('s', 'use', { email });
+    else expect(JSON.stringify(result)).toContain('JSON Pointer property not found: \\"email\\"');
   });
 
   it('goes on after any kind of failed step only when the step says so', async () => {

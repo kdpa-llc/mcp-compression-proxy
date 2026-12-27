@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach, beforeEach, jest } from '@jest/globals';
 import { PayloadStore } from '../../src/cli/payload-interceptor.js';
-import type { ResultData } from '../../src/services/result-content.js';
+import { textResult, type TextResult } from '../../src/services/result-content.js';
 import {
   captureCallResult,
   hasShapeSpec,
@@ -8,6 +8,7 @@ import {
   shapeAndStore,
   shapeCallResult,
 } from '../../src/services/shaped-call.js';
+import type { ShapeSpec } from '../../src/services/output-shaper.js';
 
 describe('shaped calls', () => {
   const stores: PayloadStore[] = [];
@@ -82,9 +83,9 @@ describe('a finished call whose output is not all data', () => {
   afterEach(() => payloads.destroy());
 
   const rows = (count: number) => ({ rows: Array.from({ length: count }, (_, id) => ({ id, name: `row ${id}` })) });
-  const resultOf = (value: object, beside: string): { output: string; data: ResultData } => ({
+  const resultOf = (value: object, beside: string): TextResult => ({
     output: `${beside}\n${JSON.stringify(value)}`,
-    data: { value, beside },
+    data: { value, json: JSON.stringify(value), beside },
   });
   const shape = (
     result: Parameters<typeof shapeCallResult>[0],
@@ -111,13 +112,39 @@ describe('a finished call whose output is not all data', () => {
     ['nothing but a filter', undefined, [{ id: 7, x: 1 }]],
   ])('can be asked for by %s', async (_label, want, answer) => {
     const item = { id: 7, x: 1 };
-    const data: ResultData = {
-      value: { result: [item] },
-      beside: '',
-      asSaid: { value: item, beside: '' },
-    };
+    const text = JSON.stringify(item);
+    const result = textResult({ content: [{ type: 'text', text }], structuredContent: { result: [item] } }, payloads);
     const spec = want === undefined ? { where: 'id 7' } : { want };
-    expect((await shape({ output: JSON.stringify(item), data }, spec)).data).toEqual(answer);
+    expect((await shape(result, spec)).data).toEqual(answer);
+  });
+
+  it('has the field a text was declared as, and stays a text for everything else', async () => {
+    const result = textResult(
+      { content: [{ type: 'text', text: 'one\n\ntwo' }], structuredContent: { result: 'one\n\ntwo' } },
+      payloads
+    );
+    expect((await shape(result, { want: { result: 'string' } })).data).toEqual({ result: 'one\n\ntwo' });
+    expect((await shape(result, { where: 'two' })).data).toEqual(['two']);
+    expect((await shape(result, { want: { title: 'string' } })).meta.notes[0]).toMatch('The output is not JSON');
+  });
+
+  const bodies = [1, 2, 3].map((id) => ({ id, body: `text ${id}` }));
+  it.each<[string, object, Record<string, unknown>, ShapeSpec, unknown]>([
+    ['rows only the text has', bodies, { count: 3, warnings: [] }, { want: [{ id: 'integer' }] }, [{ id: 1 }, { id: 2 }, { id: 3 }]],
+    ['a filter on them', bodies, { count: 3, warnings: ['slow'] }, { where: 'text 2', limit: 1 }, [bodies[1]]],
+    ['both, with no list declared', bodies, { count: 3 }, { want: { body: 'string' }, where: '2', limit: 1 }, [{ body: 'text 2' }]],
+    ['a field only the text has', { id: 1, title: 't' }, { id: 1, trace: 'r' }, { want: { id: 'integer', title: 'string?' } }, { id: 1, title: 't' }],
+    ['a field only declared', { id: 1, title: 't' }, { id: 1, trace: 'r' }, { want: { id: 'integer', trace: 'string' } }, { id: 1, trace: 'r' }],
+    ['fields inside rows', { items: [{ a: 1 }] }, { items: [{ b: { c: 2 } }], n: 1 }, { want: { items: [{ b: { c: 'integer' } }] } }, { items: [{ b: { c: 2 } }] }],
+    ['a field that is no object there', { a: { b: 1 } }, { a: 5, n: 1 }, { want: { a: { b: 'integer' } } }, { a: { b: 1 } }],
+  ])('is shaped by whichever form has %s', async (_label, said, structuredContent, spec, answer) => {
+    const result = textResult({ content: [{ type: 'text', text: JSON.stringify(said) }], structuredContent }, payloads);
+    const shaped = await shape(result, spec);
+    expect(shaped.data).toEqual(answer);
+    expect(shaped.meta.missing).toEqual([]);
+    // The other form is not lost.
+    expect(`${shaped.text}${read(shaped.source?.id)}`).toContain(JSON.stringify(said));
+    expect(`${shaped.text}${read(shaped.source?.id)}`).toContain(JSON.stringify(structuredContent));
   });
 
   it('refers to the rest when it is long, or gives it when it cannot be stored', async () => {

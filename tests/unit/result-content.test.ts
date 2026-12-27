@@ -121,13 +121,23 @@ describe('result content', () => {
       ['there is none', ['text'], undefined],
       ['it is empty', ['text'], {}],
       ['the text is the data as JSON', ['{ "a": 1 }'], { a: 1 }],
-      ['it repeats the text', ['text'], { result: 'text' }],
-      ['it repeats the text under another name', ['# file\nbody'], { content: '# file\nbody' }],
-      ['it repeats a number', ['42'], { result: 42 }],
     ])('is left out when %s', (_label, texts, structuredContent) => {
-      const { output, data } = render(says(...texts), { structuredContent });
+      const { output, data, alternative } = render(says(...texts), { structuredContent });
       expect(output).toBe(texts.join('\n'));
       expect(data).toBeUndefined();
+      expect(alternative).toBeUndefined();
+    });
+
+    it.each<[string, string, Record<string, unknown>]>([
+      ['the text', 'text', { result: 'text' }],
+      ['the text under another name', '# file\nbody', { content: '# file\nbody' }],
+      ['a number', '42', { result: 42 }],
+    ])('is not shown when it repeats %s, but its field can be asked for', (_label, text, structuredContent) => {
+      expect(render(says(text), { structuredContent })).toMatchObject({
+        output: text,
+        data: undefined,
+        alternative: { value: structuredContent, beside: '' },
+      });
     });
 
     it('is better to work on, but not shown again, when each text is one item of a list', () => {
@@ -139,8 +149,12 @@ describe('result content', () => {
       });
       expect(structuredData({ content: says('a', 'other'), structuredContent })).toEqual({
         value: structuredContent,
-        repeatsText: false,
+        relation: 'new',
       });
+      // A list with nothing in it is not repeated by a text that is not there.
+      expect(render([file('repo://n', 'notes')], { structuredContent: { result: [] } }).output).toBe(
+        'notes\n{"result":[]}'
+      );
     });
 
     it('is not taken for a JSON text that says something else', () => {
@@ -148,19 +162,16 @@ describe('result content', () => {
       const json = JSON.stringify(structuredContent);
       expect(render([...says('{"status":"ok"}'), file('repo://n', 'notes')], { structuredContent })).toMatchObject({
         output: `{"status":"ok"}\nnotes\n${json}`,
-        data: {
-          value: structuredContent,
-          beside: '{"status":"ok"}\nnotes',
-          asSaid: { value: { status: 'ok' }, beside: `notes\n${json}` },
-        },
+        data: { value: structuredContent, json, beside: '{"status":"ok"}\nnotes' },
+        alternative: { value: { status: 'ok' }, json: '{"status":"ok"}', beside: `notes\n${json}` },
       });
       const differs = (text: string, value: Record<string, unknown>) =>
-        structuredData({ content: says(text), structuredContent: value });
-      expect(differs('{"a":[1,2,3]}', { a: [1, 2] })).toBeDefined();
-      expect(differs('{"a":[1]}', { a: { 0: 1 } })).toBeDefined();
-      expect(differs('{"a":1}', { a: { b: 1 } })).toBeDefined();
-      expect(differs('{"a":1}', { a: null })).toBeDefined();
-      expect(differs('null', { result: null })).toBeUndefined();
+        structuredData({ content: says(text), structuredContent: value })?.relation;
+      expect(differs('{"a":[1,2,3]}', { a: [1, 2] })).toBe('new');
+      expect(differs('{"a":[1]}', { a: { 0: 1 } })).toBe('new');
+      expect(differs('{"a":1}', { a: { b: 1 } })).toBe('new');
+      expect(differs('{"a":1}', { a: null })).toBe('new');
+      expect(differs('null', { result: null })).toBe('held');
       // Saying more, or leaving a null out, is still saying it.
       expect(differs('{"a":1,"more":true}', { a: 1, b: null })).toBeUndefined();
     });
@@ -170,9 +181,30 @@ describe('result content', () => {
       ['its only item', '{"id":7}', [{ id: 7 }]],
       ['an object', '{"id":7}', { id: 7 }],
     ])('is the declared form when the text is %s without its wrapper', (_label, text, result) => {
-      const { output, data } = render(says(text), { structuredContent: { result } });
+      const { output, data, alternative } = render(says(text), { structuredContent: { result } });
       expect(output).toBe(text);
-      expect(data).toEqual({ value: { result }, beside: '', asSaid: { value: JSON.parse(text), beside: '' } });
+      expect(data).toEqual({ value: { result }, json: JSON.stringify({ result }), beside: '' });
+      expect(alternative).toEqual({ value: JSON.parse(text), json: text, beside: '' });
+    });
+
+    it('never replaces a text that says more', () => {
+      const bodies = '[{"id":7,"body":"long"}]';
+      expect(render(says(bodies), { structuredContent: { result: [{ id: 7 }] } })).toMatchObject({
+        output: bodies,
+        data: { json: bodies, beside: '' },
+        alternative: { json: '{"result":[{"id":7}]}', beside: bodies },
+      });
+      const relation = (texts: string[], value: Record<string, unknown>) =>
+        structuredData({ content: says(...texts), structuredContent: value })?.relation;
+      expect(relation(['{"rows":[1]}'], { meta: {} })).toBe('held');
+      // One part per item is no JSON as a whole, so both are shown.
+      expect(relation(['{"id":1,"body":"a"}', '{"id":2}'], { items: [{ id: 1 }, { id: 2 }] })).toBe('new');
+    });
+
+    it('leaves a JSON text to point into when a file comes with it', () => {
+      const answer = render([...says('{"id":7}'), file('repo://n', 'notes')], { structuredContent: { status: 'ok' } });
+      expect(answer.text).toBe('{"id":7}');
+      expect(answer.output).toContain('notes');
     });
 
     it('can be a file that is all the tool says, beside a link', () => {

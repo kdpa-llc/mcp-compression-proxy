@@ -64,8 +64,8 @@ export interface CallScriptOptions {
 /** What a finished step offers to references from later ones. */
 interface PriorResult {
   value: unknown;
-  /** Structured data the step returned, where its text is not that already. */
-  structured?: object;
+  /** Data a pointer goes into before the text's own, in the order to try. */
+  data: Array<object | undefined>;
 }
 
 function decodePointerSegment(segment: string): string {
@@ -73,7 +73,6 @@ function decodePointerSegment(segment: string): string {
 }
 
 function resolveJsonPointer(value: unknown, pointer: string): unknown {
-  if (pointer === '') return value;
   if (!pointer.startsWith('/')) {
     throw new Error(`JSON Pointer must be empty or start with "/": "${pointer}"`);
   }
@@ -119,13 +118,19 @@ function resolveReference(
   if (!prior) {
     throw new Error(`Unknown prior step "${stepId}" in reference "${reference}"`);
   }
-  // The whole step is its text. A pointer needs data to point into: the
-  // structured data, or the text's own JSON when only that has the field.
-  const { value, structured } = prior;
-  const [, first = ''] = pointer.split('/');
-  const points =
-    structured && (typeof value !== 'object' || value === null || Object.hasOwn(structured, decodePointerSegment(first)));
-  return resolveJsonPointer(pointer !== '' && points ? structured : value, pointer);
+  // The whole step is its text. A pointer needs data to point into, which may
+  // have come in two forms with not quite the same fields.
+  if (pointer === '') return prior.value;
+  const failures: unknown[] = [];
+  for (const source of [...prior.data, prior.value]) {
+    if (source === undefined) continue;
+    try {
+      return resolveJsonPointer(source, pointer);
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  throw failures[0];
 }
 
 function resolveReferences(
@@ -241,7 +246,7 @@ export async function runCallScript(
       if (!step.continueOnError) {
         return { steps: results, stoppedAt: step.id };
       }
-      priorResults.set(step.id, { value: output });
+      priorResults.set(step.id, { value: output, data: [] });
       continue;
     }
 
@@ -255,7 +260,7 @@ export async function runCallScript(
       // field even when this step's report was narrowed.
       priorResults.set(step.id, {
         value: parseOutput(callResult.text ?? callResult.output),
-        structured: callResult.data?.value,
+        data: [callResult.data?.value, callResult.alternative?.value],
       });
       const spec = shapes.get(step.id);
       if (spec && shape && !callResult.isError) {
@@ -298,7 +303,7 @@ export async function runCallScript(
       if (!step.continueOnError) {
         return { steps: results, stoppedAt: step.id };
       }
-      priorResults.set(step.id, { value: output });
+      priorResults.set(step.id, { value: output, data: [] });
     }
   }
 

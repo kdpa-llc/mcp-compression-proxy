@@ -302,10 +302,10 @@ export class ProxySession {
     if (inline.length > threshold) {
       const data = structuredData(result);
       // The same data, but as JSON that can be shaped; an embedded file is not in it.
-      const asJson = data?.repeatsText && !result.content.some((item) => item.type !== 'text' && isInlineText(item));
+      const asJson = data?.relation === 'same' && !result.content.some((item) => item.type !== 'text' && isInlineText(item));
       const text = payloadStore.capture(asJson ? JSON.stringify(data.value) : inline, 0);
       const kept =
-        data && !data.repeatsText
+        data?.relation === 'new'
           ? payloadStore.capture(JSON.stringify(data.value), threshold)
           : undefined;
       return {

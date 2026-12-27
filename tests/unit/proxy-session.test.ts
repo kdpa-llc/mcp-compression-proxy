@@ -829,6 +829,10 @@ describe('ProxySession', () => {
       // ...unless that would lose a file.
       answer.content.push({ type: 'resource', resource: { uri: 'repo://a', text: 'the file' } });
       expect(await stored()).toMatch(/^item 0\nitem 1\n[^]*the file$/);
+      // ...or anything else the tool printed.
+      const printed = JSON.stringify(items.map((id) => ({ id, body: 'more' })));
+      answer = { content: [{ type: 'text', text: printed }], structuredContent: { result: items.map((id) => ({ id })) } };
+      expect(await stored()).toBe(printed);
     });
 
     it('shapes the structured data behind a summary', async () => {
