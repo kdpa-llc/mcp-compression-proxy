@@ -406,7 +406,7 @@ Local servers inherit the proxy's environment by default. Set `inheritEnv` to `f
 | `shareIgnoreEnv`              | `[]`         | Variables that do not stop clients sharing a spawned server        |
 | `mcpServers[].share`          | see above    | `"session"`, `"project"` or `"global"` sharing between clients     |
 | `mcpServers[].cwd`            | client dir   | Working directory of a spawned server                              |
-| `toolExposure`                | `"full"`     | `"lazy"` lists three discovery tools instead of every schema; `"auto"` only for a catalog too large to list |
+| `toolExposure`                | `"full"`     | `"lazy"` lists three discovery tools instead of every schema; `"auto"` does so only for a large catalog |
 | `pinnedTools`                 | `[]`         | Tools still listed directly in lazy exposure                       |
 | `search.limit`                | `15`         | Results returned by search                                         |
 | `search.learnFromUsage`       | `false`      | Record which result was used, to rank it higher next time          |
