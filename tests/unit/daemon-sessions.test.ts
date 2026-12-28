@@ -107,6 +107,11 @@ describe('attach protocol', () => {
       broken.destroy(new Error('reset'));
       await expect(failed).rejects.toThrow('reset');
 
+      const dropped = new PassThrough();
+      const lost = readLine(dropped);
+      dropped.destroy();
+      await expect(lost).rejects.toThrow('closed before a complete line');
+
       await expect(readLine(new PassThrough(), { timeoutMs: 10 })).rejects.toThrow('No reply within 10ms');
     });
   });

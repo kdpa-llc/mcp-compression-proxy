@@ -93,6 +93,7 @@ export function readLine(
     const finish = (error?: Error, result?: { line: string; rest: Buffer }) => {
       stream.off('data', onData);
       stream.off('end', onEnd);
+      stream.off('close', onEnd);
       stream.off('error', onError);
       if (timer) clearTimeout(timer);
       stream.pause();
@@ -116,6 +117,8 @@ export function readLine(
     }
     stream.on('data', onData);
     stream.on('end', onEnd);
+    // All that is heard of a connection this side gave up.
+    stream.on('close', onEnd);
     stream.on('error', onError);
     stream.resume();
   });

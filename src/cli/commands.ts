@@ -605,7 +605,13 @@ export async function handleScript(
     process.exit(1);
   }
 
-  console.log(JSON.stringify(response.result, null, 2));
+  const result = response.result as { stoppedAt?: string };
+  console.log(JSON.stringify(result, null, 2));
+  if (result.stoppedAt !== undefined) {
+    console.error(`Error: Stopped at step "${result.stoppedAt}", which failed.`);
+    // A script that failed ends like a call that did, once a slow reader has it all.
+    process.exitCode = 1;
+  }
 }
 
 /**

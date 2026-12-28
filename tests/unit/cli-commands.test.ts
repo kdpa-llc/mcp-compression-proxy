@@ -919,6 +919,25 @@ describe('CLI commands', () => {
       expect(stdoutLines.join('\n')).toContain('"one"');
     });
 
+    it('fails when a step stopped the script, after showing how far it came', async () => {
+      const result = { steps: [{ id: 'one', output: 'no such file', isError: true }], stoppedAt: 'one' };
+      const before = process.exitCode;
+      try {
+        mockSendRequest.mockResolvedValue({ id: '1', result: {} });
+        await handleScript(SOCKET, '[]');
+        expect(process.exitCode).toBe(before);
+
+        stdoutLines = [];
+        mockSendRequest.mockResolvedValue({ id: '1', result });
+        await handleScript(SOCKET, '[]');
+        expect(process.exitCode).toBe(1);
+      } finally {
+        process.exitCode = before;
+      }
+      expect(JSON.parse(stdoutLines.join('\n'))).toEqual(result);
+      expect(stderrLines.join('\n')).toBe('Error: Stopped at step "one", which failed.');
+    });
+
     it('sends a time limit with a script', async () => {
       mockSendRequest.mockResolvedValue({ id: '1', result: { steps: [] } });
       await handleScript(SOCKET, '[]', { timeout: 0 });
