@@ -16,7 +16,8 @@ import type { ModelBackend } from '../models/types.js';
  * - a string leaf is a type: string, number, integer, boolean, object, array
  *   or any; `a|b|c` is one of those values; a trailing `?` makes it optional
  *
- * `where` keeps the items most relevant to a plain-English description.
+ * `where` keeps the items most relevant to a plain-English description: those
+ * of the list that `want` names, or else of the output's main list.
  *
  * JSON output is projected deterministically - no model, nothing invented.
  * Text output needs the local model, which fills the shape from the text;
@@ -36,7 +37,8 @@ export interface ShapeMeta {
   method: 'projection' | 'model-extraction' | 'filter-only' | 'none';
   /** JSON Pointer of the list the shape was applied to, when one was found. */
   arrayPath?: string;
-  items?: { total: number; kept: number; sourceIndexes: number[] };
+  /** Which of them were kept, unless all were. */
+  items?: { total: number; kept: number; sourceIndexes?: number[] };
   filter?: { where: string; ranking: 'lexical' | 'lexical+semantic' };
   /** Required fields the source did not have; they are null in `data`. */
   missing: string[];
@@ -119,6 +121,10 @@ export function validateShapeSpec(spec: ShapeSpec): void {
   if (want !== undefined) visit(want);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function normaliseKey(key: string): string {
   return key.toLowerCase().replace(/[_\-\s]/g, '');
 }
@@ -175,13 +181,28 @@ interface ProjectionIssues {
   mismatched: string[];
 }
 
-/** Apply a shape to a JSON value. Never invents a value: absent means null. */
+/** Which items of one list a filter kept, best first. */
+interface Kept {
+  list: unknown[];
+  indexes: number[];
+}
+
+/**
+ * Apply a shape to a JSON value. Never invents a value: absent means null.
+ * Of the list in `kept`, only those items are taken.
+ */
 export function project(
   value: unknown,
   shape: unknown,
   path: string,
-  issues: ProjectionIssues
+  issues: ProjectionIssues,
+  kept?: Kept
 ): unknown {
+  const each = (items: unknown[], itemShape: unknown) =>
+    (items === kept?.list ? kept.indexes : [...items.keys()]).map((index) =>
+      project(items[index], itemShape, `${path}/${index}`, issues, kept)
+    );
+
   if (typeof shape === 'string') {
     const leaf = parseLeaf(shape);
     if (value === undefined || value === null) {
@@ -189,7 +210,7 @@ export function project(
       return null;
     }
     if (!matchesLeaf(value, leaf)) issues.mismatched.push(path || '/');
-    return value;
+    return value === kept?.list ? each(kept.list, 'any?') : value;
   }
 
   if (Array.isArray(shape)) {
@@ -200,8 +221,7 @@ export function project(
       issues.missing.push(path || '/');
       return null;
     }
-    const items = Array.isArray(value) ? value : [value];
-    return items.map((item, index) => project(item, shape[0], `${path}/${index}`, issues));
+    return each(Array.isArray(value) ? value : [value], shape[0]);
   }
 
   if (shape && typeof shape === 'object') {
@@ -209,9 +229,7 @@ export function project(
       issues.missing.push(path || '/');
       return null;
     }
-    if (Array.isArray(value)) {
-      return value.map((item, index) => project(item, shape, `${path}/${index}`, issues));
-    }
+    if (Array.isArray(value)) return each(value, shape);
     if (typeof value !== 'object') {
       issues.mismatched.push(path || '/');
       return null;
@@ -219,7 +237,7 @@ export function project(
     const result: Record<string, unknown> = {};
     for (const [key, subShape] of Object.entries(shape as Record<string, unknown>)) {
       const found = lookup(value as Record<string, unknown>, key);
-      result[key] = project(found.found ? found.value : undefined, subShape, `${path}/${key}`, issues);
+      result[key] = project(found.found ? found.value : undefined, subShape, `${path}/${key}`, issues, kept);
     }
     return result;
   }
@@ -227,24 +245,52 @@ export function project(
   throw new Error('want must be an object, a one-element list, or a type string');
 }
 
-/** The list an item-level shape or filter should apply to, and where it was found. */
-export function findList(value: unknown): { items: unknown[]; path: string } | undefined {
-  if (Array.isArray(value)) return { items: value, path: '' };
-  if (!value || typeof value !== 'object') return undefined;
-  const record = value as Record<string, unknown>;
-  for (const key of LIST_KEYS) {
-    const found = lookup(record, key);
-    if (found.found && Array.isArray(found.value)) {
-      return { items: found.value, path: `/${key}` };
-    }
-  }
-  const arrays = Object.entries(record)
-    .filter(([, candidate]) => Array.isArray(candidate))
-    .sort((a, b) => (b[1] as unknown[]).length - (a[1] as unknown[]).length);
-  if (arrays.length > 0) {
-    return { items: arrays[0][1] as unknown[], path: `/${arrays[0][0]}` };
-  }
-  return undefined;
+interface List {
+  items: unknown[];
+  /** JSON Pointer of it; empty when it is all there is. */
+  path: string;
+}
+
+/** Those called like an output's main list come first. */
+function byName(left: List, right: List): number {
+  const rank = ({ path }: List) =>
+    (LIST_KEYS.indexOf(normaliseKey(path.slice(path.lastIndexOf('/') + 1))) + 1 || Infinity);
+  const [a, b] = [rank(left), rank(right)];
+  return a === b ? 0 : a - b;
+}
+
+/**
+ * The lists of an output, likeliest first: by name, then by length. Below its
+ * top they count only where there is nothing else on the way, as in
+ * {"data": {"issues": [...]}}: a record may well hold a list or two.
+ */
+function mainLists(value: unknown, path = ''): List[] {
+  if (Array.isArray(value)) return [{ items: value, path }];
+  if (!isRecord(value)) return [];
+  const parts = Object.entries(value).map(([key, part]) => ({ part, path: `${path}/${key}` }));
+  const lists = parts
+    .flatMap(({ part, path: at }) => (Array.isArray(part) ? [{ items: part as unknown[], path: at }] : []))
+    .sort((a, b) => byName(a, b) || b.items.length - a.items.length);
+  if (lists.length > 0 || parts.some(({ part }) => part !== null && typeof part !== 'object')) return lists;
+  return parts.flatMap(({ part, path: at }) => mainLists(part, at));
+}
+
+/** The lists that a shape of all the output names, such as {"issues": [{...}]}, likeliest first. */
+function namedLists(value: unknown, shape: unknown, path = ''): List[] {
+  if (Array.isArray(value)) return [{ items: value, path }];
+  if (!isRecord(value) || !isRecord(shape)) return [];
+  return Object.entries(shape)
+    .flatMap(([key, part]) => namedLists(lookup(value, key).value, part, `${path}/${key}`))
+    .sort(byName);
+}
+
+/**
+ * The list an item-level shape or filter should apply to, and where it was
+ * found: of several, the likeliest whose items have most of that shape.
+ */
+export function findList(value: unknown, itemShape?: unknown): List | undefined {
+  const score = ({ items }: List) => fieldsFound(items[0], itemShape);
+  return mainLists(value).sort((a, b) => score(b) - score(a))[0];
 }
 
 function itemText(item: unknown): string {
@@ -428,24 +474,34 @@ export async function shapeOutput(
   return shapeText(output, want, where, limit, meta, model);
 }
 
+/** What a request is about. */
+interface Reading {
+  /** Whether `want` describes all the output, or else one item of a list. */
+  whole: boolean;
+  /** The shape of one item. */
+  itemShape: unknown;
+  /** The lists it may mean; `where` filters the first. */
+  lists: List[];
+}
+
 /**
- * The shape of one list item, when `want` describes a list: either `[item]`
- * itself, or an object whose key naming the output's list holds `[item]`
- * ({"items": [{...}]} for {"items": [...]}).
+ * An object or a type describes the output, unless there is a filter: then
+ * {"title": "string"} may as well describe each item of a list in it, and
+ * means whichever has more of those keys. What names a list of the output, as
+ * {"issues": [{...}]} does, describes the output, and filters that list.
  */
-function itemShapeFor(
-  want: unknown,
-  listPath: string | undefined
-): { shape: unknown; wrapKey?: string } | undefined {
-  if (Array.isArray(want)) return { shape: want[0] };
-  if (!want || typeof want !== 'object' || !listPath || listPath === '/') return undefined;
-  const listKey = normaliseKey(listPath.slice(1));
-  for (const [key, subShape] of Object.entries(want as Record<string, unknown>)) {
-    if (normaliseKey(key) === listKey && Array.isArray(subShape) && subShape.length === 1) {
-      return { shape: subShape[0], wrapKey: key };
-    }
-  }
-  return undefined;
+function readingOf(value: unknown, want: unknown, where: string | undefined): Reading {
+  const itemShape = Array.isArray(want) ? want[0] : want;
+  const list = findList(value, itemShape);
+  const whole = where
+    ? isRecord(want) && keysFound(value, want) > keysFound(list?.items[0], want)
+    : itemShape === want;
+  return { whole, itemShape, lists: whole ? namedLists(value, want) : list ? [list] : [] };
+}
+
+/** How many of the keys of a shape something has. */
+function keysFound(value: unknown, shape: Record<string, unknown>): number {
+  return isRecord(value) ? Object.keys(shape).filter((key) => lookup(value, key).found).length : 0;
 }
 
 /**
@@ -455,16 +511,14 @@ function itemShapeFor(
  */
 export function fit(value: unknown, spec: ShapeSpec): number {
   const want = parseWant(spec.want);
-  const list = findList(value);
+  const { whole, itemShape, lists: [list] } = readingOf(value, want, spec.where);
   if (!list) return spec.where ? 0 : fieldsFound(value, want);
   if (want === undefined) return list.items.length;
-  const item = itemShapeFor(want, list.path || '/');
-  const byItem = !item?.wrapKey && (item || spec.where);
-  return byItem ? fieldsFound(list.items[0], item?.shape ?? want) : fieldsFound(value, want);
+  return whole ? fieldsFound(value, want) : fieldsFound(list.items[0], itemShape);
 }
 
 function fieldsFound(value: unknown, shape: unknown): number {
-  if (value === undefined || value === null) return 0;
+  if (value === undefined || value === null || shape === undefined) return 0;
   if (typeof shape === 'string') return 1;
   if (Array.isArray(value)) return fieldsFound(value[0], shape);
   if (Array.isArray(shape)) return fieldsFound(value, shape[0]);
@@ -483,61 +537,30 @@ async function shapeJson(
   meta: ShapeMeta,
   model?: Pick<ModelBackend, 'embed'>
 ): Promise<ShapeResult> {
-  const list = findList(value);
-  const item = itemShapeFor(want, list?.path || (list ? '/' : undefined));
-
-  // Without a filter or a list-shaped want, this is a plain projection. (With
-  // neither want nor where, shapeOutput has already returned.)
-  if (!where && !item) {
-    meta.method = 'projection';
-    return { data: project(value, want, '', meta), meta };
-  }
+  const { whole, itemShape, lists } = readingOf(value, want, where);
+  const [list, ...others] = lists;
+  meta.method = want === undefined ? 'filter-only' : 'projection';
 
   if (!list) {
     if (where) meta.notes.push('No list found in the output, so where was not applied.');
-    if (want === undefined) {
-      meta.method = 'filter-only';
-      return { data: value, meta };
-    }
-    meta.method = 'projection';
-    return { data: project(value, want, '', meta), meta };
+    return { data: want === undefined ? value : project(value, want, '', meta), meta };
   }
 
   meta.arrayPath = list.path || '/';
-  let items = list.items;
-  let sourceIndexes = items.map((_item, index) => index);
+  meta.items = { total: list.items.length, kept: list.items.length };
+  let kept: Kept | undefined;
   if (where) {
-    const ranked = await rankItems(items, where, limit, model);
-    sourceIndexes = ranked.indexes;
-    items = ranked.indexes.map((index) => list.items[index]);
-    meta.filter = { where, ranking: ranked.ranking };
-    meta.notes.push(...ranked.notes);
+    const { indexes, ranking, notes } = await rankItems(list.items, where, limit, model);
+    kept = { list: list.items, indexes };
+    meta.items = { total: list.items.length, kept: indexes.length, sourceIndexes: indexes };
+    meta.filter = { where, ranking };
+    meta.notes.push(...notes);
+    if (others.length > 0) meta.notes.push(`where was applied to ${list.path} only.`);
   }
-  meta.items = { total: list.items.length, kept: items.length, sourceIndexes };
-
-  if (want === undefined) {
-    meta.method = 'filter-only';
-    return { data: items, meta };
-  }
-
-  meta.method = 'projection';
-  const base = list.path === '' ? '' : list.path;
-  const itemShape = item?.shape ?? want;
-  const projected = items.map((entry, index) =>
-    project(entry, itemShape, `${base}/${sourceIndexes[index]}`, meta)
-  );
-
-  if (item?.wrapKey) {
-    // Keep the other requested top-level fields around the filtered list.
-    const rest = Object.fromEntries(
-      Object.entries(want as Record<string, unknown>).filter(([key]) => key !== item.wrapKey)
-    );
-    const outer = Object.keys(rest).length > 0
-      ? (project(value, rest, '', meta) as Record<string, unknown>)
-      : {};
-    return { data: { ...outer, [item.wrapKey]: projected }, meta };
-  }
-  return { data: projected, meta };
+  const data = whole
+    ? project(value, want, '', meta, kept)
+    : project(list.items, [itemShape ?? 'any?'], list.path, meta, kept);
+  return { data, meta };
 }
 
 async function shapeText(

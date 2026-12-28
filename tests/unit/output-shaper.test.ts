@@ -2,6 +2,7 @@ import { describe, it, expect, jest } from '@jest/globals';
 import {
   chunkText,
   findList,
+  fit,
   project,
   rankItems,
   shapeOutput,
@@ -102,10 +103,42 @@ describe('project', () => {
 describe('findList', () => {
   it('finds a top-level list, a conventional key, or the largest array', () => {
     expect(findList([1])?.path).toBe('');
-    expect(findList({ total: 2, Items: [1, 2] })?.path).toBe('/items');
+    expect(findList({ total: 2, Items: [1, 2] })?.path).toBe('/Items');
+    expect(findList({ tags: [1, 2, 3], nodes: [1], results: [] })?.path).toBe('/results');
     expect(findList({ a: [1], b: [1, 2, 3] })).toEqual({ items: [1, 2, 3], path: '/b' });
     expect(findList({ a: 1 })).toBeUndefined();
     expect(findList('text')).toBeUndefined();
+  });
+
+  it('looks inside what only wraps a list, and not inside a record', () => {
+    const wrapped = { data: { repository: { issues: { nodes: issues, pageInfo: { next: true } } } }, errors: null };
+    expect(findList(wrapped)?.path).toBe('/data/repository/issues/nodes');
+    expect(findList({ number: 1, user: { roles: ['admin'] } })).toBeUndefined();
+  });
+
+  it('prefers the list whose items have the wanted fields', () => {
+    const output = { tags: ['a', 'b', 'c'], issues: issues.slice(0, 2) };
+    expect(findList(output)?.path).toBe('/tags');
+    expect(findList(output, { title: 'string' })?.path).toBe('/issues');
+  });
+});
+
+describe('fit', () => {
+  const output = { name: 'app', issues };
+
+  it('counts the wanted fields that are there, of the first item for a list', () => {
+    expect(fit(output, { want: { name: 'string', issues: [{ title: 'string', due: 'string' }] } })).toBe(2);
+    expect(fit(output, { want: { name: 'string', issues: [{ title: 'string' }] }, where: 'auth' })).toBe(2);
+    expect(fit(output, { want: { title: 'string', number: 'integer' }, where: 'auth' })).toBe(2);
+    expect(fit(output, { want: { title: 'string' } })).toBe(0);
+    expect(fit(output, { want: [{ title: 'string' }] })).toBe(1);
+    expect(fit(undefined, { want: { title: 'string' } })).toBe(0);
+  });
+
+  it('counts what a filter has to choose from', () => {
+    expect(fit(output, { where: 'auth' })).toBe(4);
+    expect(fit(issues[3].labels, { where: 'auth' })).toBe(1);
+    expect(fit({ title: 'Login' }, { want: { title: 'string' }, where: 'auth' })).toBe(0);
   });
 });
 
@@ -125,7 +158,8 @@ describe('shapeOutput on JSON', () => {
         { number: 4, title: 'Typo in README', 'user.login': null },
       ],
     });
-    expect(result.meta.items).toEqual({ total: 4, kept: 4, sourceIndexes: [0, 1, 2, 3] });
+    // Which ones were kept is only worth its place when some were not.
+    expect(result.meta.items).toEqual({ total: 4, kept: 4 });
     expect(result.meta.missing).toEqual([]);
   });
 
@@ -143,7 +177,7 @@ describe('shapeOutput on JSON', () => {
     expect(result.data).toEqual({ count: null, items: [{ number: 1 }, { number: 3 }] });
     expect(result.meta.filter).toEqual({ where: 'auth', ranking: 'lexical' });
     expect(result.meta.items).toMatchObject({ total: 4, kept: 2 });
-    expect(result.meta.items?.sourceIndexes.sort()).toEqual([0, 2]);
+    expect(result.meta.items?.sourceIndexes?.sort()).toEqual([0, 2]);
     expect(result.meta.arrayPath).toBe('/items');
   });
 
@@ -171,6 +205,75 @@ describe('shapeOutput on JSON', () => {
 
     const filtered = await shapeOutput(JSON.stringify(issues), { where: 'readme' });
     expect(filtered.data).toEqual([issues[3]]);
+  });
+
+  describe('with several lists', () => {
+    const output = JSON.stringify({ name: 'app', issues, tags: ['alpha', 'beta', 'gamma', 'delta', 'auth'] });
+    const titles = ['Login fails with SSO', 'Session token expires too early'];
+
+    it('filters the one that want names, and keeps the rest of the answer', async () => {
+      const result = await shapeOutput(output, {
+        want: { name: 'string', Issues: [{ title: 'string' }] },
+        where: 'auth',
+      });
+      expect(result.data).toEqual({ name: 'app', Issues: titles.map((title) => ({ title })) });
+      expect(result.meta).toMatchObject({ arrayPath: '/Issues', items: { total: 4, kept: 2, sourceIndexes: [0, 2] } });
+      expect(result.meta.missing).toEqual([]);
+    });
+
+    it('says where in the output a field was missing, not where in the answer', async () => {
+      const result = await shapeOutput(output, { want: { issues: [{ due: 'string' }] }, where: 'readme' });
+      expect(result.meta.missing).toEqual(['/issues/3/due']);
+    });
+
+    it.each([
+      ['an object for its items', { issues: { title: 'string' } }, { issues: titles.map((title) => ({ title })) }],
+      ['a type', { issues: 'array' }, { issues: [issues[0], issues[2]] }],
+      ['the shape of one item', { title: 'string' }, titles.map((title) => ({ title }))],
+      ['a list of items', [{ title: 'string' }], titles.map((title) => ({ title }))],
+    ])('finds it when want gives %s', async (_label, want, data) => {
+      const result = await shapeOutput(output, { want, where: 'auth' });
+      expect(result.data).toEqual(data);
+      expect(result.meta.mismatched).toEqual([]);
+    });
+
+    it('finds it at any depth', async () => {
+      const wrapped = JSON.stringify({ data: { repo: { issues: { nodes: issues } }, viewer: 'me' } });
+      const want = { data: { viewer: 'string', repo: { issues: { nodes: [{ number: 'integer' }] } } } };
+      const result = await shapeOutput(wrapped, { want, where: 'auth' });
+      expect(result.data).toEqual({ data: { viewer: 'me', repo: { issues: { nodes: [{ number: 1 }, { number: 3 }] } } } });
+      expect(result.meta.arrayPath).toBe('/data/repo/issues/nodes');
+      expect((await shapeOutput(output, { want: { issues: [{ number: 'integer' }] }, where: 'nothing like it' })).data)
+        .toEqual({ issues: [] });
+    });
+
+    it('filters one of two that want names, and says so', async () => {
+      const want = { tags: ['string'], issues: [{ number: 'integer' }] };
+      const result = await shapeOutput(output, { want, where: 'auth' });
+      expect(result.data).toEqual({ tags: ['auth'], issues: [{ number: 1 }, { number: 2 }, { number: 3 }, { number: 4 }] });
+      expect(result.meta.notes).toEqual(['where was applied to /tags only.']);
+
+      const conventional = JSON.stringify({ tags: ['auth', 'docs'], items: issues });
+      const items = await shapeOutput(conventional, { want: { tags: ['string'], items: [{ number: 'integer' }] }, where: 'auth' });
+      expect(items.data).toEqual({ tags: ['auth', 'docs'], items: [{ number: 1 }, { number: 3 }] });
+    });
+
+    it('takes a shape for that of an item when items have more of its fields', async () => {
+      const labelled = JSON.stringify({ items: issues, labels: ['auth', 'docs'] });
+      const result = await shapeOutput(labelled, { want: { number: 'integer', labels: ['string'] }, where: 'auth' });
+      expect(result.data).toEqual([{ number: 1, labels: ['auth'] }, { number: 3, labels: ['auth'] }]);
+
+      const asMany = JSON.stringify({ title: 'Issues', items: issues });
+      expect((await shapeOutput(asMany, { want: { title: 'string' }, where: 'readme' })).data).toEqual([
+        { title: 'Typo in README' },
+      ]);
+    });
+  });
+
+  it('does not filter the lists inside a single record', async () => {
+    const result = await shapeOutput(JSON.stringify(issues[0]), { want: { title: 'string' }, where: 'login' });
+    expect(result.data).toEqual({ title: 'Login fails with SSO' });
+    expect(result.meta.notes).toEqual(['No list found in the output, so where was not applied.']);
   });
 
   it('explains when where has no list to act on', async () => {

@@ -270,7 +270,7 @@ mcp-cli call github/list_issues '{"owner":"o","repo":"r"}' \
 - Object keys are kept (matched ignoring case, `_` and `-`, or as a dotted path like `user.login`); a one-element list means "a list of these".
 - Leaf types are `string`, `number`, `integer`, `boolean`, `object`, `array` or `any`; `open|closed` means one of those values; a trailing `?` makes a field optional.
 - JSON output is projected with no model: nothing is invented, missing fields come back as `null` and are listed in `meta.missing`.
-- `--where` ranks items by shared words, blended with meaning when the local model is configured, and keeps up to `--limit` (default 20). It can return nothing.
+- `--where` filters the list that `--want` names, or else the output's main one. It ranks items by shared words, blended with meaning when the local model is configured, and keeps up to `--limit` (default 20). It can return nothing.
 - When a tool answers with a sentence and puts the data in `structuredContent`, the data is what gets shaped; the sentence comes along as `text`, or as `textPayload` when it is long. Where text and structured data name things differently, fields can be asked for by either.
 - Text output needs the local model to extract fields; those answers are labelled `model-extraction` with the model's confidence.
 - The full output is always saved: `source.id` works with `output read`, `output find` and `output shape`.
