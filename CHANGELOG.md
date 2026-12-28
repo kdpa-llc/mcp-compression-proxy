@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.5.0](https://github.com/kdpa-llc/mcp-compression-proxy/compare/v1.4.0...v1.5.0) (2026-12-28)
+
+### Features
+
+* complete tool results, live tool lists, and servers that cannot block each other ([#87](https://github.com/kdpa-llc/mcp-compression-proxy/issues/87)) ([72c7021](https://github.com/kdpa-llc/mcp-compression-proxy/commit/72c702163773f134aed3d09c3adb18404566caa6)), closes [#73](https://github.com/kdpa-llc/mcp-compression-proxy/issues/73)
+
 ## [1.4.0](https://github.com/kdpa-llc/mcp-compression-proxy/compare/v1.3.5...v1.4.0) (2026-11-30)
 
 ### Features
