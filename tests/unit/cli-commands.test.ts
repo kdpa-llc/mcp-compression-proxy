@@ -749,6 +749,26 @@ describe('CLI commands', () => {
       expect(mockSendRequest).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ['takes none', { inputSchema: { type: 'object' } }],
+      ['says nothing of them', {}],
+    ])('calls without the arguments that may still be on their way when the tool %s', async (_label, result) => {
+      mockSendRequest.mockResolvedValueOnce({ id: '1', result });
+      mockSendRequest.mockResolvedValueOnce({ id: '2', result: { output: 'ok' } });
+      await handleCall(SOCKET, 'fs/list', undefined);
+      expect(mockSendRequest.mock.calls.map(([, method]) => method)).toEqual(['info', 'call']);
+    });
+
+    it.each([
+      [{ result: { inputSchema: { properties: { path: {} } } } }, /fs\/list takes arguments, .*not called.*Pass - /],
+      [{ error: { code: -1, message: "Tool 'list' not found" } }, /Tool 'list' not found/],
+    ])('does not call without them otherwise', async (answer, message) => {
+      mockSendRequest.mockResolvedValueOnce({ id: '1', ...answer });
+      await expect(handleCall(SOCKET, 'fs/list', undefined)).rejects.toThrow('process.exit(1)');
+      expect(mockSendRequest).toHaveBeenCalledTimes(1);
+      expect(stderrLines.join('')).toMatch(message);
+    });
+
     it('takes null as no arguments', async () => {
       mockSendRequest.mockResolvedValueOnce({ id: '1', result: { output: 'ok' } });
       await handleCall(SOCKET, 'fs/read_file', 'null');

@@ -28,6 +28,7 @@ mcp-cli call <server>/<tool> '<json args>'  # run it
   its `inputSchema`. Respect `required` and types. An `outputSchema`, which
   only some servers give, names the fields to use in `--want`.
 - For awkward quoting, pipe the arguments: `echo '{"path":"/tmp/a"}' | mcp-cli call fs/read_file -`.
+  To call a tool without its optional arguments, pass `'{}'`.
 - A tool whose `annotations.readOnlyHint` is false or absent may change
   things. Treat it like any other write: be sure it is what the user asked for.
 - A slow tool gets 300 seconds between signs of life unless the user configured

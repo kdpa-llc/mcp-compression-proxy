@@ -3,17 +3,20 @@ import type { Readable } from 'stream';
 /** How long a pipe may say nothing before we take it that nobody will write to it. */
 const QUIET_MS = 1000;
 
-/** Every payload is an object or a list; anything else can only be a mistake. */
-function mayGrowIntoJson(text: string): boolean {
-  return /^\s*[[{]/.test(text);
-}
-
-function isCompleteJson(text: string): boolean {
+/**
+ * Whether the rest of a payload may still be coming. Every payload is an
+ * object or a list, and the parser gets to the end of one that was cut off;
+ * what it stumbles over before that can never become JSON.
+ */
+function isUnfinished(text: string): boolean {
+  if (!/^[[{]/.test(text)) return false;
   try {
     JSON.parse(text);
-    return true;
-  } catch {
     return false;
+  } catch (error) {
+    const { message } = error as SyntaxError;
+    const position = /at position (\d+)/.exec(message)?.[1];
+    return position === undefined ? message.startsWith('Unexpected end') : Number(position) >= text.length;
   }
 }
 
@@ -46,9 +49,10 @@ export function readStdinPayload(
     const onError = (error: Error): void => settle(() => reject(error));
     let told = false;
     const whenQuiet = (): void => {
-      if (!text.trim()) {
+      const arrived = text.trim();
+      if (!arrived) {
         if (!options.wait) onEnd();
-      } else if (isCompleteJson(text) || !mayGrowIntoJson(text)) {
+      } else if (!isUnfinished(arrived)) {
         onEnd();
       } else if (!told) {
         told = true;
@@ -84,19 +88,21 @@ export async function takePayload(
 }
 
 /**
- * The arguments of a call. None at all is a valid call, so a pipe that was
- * merely slow would run the tool without its arguments: say that it happened.
+ * The arguments of a call. None at all is a valid call, so when nothing has
+ * arrived it matters who may still write. Programs that run us leave their
+ * end open and say nothing, but in a shell `pipeline` another command is
+ * working on the arguments: undefined then, for the caller to refuse.
  */
 export async function takeCallPayload(
   argument: string | undefined,
   input: Readable & { isTTY?: boolean },
-  options: { quietMs?: number } = {}
-): Promise<string> {
+  options: { quietMs?: number; pipeline?: boolean } = {}
+): Promise<string | undefined> {
   const payload = await takePayload(argument, input, options);
   if (payload) return payload;
   if (argument === '-') throw new Error('No JSON arrived on stdin');
-  if (!input.isTTY && !input.readableEnded) {
-    console.error("Nothing on stdin yet; calling without arguments. Pass - to wait for stdin, or '{}' for none.");
-  }
+  if (input.isTTY || input.readableEnded) return '{}';
+  if (options.pipeline) return undefined;
+  console.error("Nothing on stdin yet; calling without arguments. Pass - to wait for stdin, or '{}' for none.");
   return '{}';
 }

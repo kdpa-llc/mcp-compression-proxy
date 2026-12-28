@@ -286,13 +286,28 @@ function shapeParams(shape: ShapeOptions): Record<string, unknown> {
   return params;
 }
 
+/** Run without its arguments, a tool might do more than it was asked to. */
+async function refuseIfItTakesArguments(socketPath: string, server: string, tool: string): Promise<void> {
+  const { error, result } = await sendRequest(socketPath, 'info', { server, tool });
+  const { properties = {} } = (result as { inputSchema?: { properties?: object } } | undefined)?.inputSchema ?? {};
+  if (!error && Object.keys(properties).length === 0) return;
+  console.error(
+    error
+      ? `Error: ${error.message}`
+      : `Error: ${server}/${tool} takes arguments, and none have arrived on stdin yet, so it was not called. ` +
+          "Pass - to wait for them, or '{}' to call it without any."
+  );
+  process.exit(1);
+}
+
 /**
  * mcp-cli call <server>/<tool> '<json>' — execute a tool
  */
 export async function handleCall(
   socketPath: string,
   serverTool: string,
-  jsonPayload: string,
+  /** Undefined when the arguments, if there are any, have not arrived. */
+  jsonPayload: string | undefined,
   options: ShapeOptions & { timeout?: number } = {}
 ): Promise<void> {
   const slashIndex = serverTool.indexOf('/');
@@ -323,6 +338,7 @@ export async function handleCall(
     process.exit(1);
   }
 
+  if (jsonPayload === undefined) await refuseIfItTakesArguments(socketPath, server, tool);
   const response = await sendRequest(
     socketPath,
     'call',

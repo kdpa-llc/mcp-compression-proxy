@@ -110,6 +110,25 @@ describe('mcp-cli search and tool policy', () => {
     expect(call.stdout).toContain('{"late":true}');
   }, 40000);
 
+  it('does not run a tool without the arguments that a slow command before it is to bring', async () => {
+    const pipeline = (script: string) =>
+      new Promise<{ stdout: string; stderr: string }>((resolve) => {
+        const env = { ...testProcessEnv(testHome), MOCK_TOOL_COUNT: '3', NODE: process.execPath, CLI: cliPath };
+        execFile('/bin/sh', ['-c', script], { env, cwd: testHome, timeout: 30000 }, (_error, stdout, stderr) =>
+          resolve({ stdout, stderr })
+        );
+      });
+    const json = `printf %s '{"input":"[7]"}'`;
+    const [unsure, waiting] = await Promise.all([
+      // Writes only once the call has given up, however long that takes.
+      pipeline(`(until [ -e over ]; do sleep 0.1; done; ${json}) | { "$NODE" "$CLI" call multi/tool_001; echo "exit $?"; touch over; }`),
+      pipeline(`(sleep 2; ${json}) | "$NODE" "$CLI" call multi/tool_001 -`),
+    ]);
+    expect(unsure.stdout).toBe('exit 1\n');
+    expect(unsure.stderr).toContain('so it was not called');
+    expect(waiting.stdout.trim()).toBe('[7]');
+  }, 40000);
+
   it('does not hang on an input that is left open, and says that it was empty', async () => {
     const call = await runCli(['call', 'multi/tool_001'], 30000, undefined, () => undefined);
     expect(call.code).toBe(0);

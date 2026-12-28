@@ -3,6 +3,7 @@
 import { spawn } from 'child_process';
 import {
   existsSync,
+  fstatSync,
   readFileSync,
   unlinkSync,
   statSync,
@@ -475,7 +476,9 @@ async function main(): Promise<void> {
         console.error("Usage: mcp-cli call <server>/<tool> '<json_payload>'");
         process.exit(1);
       }
-      const payload = await takeCallPayload(rest[1], process.stdin);
+      // A shell connects commands with a FIFO; Node and most agents start us on a socket.
+      const pipeline = fstatSync(process.stdin.fd).isFIFO();
+      const payload = await takeCallPayload(rest[1], process.stdin, { pipeline });
       await handleCall(socketPath, rest[0], payload, { ...shape, timeout });
       break;
     }

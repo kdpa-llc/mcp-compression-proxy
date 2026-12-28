@@ -50,9 +50,36 @@ describe('readStdinPayload', () => {
     expect(said.mock.calls).toEqual([['Waiting for the rest of the JSON on stdin...']]);
     said.mockRestore();
 
+  });
+
+  it.each([
+    ['text', 'not json'],
+    ['a log line', '[INFO] starting'],
+    ['a list with a mistake', '[1, 2,, 3'],
+    ['keys without quotes', '{path: "x"}'],
+    ['one message after the other', '{"input":"[1]"}\n{"input":"[2]"}'],
+    ['a complete object behind a byte order mark', '\uFEFF{"a":1}'],
+  ])('does not wait on an open pipe for the rest of %s', async (_label, text) => {
     const open = new PassThrough();
-    open.write('not json');
-    await expect(readStdinPayload(open, { quietMs })).resolves.toBe('not json');
+    open.write(`${text}\n`);
+    await expect(readStdinPayload(open, { quietMs })).resolves.toBe(text.replace('\uFEFF', ''));
+  });
+
+  it('waits wherever the JSON was cut', async () => {
+    const said = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const whole = '{"a b": [-1.5e+3, true, null, {}], "\\u00e9\\n": "x \\" y", "z": [ ] }';
+    JSON.parse(whole);
+    await Promise.all(
+      Array.from({ length: whole.length - 1 }, async (_value, index) => {
+        const pipe = new PassThrough();
+        pipe.write(whole.slice(0, index + 1));
+        const read = readStdinPayload(pipe, { quietMs });
+        await pause(quietMs * 5);
+        pipe.end(whole.slice(index + 1));
+        await expect(read).resolves.toBe(whole);
+      })
+    );
+    said.mockRestore();
   });
 
   it('waits for a first part only when told that there will be one', async () => {
@@ -110,6 +137,14 @@ describe('takeCallPayload', () => {
 
     await expect(takeCallPayload(undefined, new PassThrough(), { quietMs })).resolves.toBe('{}');
     expect(said).toHaveBeenCalledWith(expect.stringContaining('calling without arguments'));
+  });
+
+  it('does not take the silence of a command before it in a pipeline for no arguments', async () => {
+    await expect(takeCallPayload(undefined, new PassThrough(), { quietMs, pipeline: true })).resolves.toBeUndefined();
+    const { pipe } = slowPipe();
+    pipe.end();
+    await expect(takeCallPayload(undefined, pipe, { quietMs, pipeline: true })).resolves.toBe('{}');
+    expect(said).not.toHaveBeenCalled();
   });
 
   it('returns the payload, and refuses to call without the one it was promised', async () => {
