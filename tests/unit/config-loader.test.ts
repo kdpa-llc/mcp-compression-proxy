@@ -349,6 +349,79 @@ describe('Config Loader', () => {
       expect(result!.servers[0].enabled).toBeUndefined();
     });
 
+    it('takes the mcpServers object of other clients as it is', async () => {
+      const mcpServers = {
+        files: { type: 'stdio', command: 'npx', args: ['-y', 'server'], name: 'ignored' },
+        docs: { httpUrl: 'https://docs.example/mcp' },
+        off: { command: 'x', disabled: true },
+        on: { command: 'x', disabled: false },
+        both: { command: 'x', disabled: true, enabled: true },
+      };
+      writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers, callTimeout: 5 }));
+      const { loadJSONServers } = await importLoader();
+      const log = jest.fn();
+      const config = loadJSONServers({ log });
+      expect(config).toMatchObject({ callTimeout: 5 });
+      expect(config?.servers[1]).toEqual({ name: 'docs', url: 'https://docs.example/mcp' });
+      expect(config?.servers.map(({ name, enabled }: MCPServerConfig) => [name, enabled])).toEqual([
+        ['files', undefined],
+        ['docs', undefined],
+        ['off', false],
+        ['on', true],
+        ['both', true],
+      ]);
+      expect(log).not.toHaveBeenCalledWith(expect.stringContaining('WARNING'));
+
+      writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers: { files: 'npx' } }));
+      expect(() => loadJSONServers({ log })).toThrow('/mcpServers/0: must be object');
+      writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers: { files: { comand: 'npx' } } }));
+      expect(() => loadJSONServers({ log })).toThrow('"files" with comand, name');
+    });
+
+    it('is not stopped by what other clients leave in such an object', async () => {
+      const mcpServers = {
+        remote: { command: '', url: 'https://docs.example/mcp', args: [], env: {}, autoApprove: true },
+        local: { command: 'x', args: [], headers: {}, url: '' },
+        draft: { disabled: true },
+        blank: { disabled: true, command: '', url: '' },
+        odd: { command: 'x', disabled: 'true' },
+      };
+      writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers }));
+      const { loadJSONServers } = await importLoader();
+      const log = jest.fn();
+      expect(loadJSONServers({ log })?.servers).toEqual([
+        { name: 'remote', url: 'https://docs.example/mcp', autoApprove: true },
+        { name: 'local', command: 'x', args: [] },
+        { name: 'odd', command: 'x', disabled: 'true' },
+      ]);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('"odd" has unrecognized field(s): disabled'));
+
+      // What would be lost still counts as a mistake.
+      const lost = { remote: { url: 'https://docs.example/mcp', env: { TOKEN: 'x' } } };
+      writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers: lost }));
+      expect(() => loadJSONServers({ log })).toThrow('"remote" sets env');
+    });
+
+    it("takes other clients' timeout for what it is: a limit on calls, in seconds or milliseconds", async () => {
+      const servers = async (mcpServers: unknown) => {
+        writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers }));
+        const { loadJSONServers } = await importLoader();
+        return loadJSONServers({ log: jest.fn() })?.servers;
+      };
+      const copied = { ms: { timeout: 30000 }, own: { timeout: 5000, callTimeout: 7 }, seconds: { timeout: 60 }, hour: { timeout: 3600 } };
+      const commands = Object.entries(copied).map(([name, server]) => [name, { command: 'x', ...server }] as const);
+      expect(await servers(Object.fromEntries(commands))).toEqual([
+        { name: 'ms', command: 'x', callTimeout: 30 },
+        { name: 'own', command: 'x', callTimeout: 7 },
+        { name: 'seconds', command: 'x', timeout: 60 },
+        { name: 'hour', command: 'x', callTimeout: 3600 },
+      ]);
+      // The list is our own form: seconds to start.
+      expect(await servers([{ name: 'a', command: 'x', timeout: 1200 }])).toEqual([
+        { name: 'a', command: 'x', timeout: 1200 },
+      ]);
+    });
+
     it('should handle disabled servers', async () => {
       const config = {
         mcpServers: [

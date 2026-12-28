@@ -109,6 +109,56 @@ describe('ToolCatalog', () => {
     ]);
   });
 
+  it('names what a wrong server or tool name may have meant', async () => {
+    const catalog = new ToolCatalog(manager, logger);
+    expect(catalog.describeUnknown('a', 'raed')).toBe("Tool 'raed' not found on server 'a'."); // not listed yet
+    expect(await catalog.find('a', 'delete')).toBeUndefined();
+    expect(catalog.describeUnknown('a', 'delete')).toBe(
+      "Tool 'delete' not found on server 'a'. Did you mean 'delete_all'?"
+    );
+    expect(catalog.describeUnknown('c', 'read')).toBe("Server 'c' is not configured. Configured: a, b.");
+  });
+
+  it('hints at a name only for a tool that is not there', async () => {
+    const catalog = new ToolCatalog(manager, logger);
+    expect(await catalog.nameHint('a', 'read')).toBeUndefined();
+    expect(await catalog.nameHint('a', 'Read_')).toBe("Did you mean 'read'?");
+    expect(await catalog.nameHint('a', 'xyz')).toBeUndefined();
+    listA.mockClear();
+    expect(await catalog.nameHint('a', 'read')).toBeUndefined();
+    expect(listA).not.toHaveBeenCalled(); // a call that fails for its own reasons costs no listing
+
+    listB.mockRejectedValue(new Error('gone'));
+    expect(await catalog.nameHint('b', 'sent')).toBeUndefined();
+  });
+
+  it('does not suggest a tool that has been excluded since it was listed', async () => {
+    const catalog = new ToolCatalog(manager, logger);
+    await catalog.list();
+    manager.setExcludePatterns(['a__delete_all']);
+    expect(await catalog.find('a', 'delete_all')).toBeUndefined();
+    expect(catalog.describeUnknown('a', 'delete_all')).toBe("Tool 'delete_all' not found on server 'a'.");
+    expect(await catalog.nameHint('a', 'delete')).toBeUndefined();
+  });
+
+  it('asks once for a tool it does not know, unless it was listed before', async () => {
+    const catalog = new ToolCatalog(manager, logger);
+    listA.mockClear();
+    expect(await catalog.find('a', 'xyz')).toBeUndefined();
+    expect(listA).toHaveBeenCalledTimes(1);
+    expect(await catalog.find('a', 'xyz')).toBeUndefined();
+    expect(listA).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not hold up an error, or a listing of one server, for a server that does not list', async () => {
+    listA.mockReturnValue(new Promise(() => undefined));
+    const catalog = new ToolCatalog(manager, logger, { waitMs: 1500 });
+    const startedAt = Date.now();
+    expect(await catalog.nameHint('a', 'raed')).toBeUndefined();
+    expect(Date.now() - startedAt).toBeLessThan(1400);
+    await expect(catalog.listServer('a')).rejects.toThrow("Server 'a' is unavailable: it has not answered yet");
+  });
+
   it('lists every backend and keeps title and annotations', async () => {
     const catalog = new ToolCatalog(manager, logger);
     const tools = await catalog.list();
@@ -395,6 +445,56 @@ describe('ToolCatalog with slow, failing and changing backends', () => {
     fakes.a.tools = ['again'];
     jest.advanceTimersByTime(60_000);
     expect(await names()).toEqual(['again']);
+  });
+
+  it('finds a tool it knows without waiting for a server that is slow to list again', async () => {
+    const { catalog, fakes } = setup({ a: {} });
+    await catalog.list();
+    jest.advanceTimersByTime(2000);
+    fakes.a.hold = never();
+    expect((await catalog.find('a', 'a_tool'))?.toolName).toBe('a_tool');
+    expect(fakes.a.listed).toBe(2);
+
+    // One it does not know may be new: that is worth the wait, but not for ever.
+    let missing: unknown = 'waiting';
+    void catalog.find('a', 'new').then((found) => (missing = found));
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(missing).toBe('waiting');
+    await jest.advanceTimersByTimeAsync(10_000);
+    expect(missing).toBeUndefined();
+  });
+
+  it('looks again when the listing under way was asked for before the tool was there', async () => {
+    let answer!: () => void;
+    const { catalog, fakes } = setup({ a: { delayed: true, hold: new Promise((resolve) => (answer = resolve)) } });
+    const listing = catalog.list();
+    await jest.advanceTimersByTimeAsync(0);
+    fakes.a.tools = ['new'];
+    const found = catalog.find('a', 'new');
+    await jest.advanceTimersByTimeAsync(0);
+    fakes.a.hold = undefined;
+    answer();
+    await listing;
+    expect((await found)?.toolName).toBe('new');
+  });
+
+  it('locates the tool that a name means among servers that fit it', async () => {
+    const { catalog } = setup({ a: { tools: ['b/c', 'b/d'] }, 'a/b': { tools: ['d'] }, z: { error: new Error('down') } });
+    expect(await catalog.locate('a/b/c', '/')).toEqual({ server: 'a', tool: 'b/c' });
+    await expect(catalog.locate('a/b/d', '/')).rejects.toThrow("'a/b/d' may mean 'd' of server 'a/b' or 'b/d' of server 'a'");
+    expect(await catalog.locate('a/b/none', '/')).toEqual({ server: 'a/b', tool: 'none' });
+    expect(await catalog.locate('z/any', '/')).toEqual({ server: 'z', tool: 'any' });
+  });
+
+  it('locates a tool while another server that fits its name is down, or slow to list', async () => {
+    const down = setup({ a: { tools: ['b/c'] }, 'a/b': { error: new Error('down') } });
+    expect(await down.catalog.locate('a/b/c', '/')).toEqual({ server: 'a', tool: 'b/c' });
+
+    const slow = setup({ a: { tools: ['b/c'] }, 'a/b': { hold: never() } });
+    let place: unknown;
+    void slow.catalog.locate('a/b/c', '/').then((found) => (place = found));
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(place).toEqual({ server: 'a', tool: 'b/c' });
   });
 
   it('keeps the same array when a backend lists the same tools again', async () => {

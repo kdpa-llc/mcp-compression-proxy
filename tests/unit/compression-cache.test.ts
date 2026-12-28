@@ -430,7 +430,7 @@ describe('CompressionCache', () => {
       it('should load cache from persistence', async () => {
         const mockCache = new Map([
           [
-            'filesystem:read_file',
+            'filesystem\0read_file',
             {
               original: 'Read file original',
               compressed: 'Read file compressed',
@@ -459,6 +459,11 @@ describe('CompressionCache', () => {
       });
     });
 
+    it('gives a tool name with a colon back whole', () => {
+      cache.saveCompressed('server1', 'admin:users:list', 'short', 'long');
+      expect(cache.getCacheEntries()).toMatchObject([{ serverName: 'server1', toolName: 'admin:users:list' }]);
+    });
+
     describe('saveToDisk', () => {
       it('should save cache to persistence', async () => {
         cache.saveCompressed('server1', 'tool1', 'compressed', 'original');
@@ -468,7 +473,7 @@ describe('CompressionCache', () => {
         expect(mockPersistence.save).toHaveBeenCalled();
         const savedMap = (mockPersistence.save as jest.Mock).mock.calls[0][0] as Map<string, { original?: string; compressed: string; compressedAt: string }>;
         expect(savedMap.size).toBe(1);
-        expect(savedMap.get('server1:tool1')).toMatchObject({
+        expect(savedMap.get('server1\0tool1')).toMatchObject({
           compressed: 'compressed',
           original: 'original',
         });
@@ -552,7 +557,7 @@ describe('CompressionCache shared between server names', () => {
   });
 
   it('forgets shared lookups when entries change', async () => {
-    const cache = cacheWith(new Map([['github:search', { original, compressed: 'Loaded.', compressedAt: '2026-01-01' }]]));
+    const cache = cacheWith(new Map([['github\0search', { original, compressed: 'Loaded.', compressedAt: '2026-01-01' }]]));
     await cache.loadFromDisk();
     expect(cache.getCompressedDescription('gh', 'search', original)).toBe('Loaded.');
 

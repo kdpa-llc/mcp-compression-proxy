@@ -122,11 +122,7 @@ export const serverConfigSchema = {
             description: 'Ignored. Kept for compatibility with existing configs.',
           },
           autoApprove: {
-            type: 'array',
-            description: 'Tools to auto-approve',
-            items: {
-              type: 'string',
-            },
+            description: 'Ignored. Kept for compatibility with existing configs.',
           },
         },
         required: ['name'],
@@ -431,7 +427,7 @@ export type ServerConfigJSON = {
     cwd?: string;
     share?: ShareScope;
     type?: string;
-    autoApprove?: string[];
+    autoApprove?: unknown;
   }>;
   shareIgnoreEnv?: string[];
   excludeTools?: string[];

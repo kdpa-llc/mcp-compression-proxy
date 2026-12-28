@@ -1,3 +1,4 @@
+import { splitToolPath } from '../../src/mcp/tool-path.js';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
@@ -67,7 +68,15 @@ function cli(
     }
   );
   const view = {
-    view: { current: async () => undefined, unusableConfig: () => undefined, backends },
+    view: {
+      current: async () => undefined,
+      unusableConfig: () => undefined,
+      backends,
+      catalog: {
+        nameHint: async () => undefined,
+        locate: async (path: string) => splitToolPath(path, []),
+      },
+    },
     usage: { recordSelection() {} },
     threshold: () => options.threshold ?? 10_000,
     model: () => {

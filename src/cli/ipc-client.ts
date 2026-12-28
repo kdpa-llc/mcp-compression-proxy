@@ -1,8 +1,9 @@
 import net from 'net';
 import { randomUUID } from 'crypto';
+import { withOtherClient } from '../config/config-chain.js';
 import type { IPCRequest, IPCResponse, IPCMethod, RequestContext } from '../types/index.js';
 import { stringEnv } from '../daemon/protocol.js';
-import { LineSplitter } from '../utils/line-splitter.js';
+import { LineSplitter, MAX_MESSAGE_BYTES } from '../utils/line-splitter.js';
 
 const DEFAULT_TIMEOUT_MS = 30000;
 
@@ -20,7 +21,7 @@ export const NO_TIMEOUT = 0;
  * of the project the command ran in, with the variables exported in its shell.
  */
 export function currentContext(): RequestContext {
-  return { cwd: process.cwd(), env: stringEnv(process.env) };
+  return { cwd: process.cwd(), env: stringEnv(withOtherClient(process.env)) };
 }
 
 /**
@@ -41,6 +42,11 @@ export async function sendRequest(
     context,
   };
 
+  const line = `${JSON.stringify(request)}\n`;
+  if (Buffer.byteLength(line) > MAX_MESSAGE_BYTES) {
+    throw new Error(`The request is larger than ${MAX_MESSAGE_BYTES / 1024 / 1024} MB`);
+  }
+
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ path: socketPath });
     const splitter = new LineSplitter();
@@ -56,7 +62,7 @@ export async function sendRequest(
           }, timeoutMs);
 
     socket.on('connect', () => {
-      socket.write(JSON.stringify(request) + '\n');
+      socket.write(line);
     });
 
     socket.on('data', (data) => {

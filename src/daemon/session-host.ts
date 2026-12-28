@@ -4,9 +4,10 @@ import { PassThrough, type Duplex } from 'stream';
 import type { BackendPool } from '../mcp/backend-pool.js';
 import type { ModelRegistry } from '../models/model-registry.js';
 import { ClientView } from '../proxy/client-view.js';
-import { ProxySession } from '../proxy/session.js';
+import { LAST_ANSWERS_MS, ProxySession } from '../proxy/session.js';
 import type { ProxyServices } from '../proxy/view.js';
-import { ATTACH_PROTOCOL, type AttachReply, type AttachRequest } from './protocol.js';
+import { MAX_MESSAGE_BYTES } from '../utils/line-splitter.js';
+import { ATTACH_PROTOCOL, INPUT_ENDED, type AttachReply, type AttachRequest } from './protocol.js';
 
 export interface SessionHostOptions {
   /** The daemon's package version; clients of another version are refused. */
@@ -14,6 +15,8 @@ export interface SessionHostOptions {
   pool: BackendPool;
   models: ModelRegistry;
   services: ProxyServices;
+  /** Longest message read from a client. */
+  maxMessageBytes?: number;
   /** Called whenever a session starts or ends, for idle tracking. */
   onActivity?: () => void;
   /**
@@ -119,7 +122,17 @@ export class SessionHost {
     const input = new PassThrough();
     if (rest.length > 0) input.write(rest);
     socket.pipe(input);
-    await session.connect(new StdioServerTransport(input, socket));
+    // A client may close its input right after its last request and still read
+    // the answer; 'close' follows once it has.
+    session.server.fallbackNotificationHandler = async ({ method }) => {
+      if (method !== INPUT_ENDED) return;
+      await session.answered(LAST_ANSWERS_MS);
+      socket.end();
+    };
+    // The transport gives up on input it cannot read, such as a message too long.
+    session.server.onclose = () => void this.detach(id);
+    const maxBufferSize = this.options.maxMessageBytes ?? MAX_MESSAGE_BYTES;
+    await session.connect(new StdioServerTransport(input, socket, { maxBufferSize }));
     socket.resume();
   }
 

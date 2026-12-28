@@ -185,6 +185,54 @@ function validateConfig(config: unknown, log: Log): ServerConfigJSON {
   return validated;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Nobody waits this many seconds for a server to start, so it limits calls. */
+const LEAST_CALL_LIMIT = 1000;
+/** Clients that count such a limit in seconds allow an hour; the others mean milliseconds. */
+const MOST_SECONDS = 3600;
+
+function withoutEmpty(entry: Record<string, unknown>, fields: string[]): Record<string, unknown> {
+  const isEmpty = (value: unknown) =>
+    value === '' || (typeof value === 'object' && value !== null && Object.keys(value).length === 0);
+  return Object.fromEntries(
+    Object.entries(entry).filter(([field, value]) => !fields.includes(field) || !isEmpty(value))
+  );
+}
+
+/**
+ * Other MCP clients write `mcpServers` as an object, with each server under
+ * its name. Some of them turn one off with `disabled`, call the address
+ * `httpUrl`, fill in fields that do not apply, or give calls a `timeout`, in
+ * seconds or milliseconds. Such a file can be used as it is.
+ */
+function withServerList(config: unknown): unknown {
+  if (!isRecord(config) || !isRecord(config.mcpServers)) return config;
+  const mcpServers = Object.entries(config.mcpServers).flatMap(([name, server]) => {
+    if (!isRecord(server)) return [server];
+    const { disabled, httpUrl, timeout, ...others } = server;
+    const rest = withoutEmpty(httpUrl === undefined ? others : { ...others, url: httpUrl }, ['command', 'url']);
+    // Turned off before it was complete; it must not stop the others.
+    if (disabled === true && rest.command === undefined && rest.url === undefined) return [];
+    const limit =
+      typeof timeout === 'number' && timeout >= LEAST_CALL_LIMIT
+        ? { callTimeout: timeout > MOST_SECONDS ? timeout / 1000 : timeout }
+        : timeout !== undefined && { timeout };
+    return [
+      {
+        // Anything else is left for the warning about fields that do nothing.
+        ...(typeof disabled === 'boolean' ? { enabled: !disabled } : disabled !== undefined && { disabled }),
+        ...limit,
+        ...withoutEmpty(rest, rest.url === undefined ? ['headers'] : ['args', 'env']),
+        name,
+      },
+    ];
+  });
+  return { ...config, mcpServers };
+}
+
 /**
  * Load and parse JSON config from a file
  */
@@ -196,7 +244,7 @@ function loadJSONConfig(filePath: string, env: NodeJS.ProcessEnv, log: Log): Ser
   let content = '';
   try {
     content = readFileSync(filePath, 'utf-8');
-    const parsed = JSON.parse(content);
+    const parsed = withServerList(JSON.parse(content));
     const validated = validateConfig(parsed, log);
 
     // Expand environment variables
@@ -263,11 +311,11 @@ function isSameConfigFile(firstPath: string, secondPath: string): boolean {
 }
 
 /**
- * Get config file paths
+ * The files a configuration is read from, whether or not they exist.
  * User-level: context.configPath, MCP_PROXY_CONFIG, or ~/.mcp-compression-proxy/servers.json
  * Project-level: ./servers.json
  */
-function getConfigPaths(context: ConfigContext): { user: string; project: string } {
+export function configFiles(context: ConfigContext): { user: string; project: string } {
   return {
     user: resolveUserConfigPath(context),
     project: join(context.cwd ?? process.cwd(), 'servers.json'),
@@ -341,7 +389,7 @@ export type ConfigResult = {
  * 3. Aggregate exclude and noCompress patterns from both configs
  */
 export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
-  const paths = getConfigPaths(context);
+  const paths = configFiles(context);
   const env = context.env ?? process.env;
   const log: Log = context.log ?? ((line) => console.error(line));
   let aggregatedServers: ConfiguredServer[] = [];
@@ -592,7 +640,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
  * Missing files are part of the fingerprint so creating one invalidates too.
  */
 function configSignature(context: ConfigContext): string {
-  const paths = getConfigPaths(context);
+  const paths = configFiles(context);
 
   return [paths.user, paths.project]
     .map((path) => {

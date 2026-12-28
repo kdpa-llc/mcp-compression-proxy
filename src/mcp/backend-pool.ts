@@ -3,7 +3,9 @@ import { homedir } from 'os';
 import { resolve } from 'path';
 import { DEFAULT_INHERITED_ENV_VARS } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { Logger } from 'pino';
+import { CONFIG_CHAIN_ENV, extendedConfigChain, proxiesDirectlyAbove } from '../config/config-chain.js';
 import { matchesIgnorePattern, type ConfigResult } from '../config/loader.js';
+import { unknownServer } from '../search/nearest.js';
 import type { MCPServerConfig, ServerStatus } from '../types/index.js';
 import { stableJson } from '../utils/stable-json.js';
 import type { BackendAccess } from './backend-access.js';
@@ -37,6 +39,7 @@ export const VOLATILE_ENV = [
   'SECURITYSESSIONID',
   'SSH_TTY',
   '*_SESSION_ID',
+  CONFIG_CHAIN_ENV,
 ];
 
 /** Who is asking for backends: one client of the proxy. */
@@ -112,7 +115,12 @@ export function backendSpec(
         : share === 'global'
           ? (client.env.HOME ?? homedir())
           : client.cwd;
-    run = { ...resolved, env, inheritEnv: false, cwd };
+    run = {
+      ...resolved,
+      env: { ...env, [CONFIG_CHAIN_ENV]: extendedConfigChain({ cwd: client.cwd, env: client.env }) },
+      inheritEnv: false,
+      cwd,
+    };
     const ignore = [...VOLATILE_ENV, ...(config.shareIgnoreEnv ?? [])];
     identityEnv = Object.fromEntries(
       Object.entries(env).filter(([name]) => !matchesIgnorePattern(name, ignore))
@@ -130,6 +138,9 @@ export function backendSpec(
     hardMaxConnectionAgeSeconds: run.hardMaxConnectionAgeSeconds,
     authErrorPatterns: run.authErrorPatterns,
     authRetryTools: run.authRetryTools,
+    // A proxy among these servers refuses to run below itself, so what runs
+    // for a proxy is not what an ordinary client needs.
+    below: remote ? undefined : proxiesDirectlyAbove(client.env),
     scope: share === 'session' ? client.id : share === 'project' ? client.cwd : undefined,
   });
   const id = createHash('sha256').update(identity).digest('hex').slice(0, 12);
@@ -418,7 +429,7 @@ export class PooledBackends implements BackendAccess {
   ): Promise<T> {
     const slot = this.slot(serverName);
     if (!slot) {
-      return Promise.reject(new Error(`Server '${serverName}' is not configured`));
+      return Promise.reject(new Error(unknownServer(serverName, this.getConfiguredServerNames())));
     }
     return this.pool.manager.withClient(slot, operation);
   }

@@ -51,7 +51,7 @@ missing build fails them with `MODULE_NOT_FOUND`.
 
 | Location | Covers |
 |---|---|
-| `tests/unit/` | modules in isolation, 54 suites |
+| `tests/unit/` | modules in isolation, 61 suites |
 | `tests/integration/` | spawns the built binaries over stdio |
 | `tests/e2e/` | full workflows against mocked clients |
 | `tests/e2e-real/` | real Ollama, and real Needle when `NEEDLE_PYTHON` is set; excluded from the default run |
@@ -146,8 +146,17 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   hashes command, args, cwd, environment (less `VOLATILE_ENV`), URL, headers
   and lifecycle settings; anything that changes a backend's behaviour must be
   in that hash, or two clients will share a backend they should not.
-- **Tool names split on the first `__` only.** Backend tools may contain `__`
-  in their own names.
+- **A proxy must not start itself.** `servers.json` may list the proxy, and each
+  one would start the next. Spawned servers are told which files configured the
+  proxies above them, and where another program such as an agent came in between
+  (`src/config/config-chain.ts`). `refuseOwnProxy` turns away a proxy whose files
+  were all read directly above, and anyone once it keeps repeating, before any
+  server starts. Test it only through `tests/__mocks__/nested-proxy.js`, which
+  stops after three.
+- **A server's name may hold the separator.** Other clients' files have names like
+  `github.com/owner/name` and `my__server`, and tools may contain `__` and `/`
+  too. Read `<server>/<tool>` and `<server>__<tool>` with `ToolCatalog.locate`,
+  which knows the servers, not with `split`; compressions are kept by `cacheKey`.
 - **Every backend call goes through `callToolWithAuthRecovery`.** It refuses
   `excludeTools` matches; a call path that bypasses it would let a hidden
   tool run again. List tools through `ToolCatalog`, which follows
@@ -176,6 +185,17 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
 - **A client gives us four seconds to stop.** The SDK's closes our input, sends
   SIGTERM after two seconds and SIGKILL after four; a backend still running
   then is left behind. `MCPClientManager.hurry` skips the usual grace period.
+- **A client may close its input right after its last request** and still read the
+  answers (`mcp-compression-proxy < requests`). End a session through
+  `ProxySession.answered`, and exit through `flushedWithin`, or a slow reader gets
+  half an answer. A connector tells the daemon with `INPUT_ENDED` and keeps its
+  socket open: a socket that closes means the client is gone, and cancels.
+- **Never run a call whose arguments may be missing.** A quiet pipe is not an empty
+  one: see `takeCallPayload`.
+- **The SDK's stdio transports stop at 10 MB unless told otherwise**, and close
+  without a word. Pass `MAX_MESSAGE_BYTES`, and mind their `onclose`.
+- **Clamp every configured time to `LONGEST_TIMEOUT_MS`.** `setTimeout` fires at
+  once for anything longer.
 - **Decode sockets with `LineSplitter`, not `chunk.toString()`.** A character
   cut by a chunk boundary turns into U+FFFD.
 - **`skills/mcp-cli/` is shipped and user-facing.** It must match the real

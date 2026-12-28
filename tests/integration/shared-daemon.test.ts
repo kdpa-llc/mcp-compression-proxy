@@ -13,6 +13,7 @@ import { join } from 'path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { pipeRequests } from '../helpers/pipe-requests.js';
 
 const repoRoot = process.cwd();
 const proxyPath = join(repoRoot, 'dist/index.js');
@@ -104,6 +105,13 @@ describe('proxy in backendMode "daemon"', () => {
     }
     expect(status).toContain('1 MCP session(s) attached');
     expect(await pidOf(clients[0])).toMatch(/^\d+$/);
+  }, 60_000);
+
+  it('answers a script that closes its side at once, all it has asked', async () => {
+    const call = (input: string) => ({ method: 'tools/call', params: { name: 'mock__tool_000', arguments: { input } } });
+    const answers = await pipeRequests(env, home, [call('@wait:300'), call('["done"]')]);
+    expect(answers.map(({ id }) => id).sort()).toEqual([0, 1, 2]);
+    expect(JSON.stringify(answers)).toContain('tool_000 executed successfully');
   }, 60_000);
 });
 

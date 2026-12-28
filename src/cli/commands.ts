@@ -1,7 +1,9 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'fs';
 import { dirname, join, relative } from 'path';
 import { NO_TIMEOUT, sendRequest, isDaemonRunning } from './ipc-client.js';
-import { loadJSONServers } from '../config/loader.js';
+import { existingConfigFiles } from '../config/config-chain.js';
+import { configFiles, loadJSONServers, type ConfigResult } from '../config/loader.js';
+import { didYouMean } from '../search/nearest.js';
 import type { UnavailableServer } from '../mcp/tool-catalog.js';
 import type { ServerStatus, ToolEntry, ToolInfoResult } from '../types/index.js';
 import type { SearchQuality } from '../search/usage-log.js';
@@ -11,8 +13,6 @@ import type { SearchQuality } from '../search/usage-log.js';
  *   server/tool_name        Short description
  */
 function formatToolList(tools: ToolEntry[]): string {
-  if (tools.length === 0) return 'No tools found.';
-
   // Calculate column width for alignment
   const names = tools.map((t) => `${t.server}/${t.tool}`);
   const maxLen = Math.min(Math.max(...names.map((n) => n.length)), 40);
@@ -91,11 +91,38 @@ export function mayStartDaemon(): boolean {
   }
 }
 
+/** What the parser found, and the usual reason: a shell that took the quotes away. */
+function jsonMistake(error: unknown): string {
+  return `${(error as SyntaxError).message}. Put the JSON in single quotes, or send it on stdin.`;
+}
+
+function count(number: number, what: string): string {
+  return `${number} ${what}${number === 1 ? '' : 's'}`;
+}
+
+/** Said instead of "nothing found" to someone who has yet to add a server. */
+const NO_SERVERS = 'No MCP servers are configured here. `mcp-cli doctor` says where to add one.';
+
+/** What is wrong with a command the help does not name; undefined for one it does. */
+export function unknownCommand(command: string, usage: string): string | undefined {
+  const commands = new Set([...usage.matchAll(/^ *mcp-cli ([a-z-]+)/gm)].map(([, name]) => name));
+  if (commands.has(command)) return undefined;
+  return `Unknown command: ${command}.${didYouMean(command, [...commands])} \`mcp-cli help\` lists them all.`;
+}
+
+/** The lines of the help about one command; undefined when it names no such command. */
+export function commandHelp(command: string | undefined, usage: string): string | undefined {
+  if (!command) return undefined;
+  const entries = usage.split(/\n(?= *mcp-cli )|\n\n/);
+  const about = entries.filter((entry) => /^ *mcp-cli ([a-z-]+)/.exec(entry)?.[1] === command);
+  return about.length > 0 ? ['Usage:', ...about].join('\n') : undefined;
+}
+
 /**
- * mcp-cli tools — list all available tools with compressed descriptions
+ * mcp-cli tools [server] — list the tools of all servers, or of one, with compressed descriptions
  */
-export async function handleTools(socketPath: string): Promise<void> {
-  const response = await sendRequest(socketPath, 'tools');
+export async function handleTools(socketPath: string, server?: string): Promise<void> {
+  const response = await sendRequest(socketPath, 'tools', server === undefined ? undefined : { server });
 
   if (response.error) {
     console.error(`Error: ${response.error.message}`);
@@ -104,15 +131,21 @@ export async function handleTools(socketPath: string): Promise<void> {
 
   const result = response.result as {
     tools: ToolEntry[];
-    count: number;
+    servers?: number;
     unavailable?: UnavailableServer[];
   };
   warnUnavailable(result.unavailable);
-  console.log(formatToolList(result.tools));
+  // A daemon started by an earlier version lists all of them regardless.
+  const tools = result.tools.filter((tool) => server === undefined || tool.server === server);
+  if (tools.length === 0) {
+    console.log(result.servers === 0 ? NO_SERVERS : 'No tools found.');
+    return;
+  }
+  console.log(formatToolList(tools));
 
   // Summary line
-  const serverCount = new Set(result.tools.map((t) => t.server)).size;
-  console.log(`\n(${result.count} tools across ${serverCount} servers)`);
+  const serverCount = new Set(tools.map((t) => t.server)).size;
+  console.log(`\n(${count(tools.length, 'tool')} from ${count(serverCount, 'server')})`);
 }
 
 /**
@@ -143,12 +176,13 @@ export async function handleSearch(
     count: number;
     total?: number;
     signals?: string[];
+    servers?: number;
     unavailable?: UnavailableServer[];
   };
   warnUnavailable(result.unavailable);
 
   if (result.count === 0) {
-    console.log(`No tools matching "${query}".`);
+    console.log(result.servers === 0 ? NO_SERVERS : `No tools matching "${query}".`);
     return;
   }
 
@@ -194,14 +228,12 @@ export async function handleSearchQuality(socketPath: string): Promise<void> {
 }
 
 /**
- * mcp-cli info <server>/<tool> — get full schema for a single tool
+ * mcp-cli info <server>/<tool> — get full schema for a single tool. With only
+ * a server, list its tools: that is what names the one to ask about.
  */
 export async function handleInfo(socketPath: string, serverTool: string): Promise<void> {
   const slashIndex = serverTool.indexOf('/');
-  if (slashIndex === -1) {
-    console.error('Usage: mcp-cli info <server>/<tool>');
-    process.exit(1);
-  }
+  if (slashIndex === -1) return handleTools(socketPath, serverTool);
 
   const server = serverTool.slice(0, slashIndex);
   const tool = serverTool.slice(slashIndex + 1);
@@ -254,13 +286,28 @@ function shapeParams(shape: ShapeOptions): Record<string, unknown> {
   return params;
 }
 
+/** Run without its arguments, a tool might do more than it was asked to. */
+async function refuseIfItTakesArguments(socketPath: string, server: string, tool: string): Promise<void> {
+  const { error, result } = await sendRequest(socketPath, 'info', { server, tool });
+  const { properties = {} } = (result as { inputSchema?: { properties?: object } } | undefined)?.inputSchema ?? {};
+  if (!error && Object.keys(properties).length === 0) return;
+  console.error(
+    error
+      ? `Error: ${error.message}`
+      : `Error: ${server}/${tool} takes arguments, and none have arrived on stdin yet, so it was not called. ` +
+          "Pass - to wait for them, or '{}' to call it without any."
+  );
+  process.exit(1);
+}
+
 /**
  * mcp-cli call <server>/<tool> '<json>' — execute a tool
  */
 export async function handleCall(
   socketPath: string,
   serverTool: string,
-  jsonPayload: string,
+  /** Undefined when the arguments, if there are any, have not arrived. */
+  jsonPayload: string | undefined,
   options: ShapeOptions & { timeout?: number } = {}
 ): Promise<void> {
   const slashIndex = serverTool.indexOf('/');
@@ -280,8 +327,8 @@ export async function handleCall(
   if (jsonPayload) {
     try {
       args = JSON.parse(jsonPayload);
-    } catch {
-      console.error('Error: Invalid JSON payload');
+    } catch (error) {
+      console.error(`Error: Invalid JSON payload. ${jsonMistake(error)}`);
       process.exit(1);
     }
   }
@@ -291,6 +338,7 @@ export async function handleCall(
     process.exit(1);
   }
 
+  if (jsonPayload === undefined) await refuseIfItTakesArguments(socketPath, server, tool);
   const response = await sendRequest(
     socketPath,
     'call',
@@ -529,8 +577,8 @@ export async function handleScript(
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonPayload);
-  } catch {
-    console.error('Error: Invalid JSON script');
+  } catch (error) {
+    console.error(`Error: Invalid JSON script. ${jsonMistake(error)}`);
     process.exit(1);
   }
 
@@ -584,6 +632,10 @@ export function tailLines(content: string, count: number): string {
   return lines.slice(Math.max(0, lines.length - count)).join('\n');
 }
 
+const EXAMPLE_CONFIG = JSON.stringify({
+  mcpServers: { files: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '/tmp'] } },
+});
+
 /**
  * mcp-cli doctor — validate config and report live backend health
  */
@@ -595,34 +647,48 @@ export async function handleDoctor(socketPath: string): Promise<void> {
   // Uncached on purpose: a doctor reports what is on disk right now.
   // A schema error throws, and an unformatted stack trace here would bury the
   // one thing the user came for.
-  let configuredServers: string[] = [];
+  let config: ConfigResult;
+  const warnings: string[] = [];
   try {
-    const config = loadJSONServers();
-
-    if (!config) {
-      console.log('  ! No servers.json found (user or project level)');
-      console.log('    The proxy will start with management tools only.');
-      healthy = false;
-    } else {
-      configuredServers = config.servers.map((server) => server.name);
-      const disabled = config.servers.filter((server) => server.enabled === false).length;
-
-      console.log(
-        `  ✓ Loaded ${config.servers.length} server(s)${disabled ? `, ${disabled} disabled` : ''}`
-      );
-      if (config.excludePatterns.length > 0) {
-        console.log(`    excludeTools: ${config.excludePatterns.join(', ')}`);
-      }
-      if (config.noCompressPatterns.length > 0) {
-        console.log(`    noCompressTools: ${config.noCompressPatterns.join(', ')}`);
-      }
-    }
+    config = loadJSONServers({
+      log: (line) => {
+        const [, warning] = line.split('WARNING: ');
+        if (warning) warnings.push(warning);
+      },
+    });
   } catch (error) {
     console.log('  ✗ Invalid configuration');
     for (const line of String(error instanceof Error ? error.message : error).split('\n')) {
       console.log(`    ${line}`);
     }
     console.log('\nFix the configuration before checking backend health.');
+    process.exit(1);
+  }
+
+  if (!config) {
+    const { user, project } = configFiles({});
+    console.log('  ✗ No servers.json found. Create one of these:');
+    console.log(`      ${user}  (used everywhere)`);
+    console.log(`      ${project}  (used in this directory)`);
+    console.log('    It takes the "mcpServers" of other MCP clients as they are, for example:');
+    console.log(`      ${EXAMPLE_CONFIG}`);
+    process.exit(1);
+  }
+
+  const configuredServers = config.servers.filter((server) => server.enabled !== false).map((server) => server.name);
+  const disabled = config.servers.length - configuredServers.length;
+  console.log(`  ✓ Loaded ${config.servers.length} server(s)${disabled ? `, ${disabled} disabled` : ''}`);
+  for (const file of existingConfigFiles({})) console.log(`    from ${file}`);
+  if (config.excludePatterns.length > 0) {
+    console.log(`    excludeTools: ${config.excludePatterns.join(', ')}`);
+  }
+  if (config.noCompressPatterns.length > 0) {
+    console.log(`    noCompressTools: ${config.noCompressPatterns.join(', ')}`);
+  }
+  for (const warning of warnings) console.log(`  ! ${warning}`);
+  if (configuredServers.length === 0) {
+    console.log(`  ✗ ${disabled ? 'All servers are disabled.' : 'No servers in it yet. Add one under "mcpServers", for example:'}`);
+    if (!disabled) console.log(`      ${EXAMPLE_CONFIG}`);
     process.exit(1);
   }
 

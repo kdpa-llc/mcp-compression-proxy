@@ -1,6 +1,6 @@
 import net from 'net';
 import type { Readable, Writable } from 'stream';
-import { ATTACH_PROTOCOL, readLine, type AttachReply, type AttachRequest } from './protocol.js';
+import { ATTACH_PROTOCOL, INPUT_ENDED, readLine, type AttachReply, type AttachRequest } from './protocol.js';
 
 export type BridgeResult =
   | {
@@ -27,6 +27,19 @@ export interface BridgeOptions {
   output: Writable;
   /** How long to wait for the daemon to connect this client's backends and reply. */
   timeoutMs?: number;
+}
+
+/** Pass on what the client writes, and that it has finished without hanging up. */
+function relayInput(input: Readable, socket: Writable): void {
+  let last = 0x0a;
+  input.on('data', (chunk: Buffer) => {
+    last = chunk[chunk.length - 1];
+  });
+  input.once('end', () => {
+    const ended = JSON.stringify({ jsonrpc: '2.0', method: INPUT_ENDED });
+    socket.write(`${last === 0x0a ? '' : '\n'}${ended}\n`);
+  });
+  input.pipe(socket, { end: false });
 }
 
 /**
@@ -78,7 +91,7 @@ export function attachToDaemon(options: BridgeOptions): Promise<BridgeResult> {
           const closed = new Promise<void>((done) => socket.once('close', () => done()));
           if (rest.length > 0) options.output.write(rest);
           socket.pipe(options.output, { end: false });
-          options.input.pipe(socket);
+          relayInput(options.input, socket);
           socket.resume();
           resolve({ attached: true, session: reply.session, closed });
         },

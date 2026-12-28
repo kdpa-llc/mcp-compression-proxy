@@ -2,6 +2,7 @@ import { spawn, type ChildProcess, type SpawnOptions } from 'child_process';
 import { createInterface } from 'readline';
 import type { Logger } from 'pino';
 import type { ModelConfig } from '../config/schema.js';
+import { LONGEST_TIMEOUT_MS } from '../utils/settled-within.js';
 import type {
   ModelBackend,
   ModelCall,
@@ -80,11 +81,11 @@ export class NeedleBridge implements ModelBackend {
   ) {}
 
   private get timeoutMs(): number {
-    return (this.config.timeout ?? DEFAULT_MODEL_TIMEOUT_SECONDS) * 1000;
+    return Math.min((this.config.timeout ?? DEFAULT_MODEL_TIMEOUT_SECONDS) * 1000, LONGEST_TIMEOUT_MS);
   }
 
   private get idleTimeoutMs(): number {
-    return (this.config.idleTimeout ?? DEFAULT_MODEL_IDLE_TIMEOUT_SECONDS) * 1000;
+    return Math.min((this.config.idleTimeout ?? DEFAULT_MODEL_IDLE_TIMEOUT_SECONDS) * 1000, LONGEST_TIMEOUT_MS);
   }
 
   /** Why the model is unavailable, while a recent start failure is remembered. */

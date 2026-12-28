@@ -87,18 +87,31 @@ describe('backendSpec', () => {
   });
 
   it("takes safe defaults from the client, not the process, when nothing is inherited", () => {
+    // Set for every server, whatever it inherits: a proxy tells by it that it started itself.
+    const MCP_PROXY_CONFIG_CHAIN = expect.any(String);
     const { config } = backendSpec(
       { ...git, inheritEnv: false, env: { MODE: 'x' } },
       configOf([]),
       client({ env: { ...env, TERM: 'xterm', HOME: '() { :; }' } })
     );
-    expect(config.env).toEqual({ PATH: '/usr/bin', TERM: 'xterm', MODE: 'x' });
+    expect(config.env).toEqual({ PATH: '/usr/bin', TERM: 'xterm', MODE: 'x', MCP_PROXY_CONFIG_CHAIN });
 
     const listed = backendSpec({ ...git, inheritEnv: ['TOKEN'] }, configOf([]), client());
-    expect(listed.config.env).toEqual({ TOKEN: 'abc' });
+    expect(listed.config.env).toEqual({ TOKEN: 'abc', MCP_PROXY_CONFIG_CHAIN });
 
     const bare = backendSpec({ ...git, inheritEnv: false }, configOf([]), client());
-    expect(bare.config.env).toEqual({ PATH: '/usr/bin', HOME: '/home/me' });
+    expect(bare.config.env).toEqual({ PATH: '/usr/bin', HOME: '/home/me', MCP_PROXY_CONFIG_CHAIN });
+  });
+
+  it('shares a server between a client and one that runs under a proxy itself', () => {
+    const below = (MCP_PROXY_CONFIG_CHAIN: string) =>
+      backendSpec(git, configOf([]), client({ env: { ...env, MCP_PROXY_CONFIG_CHAIN } }));
+    const { id } = backendSpec(git, configOf([]), client());
+    const agent = below('0123456789abcdef,-');
+    expect(agent.id).toBe(id);
+    expect(agent.config.env?.MCP_PROXY_CONFIG_CHAIN).toMatch(/^0123456789abcdef,-(,|$)/);
+    // For a proxy, the same server may refuse to run.
+    expect(below('0123456789abcdef').id).not.toBe(id);
   });
 
   it('shares a remote server by URL and headers, wherever its clients run', () => {
@@ -241,7 +254,7 @@ describe('BackendPool', () => {
     expect(slot).toMatch(/^git#/);
     expect(manager.install.mock.calls[0][0][0].args).toEqual(['--later-wins']);
     expect(await one.withClient('git', async (context) => (context.client as unknown as { name: string }).name)).toBe(slot);
-    await expect(one.withClient('nope', async () => 1)).rejects.toThrow("Server 'nope' is not configured");
+    await expect(one.withClient('nope', async () => 1)).rejects.toThrow("Server 'nope' is not configured. Configured: git.");
     expect(one.isToolExcluded('git', 'push')).toBe(true);
     expect(one.getExcludePatterns()).toEqual(['git__push']);
     expect(one.getAuthRecoveryPolicy('git').authErrorPatterns).toEqual([slot]);

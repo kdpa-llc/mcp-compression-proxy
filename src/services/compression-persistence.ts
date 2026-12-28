@@ -22,6 +22,18 @@ interface PersistedCompressionCache {
   }>;
 }
 
+/** The key of a cached entry. Names may hold colons and slashes, but not this. */
+const SEPARATOR = '\0';
+
+export function cacheKey(serverName: string, toolName: string): string {
+  return `${serverName}${SEPARATOR}${toolName}`;
+}
+
+export function splitCacheKey(key: string): { serverName: string; toolName: string } {
+  const [serverName, toolName] = key.split(SEPARATOR);
+  return { serverName, toolName };
+}
+
 /**
  * Service for persisting compressed tool descriptions to disk
  */
@@ -60,9 +72,19 @@ export class CompressionPersistence {
         return cache;
       }
 
+      // Releases up to 1.4 cut names at a colon when saving, so several tools
+      // were filed under one name. Whose text is whose is lost: make them anew.
+      const seen = new Set<string>();
+      const mixedUp = new Set<string>();
+      for (const { serverName, toolName } of persisted.compressions) {
+        const key = cacheKey(serverName, toolName);
+        (seen.has(key) ? mixedUp : seen).add(key);
+      }
+
       // Load compressions into map
       for (const comp of persisted.compressions) {
-        const key = `${comp.serverName}:${comp.toolName}`;
+        const key = cacheKey(comp.serverName, comp.toolName);
+        if (mixedUp.has(key)) continue;
         cache.set(key, {
           original: comp.originalDescription,
           compressed: comp.compressedDescription,
@@ -73,7 +95,7 @@ export class CompressionPersistence {
       }
 
       this.logger.info(
-        { count: cache.size, file: this.cacheFile },
+        { count: cache.size, mixedUp: mixedUp.size, file: this.cacheFile },
         'Loaded compression cache from disk'
       );
     } catch (error) {
@@ -97,10 +119,8 @@ export class CompressionPersistence {
 
       // Convert cache map to persisted format
       const compressions = Array.from(cache.entries()).map(([key, value]) => {
-        const [serverName, toolName] = key.split(':');
         return {
-          serverName,
-          toolName,
+          ...splitCacheKey(key),
           originalDescription: value.original,
           compressedDescription: value.compressed,
           compressedAt: value.compressedAt,

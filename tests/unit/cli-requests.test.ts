@@ -9,6 +9,9 @@ import { daemonFixture, MOCK_SERVER } from '../helpers/daemon-fixture.js';
 
 type Fixture = ReturnType<typeof daemonFixture>;
 
+const ORIGINAL_000 =
+  'Original verbose description for tool_000, long enough that compressing it would visibly change the character count reported by the coverage numbers.';
+
 describe('CliRequests', () => {
   let fixture: Fixture | undefined;
   let views: CliViews | undefined;
@@ -68,7 +71,15 @@ describe('CliRequests', () => {
     const info = (await ask('info', { server: 'mock', tool: 'tool_001' })).result;
     expect(info).toMatchObject({ name: 'tool_001', title: 'Tool One', annotations: { readOnlyHint: true } });
     expect(info).not.toHaveProperty('outputSchema');
-    expect((await ask('info', { server: 'mock', tool: 'nope' })).error?.message).toContain('not found');
+    expect((await ask('info', { server: 'mock', tool: 'nope' })).error?.message).toBe(
+      "Tool 'nope' not found on server 'mock'."
+    );
+    expect((await ask('info', { server: 'mok', tool: 'tool_001' })).error?.message).toContain("Did you mean 'mock'?");
+    const wrong = (await ask('call', { server: 'mock', tool: 'tool001' })).result as { output: string; isError: boolean };
+    expect(wrong.isError).toBe(true);
+    expect((await ask('payload-read', { id: /ID: (\w+)/.exec(wrong.output)?.[1], all: true })).result).toMatchObject({
+      content: expect.stringMatching(/\nDid you mean 'tool_001'/),
+    });
 
     const called = (await ask('call', { server: 'mock', tool: 'tool_000', arguments: { input: 'a long input value' } }))
       .result as { output: string; payload?: { id: string } };
@@ -79,6 +90,16 @@ describe('CliRequests', () => {
       matches: unknown[];
     };
     expect(matches.matches.length).toBe(1);
+  }, 20000);
+
+  it('lists one server without waiting for the others, and says how many there are', async () => {
+    const mock = { name: 'mock', command: process.execPath, args: [MOCK_SERVER], env: { MOCK_TOOL_COUNT: '3' } };
+    const { ask } = setup({ mcpServers: [mock, { name: 'broken', command: '/nowhere/at-all' }] });
+    const one = (await ask('tools', { server: 'mock' })).result;
+    expect(one).toMatchObject({ count: 3, servers: 2 });
+    expect(one).not.toHaveProperty('unavailable');
+    expect((await ask('tools', { server: 'moc' })).error?.message).toContain("Did you mean 'mock'?");
+    expect((await ask('search', { query: 'nothing alike' })).result).toMatchObject({ count: 0, servers: 2 });
   }, 20000);
 
   it.each([
@@ -176,6 +197,70 @@ describe('CliRequests', () => {
 
     const ran = (await ask('suggest', { request: 'run tool 001', run: true })).result as { ran: { output: string } };
     expect(ran.ran.output).toBe('tool_001 executed successfully');
+  }, 20000);
+
+  it('finds the tools of a server that has a slash in its name', async () => {
+    const name = 'github.com/up/docs';
+    const { ask, fixture } = setup({
+      mcpServers: { [name]: { command: process.execPath, args: [MOCK_SERVER], env: { MOCK_TOOL_COUNT: '2' } } },
+    });
+    // As mcp-cli splits it, not knowing the servers.
+    const split = (tool: string) => ({ server: 'github.com', tool: `up/docs${tool}` });
+    expect((await ask('info', split('/tool_001'))).result).toMatchObject({ server: name, name: 'tool_001' });
+    expect((await ask('call', { ...split('/tool_001'), arguments: {} })).result).toMatchObject({
+      output: 'tool_001 executed successfully',
+    });
+    expect((await ask('info', split(''))).error?.message).toBe(
+      `'${name}' is a server. \`mcp-cli tools ${name}\` lists its tools.`
+    );
+
+    const proposals = [{ tool: `${name}/tool_000`, description: 'Run tool zero; it only reports success.' }];
+    expect((await ask('describe', { action: 'apply', proposals })).result).toMatchObject({
+      applied: [`${name}/tool_000`],
+    });
+    expect((await ask('describe', { action: 'revert', tool: `${name}/tool_000` })).result).toEqual({
+      reverted: [`${name}/tool_000`],
+    });
+
+    fixture.compressionCache.saveCompressed(name, 'tool_000', 'Tool 001 thing.', ORIGINAL_000);
+    const audit = (await ask('audit', { requeue: true })).result as { requeued: number; confusable: unknown[] };
+    expect(audit.confusable).toHaveLength(1);
+    expect(audit.requeued).toBe(1);
+  }, 20000);
+
+  it('tells the tools of servers apart whose names begin alike', async () => {
+    const tools = (...names: string[]) => ({
+      command: process.execPath,
+      args: [MOCK_SERVER],
+      env: { MOCK_TOOL_COUNT: String(names.length), MOCK_TOOL_NAMES: names.join(',') },
+    });
+    const { ask } = setup({ mcpServers: { a: tools('b/only', 'b/both'), 'a/b': tools('both', 'here') } });
+    const call = (tool: string) => ask('call', { server: 'a', tool, arguments: {} });
+    expect((await call('b/only')).result).toMatchObject({ output: 'b/only executed successfully' });
+    expect((await call('b/here')).result).toMatchObject({ output: 'here executed successfully' });
+    expect((await call('b/both')).error?.message).toBe(
+      "'a/b/both' may mean 'both' of server 'a/b' or 'b/both' of server 'a'. Rename one of the servers in servers.json."
+    );
+    // Neither has it: the more specific name is the likelier one.
+    expect((await ask('info', { server: 'a', tool: 'b/none' })).error?.message).toContain("not found on server 'a/b'");
+  }, 20000);
+
+  it('keeps apart what is written for names with colons', async () => {
+    const names = 'admin,admin:users:list,admin:users:drop';
+    const env = { MOCK_TOOL_COUNT: '3', MOCK_TOOL_NAMES: names };
+    const server = 'plugin:data:hex';
+    const { ask } = setup({ mcpServers: { [server]: { command: process.execPath, args: [MOCK_SERVER], env } } });
+    const proposals = names.split(',').map((tool) => ({ server, tool, description: `Does ${tool} and reports it.` }));
+    const applied = (await ask('describe', { action: 'apply', proposals })).result as { applied: string[] };
+    expect(applied.applied).toEqual(proposals.map(({ tool }) => `${server}/${tool}`));
+
+    const listed = (await ask('tools')).result as { tools: Array<{ tool: string; description: string }> };
+    expect(listed.tools.map(({ tool, description }) => [tool, description])).toEqual(
+      proposals.map(({ tool, description }) => [tool, description])
+    );
+    expect((await ask('describe', { action: 'revert', tool: `${server}/admin:users:list` })).result).toEqual({
+      reverted: [`${server}/admin:users:list`],
+    });
   }, 20000);
 
   it('audits compressions and re-queues the confusable ones', async () => {
@@ -303,7 +388,7 @@ describe('CliRequests', () => {
     try {
       const { ask, fixture } = setup(mockConfig({ compressor: { url: 'http://localhost:1/v1', model: 'tiny' } }));
       expect((await ask('search')).result).toMatchObject({ tools: [] });
-      expect((await ask('info')).error?.message).toContain("Tool '' not found");
+      expect((await ask('info')).error?.message).toBe("Server '' is not configured. Configured: mock.");
       expect((await ask('call')).error?.message).toContain('not configured');
       expect((await ask('payload-shape', { where: 'x' })).error).toBeDefined();
       expect((await ask('suggest')).result).toMatchObject({ suggestion: { runnable: false } });

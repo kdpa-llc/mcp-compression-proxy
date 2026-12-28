@@ -1,5 +1,5 @@
 import type { Duplex } from 'stream';
-import { LineSplitter } from '../utils/line-splitter.js';
+import { LineSplitter, MAX_MESSAGE_BYTES } from '../utils/line-splitter.js';
 
 /**
  * Attaching an MCP session to the daemon.
@@ -12,6 +12,13 @@ import { LineSplitter } from '../utils/line-splitter.js';
  * mcp-cli request protocol, served as before.
  */
 export const ATTACH_PROTOCOL = 1;
+
+/**
+ * A notification that tells the daemon that an attached client has closed its
+ * input. The connection stays open for the answers still due, so that when it
+ * closes, the client is known to be gone and its calls are cancelled at once.
+ */
+export const INPUT_ENDED = 'notifications/mcp-compression-proxy/input_ended';
 
 export interface AttachRequest {
   type: 'attach';
@@ -63,7 +70,7 @@ export function readLine(
   stream: Duplex,
   options: { maxBytes?: number; timeoutMs?: number } = {}
 ): Promise<{ line: string; rest: Buffer }> {
-  const maxBytes = options.maxBytes ?? 4 * 1024 * 1024;
+  const maxBytes = options.maxBytes ?? MAX_MESSAGE_BYTES;
   return new Promise((resolve, reject) => {
     const splitter = new LineSplitter();
     let timer: ReturnType<typeof setTimeout> | undefined;

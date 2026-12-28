@@ -4,16 +4,18 @@ import { matchesIgnorePattern } from '../config/loader.js';
 import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
 import { CallCancelledError } from '../mcp/client-manager.js';
 import type { UnavailableServer } from '../mcp/tool-catalog.js';
+import type { ToolPath } from '../mcp/tool-path.js';
 import { VOLATILE_ENV, type BackendPool, type ClientContext } from '../mcp/backend-pool.js';
 import { callToolWithAuthRecovery, type CallOptions } from '../mcp/tool-call-executor.js';
+import { withNameHint } from '../mcp/unknown-tool.js';
 import type { LocalModel } from '../models/local-model.js';
 import type { ModelRegistry } from '../models/model-registry.js';
 import { ClientView } from '../proxy/client-view.js';
 import type { ProxyServices } from '../proxy/view.js';
 import { shortDescription, ToolSearch } from '../search/tool-search.js';
-import { UsageLog } from '../search/usage-log.js';
+import { toolKey, UsageLog } from '../search/usage-log.js';
 import { CallSuggester } from '../services/call-suggester.js';
-import { auditCompression } from '../services/compression-audit.js';
+import { auditCompression, requeueConfusable } from '../services/compression-audit.js';
 import type { DisplayPolicy } from '../services/compression-cache.js';
 import { CompressionSampler } from '../services/compression-sampler.js';
 import {
@@ -309,7 +311,10 @@ export class CliRequests {
 
     switch (method) {
       case 'tools': {
-        const tools = (await view.catalog.list()).map((tool) => ({
+        // One server on its own is not held up by the others.
+        const only = typeof params.server === 'string' ? params.server : undefined;
+        const listed = await (only === undefined ? view.catalog.list() : view.catalog.listServer(only));
+        const tools = listed.map((tool) => ({
           server: tool.serverName,
           tool: tool.toolName,
           description: shortDescription(
@@ -318,7 +323,7 @@ export class CliRequests {
               ''
           ),
         }));
-        return { result: { tools, count: tools.length, ...this.unavailable(cli) } };
+        return { result: { tools, count: tools.length, ...this.servers(cli), ...(only ? {} : this.unavailable(cli)) } };
       }
 
       case 'search': {
@@ -332,6 +337,7 @@ export class CliRequests {
             count: found.hits.length,
             total: found.total,
             signals: found.signals,
+            ...this.servers(cli),
             ...this.unavailable(cli),
           },
         };
@@ -343,11 +349,14 @@ export class CliRequests {
         };
 
       case 'info': {
-        const serverName = String(params.server || '');
-        const toolName = String(params.tool || '');
+        const { server: serverName, tool: toolName } = await this.locate(cli, params);
         const tool = await view.catalog.find(serverName, toolName);
         if (!tool) {
-          return { error: { code: -1, message: `Tool '${toolName}' not found on server '${serverName}'` } };
+          const path = toolKey(serverName, toolName);
+          const message = view.backends.getConfiguredServerNames().includes(path)
+            ? `'${path}' is a server. \`mcp-cli tools ${path}\` lists its tools.`
+            : view.catalog.describeUnknown(serverName, toolName);
+          return { error: { code: -1, message } };
         }
         cli.usage.recordSelection(serverName, toolName);
         return {
@@ -370,8 +379,7 @@ export class CliRequests {
       }
 
       case 'call': {
-        const serverName = String(params.server || '');
-        const toolName = String(params.tool || '');
+        const { server: serverName, tool: toolName } = await this.locate(cli, params);
         const args = toolArguments(params.arguments);
         const spec = readShapeSpec(params);
         if (!view.backends.isToolExcluded(serverName, toolName)) {
@@ -428,21 +436,9 @@ export class CliRequests {
         // Audits compare the whole catalog; the embeddings cache spares
         // re-embedding every unchanged description each time.
         const model = cli.model();
-        const audit = await auditCompression(
-          await view.catalog.list(),
-          compressionCache,
-          model?.embeddings ?? model?.backend
-        );
-        let requeued = 0;
-        if (params.requeue === true) {
-          for (const finding of audit.confusable) {
-            const slash = finding.tool.indexOf('/');
-            if (compressionCache.invalidate(finding.tool.slice(0, slash), finding.tool.slice(slash + 1))) {
-              requeued++;
-            }
-          }
-          if (requeued > 0) await compressionCache.saveToDisk();
-        }
+        const tools = await view.catalog.list();
+        const audit = await auditCompression(tools, compressionCache, model?.embeddings ?? model?.backend);
+        const requeued = params.requeue === true ? await requeueConfusable(audit, tools, compressionCache) : 0;
         return { result: { ...audit, requeued } };
       }
 
@@ -500,6 +496,17 @@ export class CliRequests {
     }
   }
 
+  /** How many there are at all, so that an empty list is not misread. */
+  private servers(cli: CliView): { servers: number } {
+    return { servers: cli.view.backends.getConfiguredServerNames().length };
+  }
+
+  /** mcp-cli splits at the first slash without knowing the servers' names. */
+  private locate(cli: CliView, params: Record<string, unknown>): Promise<ToolPath> {
+    const path = toolKey(String(params.server || ''), String(params.tool || ''));
+    return cli.view.catalog.locate(path, '/');
+  }
+
   private unavailable(cli: CliView): { unavailable?: UnavailableServer[] } {
     const unavailable = cli.view.catalog.unavailable();
     return unavailable.length > 0 ? { unavailable } : {};
@@ -513,13 +520,9 @@ export class CliRequests {
     args: Record<string, unknown>,
     options: CallOptions
   ): Promise<TextResult> {
-    const result = await callToolWithAuthRecovery(
-      cli.view.backends,
-      this.options.services.logger,
-      serverName,
-      toolName,
-      args,
-      options
+    const { logger } = this.options.services;
+    const result = await withNameHint(cli.view.catalog, serverName, toolName, () =>
+      callToolWithAuthRecovery(cli.view.backends, logger, serverName, toolName, args, options)
     );
     return textResult(result, this.options.services.payloadStore);
   }
@@ -558,14 +561,11 @@ export class CliRequests {
     }
 
     if (action === 'revert') {
-      const targets =
-        params.all === true
-          ? compressionCache.getCacheEntries().map((entry) => `${entry.serverName}/${entry.toolName}`)
-          : [String(params.tool || '')];
-      const reverted = targets.filter((key) => {
-        const slash = key.indexOf('/');
-        return slash > 0 && compressionCache.invalidate(key.slice(0, slash), key.slice(slash + 1));
-      });
+      const reverted = compressionCache
+        .getCacheEntries()
+        .filter(({ serverName, toolName }) => params.all === true || toolKey(serverName, toolName) === params.tool)
+        .filter(({ serverName, toolName }) => compressionCache.invalidate(serverName, toolName))
+        .map(({ serverName, toolName }) => toolKey(serverName, toolName));
       if (reverted.length > 0) await compressionCache.saveToDisk();
       return { result: { reverted } };
     }

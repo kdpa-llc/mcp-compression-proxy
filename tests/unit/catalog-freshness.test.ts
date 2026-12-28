@@ -345,8 +345,11 @@ describe('catalog freshness across backend configuration changes', () => {
     await a.access.apply(config([server('old')]));
     f.lists.get('old')!.mockRejectedValue(new Error('backend failed'));
     expect(await a.catalog.list()).toEqual([]);
-    await expect(a.catalog.listServer('docs')).rejects.toThrow('backend failed');
+    await expect(a.catalog.listServer('docs', 0)).rejects.toThrow(
+      "Server 'docs' is unavailable: backend failed"
+    );
     expect(f.lists.get('old')).toHaveBeenCalledTimes(2);
+    await expect(a.catalog.listServer('dogs')).rejects.toThrow("Server 'dogs' is not configured.");
     await f.pool.close();
   });
 

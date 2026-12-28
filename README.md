@@ -69,6 +69,8 @@ cat > "$HOME/.mcp-compression-proxy/servers.json" <<'JSON'
 JSON
 ```
 
+Already have MCP servers set up in another client? Its `mcpServers` object, with each server under its name, works here as it is.
+
 ### 3. Find and call a tool
 
 ```bash
@@ -216,7 +218,7 @@ flowchart TD
 | `mcp-cli call <server>/<tool> '<json>'`              | Execute a tool                                     |
 | `mcp-cli call ... --want '<shape>' --where '<text>'` | Execute a tool and return only what you asked for  |
 | `mcp-cli suggest <request> [--run] [--limit N]`      | Candidate tools (default 5) and a proposed call    |
-| `mcp-cli tools`                                      | List compact summaries for every available tool    |
+| `mcp-cli tools [server]`                             | List compact summaries of all tools, or one server |
 | `mcp-cli output find <id> <query>`                   | Search a cached large output                       |
 | `mcp-cli output read <id> [offset] [length\|all]`    | Read a bounded page or the remainder of an output  |
 | `mcp-cli output shape <id> --want/--where ...`       | Shape a cached output                              |
@@ -231,11 +233,12 @@ flowchart TD
 | `mcp-cli daemon status`                              | Show daemon and connection lifecycle state         |
 | `mcp-cli daemon logs [-n N] [-f]`                    | Read or follow daemon logs                         |
 | `mcp-cli daemon restart`                             | Restart the local daemon                           |
+| `mcp-cli help [command]`                             | All commands, or one of them                       |
 
-Pass call JSON on stdin when shell quoting becomes awkward:
+Pass call JSON on stdin when shell quoting becomes awkward. `-` stands for it, and waits for however long the JSON takes to arrive. Without it, a tool that takes arguments is not called while the command before it in the pipeline has yet to write any:
 
 ```bash
-echo '{"path":"/tmp/notes.md"}' | mcp-cli call filesystem/read_file
+echo '{"path":"/tmp/notes.md"}' | mcp-cli call filesystem/read_file -
 ```
 
 Pass `--no-auto-start` when a command should fail instead of starting the daemon. Pass `--config <path>` (or `MCP_PROXY_CONFIG`) and `--daemon-dir <path>` (or `MCP_DAEMON_BASE_DIR`) to target a non-default profile config or daemon state directory.
@@ -320,7 +323,7 @@ Servers and tool patterns from both files are combined. Project-level scalar set
 
 ### Local and remote servers
 
-Each server must define exactly one transport: `command` for local stdio or `url` for Streamable HTTP.
+Each server must define exactly one transport: `command` for local stdio or `url` for Streamable HTTP. `mcpServers` is a list, or an object with each server under its name, as other MCP clients write it; their `disabled` and `httpUrl` are understood too, and a `timeout` of 1000 or more limits a call, in seconds up to 3600 and in milliseconds above that. An entry that starts this proxy itself is refused, since it would start every server again without end.
 
 ```json
 {
@@ -511,6 +514,7 @@ mcp-cli daemon logs -n 100
 ```
 
 - When `servers.json` cannot be read, every CLI command says what is wrong with it. The fix takes effect on the next command, with no restart.
+- A wrong server or tool name is answered with the closest ones there are.
 - A listing that is missing a server's tools names that server and its error on stderr; `search_tools` returns the same as `unavailable`.
 - After changing daemon-specific settings, run `mcp-cli daemon restart`.
 - Clear saved descriptions with `mcp-compression-proxy --clear-cache`.

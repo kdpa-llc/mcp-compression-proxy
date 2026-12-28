@@ -9,7 +9,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { attachToDaemon } from '../../src/daemon/bridge.js';
 import { connectToDaemon } from '../../src/daemon/connect.js';
 import { claimPidFile, launchDaemon } from '../../src/daemon/launcher.js';
-import { ATTACH_PROTOCOL, isAttachRequest, readLine, stringEnv } from '../../src/daemon/protocol.js';
+import { ATTACH_PROTOCOL, INPUT_ENDED, isAttachRequest, readLine, stringEnv } from '../../src/daemon/protocol.js';
 import { SessionHost } from '../../src/daemon/session-host.js';
 import { StreamClientTransport } from '../helpers/stream-transport.js';
 import { daemonFixture } from '../helpers/daemon-fixture.js';
@@ -136,7 +136,10 @@ describe('attachToDaemon', () => {
     const socketPath = await daemonAt((line, socket) => {
       received = JSON.parse(line);
       socket.write('{"type":"attached","session":"s1"}\nearly');
-      socket.on('data', (data) => socket.write(`echo:${data}`));
+      socket.on('data', (data) => {
+        socket.write(`echo:${data}`);
+        if (String(data).includes(INPUT_ENDED)) socket.end();
+      });
       socket.resume();
     });
     const options = bridgeOptions(socketPath);
@@ -151,8 +154,10 @@ describe('attachToDaemon', () => {
     await tick();
     expect(output.join('')).toBe('earlyecho:ping');
 
+    // The connection stays open for what the daemon still has to say.
     options.input.end();
     if (result.attached) await result.closed;
+    expect(output.join('')).toBe(`earlyecho:pingecho:\n{"jsonrpc":"2.0","method":"${INPUT_ENDED}"}\n`);
   });
 
   it('passes on a refusal, and rejects an unreadable reply or none in time', async () => {
@@ -419,7 +424,7 @@ describe('SessionHost', () => {
     fixture = undefined;
   });
 
-  async function hostOn(onRetire = jest.fn()) {
+  async function hostOn(onRetire = jest.fn(), maxMessageBytes?: number) {
     fixture = daemonFixture();
     const current = fixture;
     const host = new SessionHost({
@@ -427,6 +432,7 @@ describe('SessionHost', () => {
       pool: current.pool,
       models: current.models,
       services: current.services,
+      maxMessageBytes,
       onRetire,
     });
     const server = net.createServer((socket) => {
@@ -526,6 +532,61 @@ describe('SessionHost', () => {
     const [reply, response] = received.trim().split('\n').map((line) => JSON.parse(line));
     expect(reply).toMatchObject({ type: 'attached' });
     expect(response).toEqual({ jsonrpc: '2.0', id: 7, result: {} });
+  }, 20000);
+
+  /** An attached client that writes its own messages. */
+  async function script(fixture: Fixture) {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let received = '';
+    output.on('data', (chunk) => (received += String(chunk)));
+    const { socketPath, project: cwd, env } = fixture;
+    const attached = await attachToDaemon({ socketPath, version: '1.0.0', cwd, env, input, output });
+    if (!attached.attached) throw new Error(attached.reason);
+    const clientInfo = { name: 'script', version: '1' };
+    const line = (message: Record<string, unknown>) => JSON.stringify({ jsonrpc: '2.0', ...message });
+    const call = (id: number, wait: number) =>
+      line({ id, method: 'tools/call', params: { name: 'mock__tool_000', arguments: { input: `@wait:${wait}` } } });
+    input.write(
+      `${line({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo } })}\n` +
+        `${line({ method: 'notifications/initialized' })}\n`
+    );
+    const answers = () => received.trim().split('\n').map((text) => JSON.parse(text) as { id: number });
+    return { input, closed: attached.closed, call, answers };
+  }
+
+  it('answers all that a client asked before it closed its input, then lets it go', async () => {
+    const { host, fixture } = await hostOn();
+    const { input, closed, call, answers } = await script(fixture);
+    // The last one without a newline, which ends with the input as well.
+    input.end(`${call(2, 200)}\n${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/other' })}\n${call(3, 0)}`);
+    await closed;
+    expect(answers().map(({ id }) => id)).toEqual([1, 3, 2]);
+    await tick(50);
+    expect(host.size).toBe(0);
+  }, 20000);
+
+  it('lets go at once of a client that is gone, with a call still running', async () => {
+    const { host, fixture } = await hostOn();
+    const socket = net.createConnection({ path: fixture.socketPath });
+    const attach = { type: 'attach', protocol: ATTACH_PROTOCOL, version: '1.0.0', cwd: fixture.project, env: fixture.env };
+    const params = { name: 'mock__tool_000', arguments: { input: '@wait:5000' } };
+    socket.write(`${JSON.stringify(attach)}\n${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params })}\n`);
+    await new Promise((resolve) => socket.once('data', resolve));
+    await tick(200);
+    expect(host.size).toBe(1);
+    socket.destroy();
+    await tick(100);
+    expect(host.size).toBe(0);
+  }, 20000);
+
+  it('hangs up on a message longer than it reads, instead of never answering again', async () => {
+    const { host, fixture } = await hostOn(undefined, 100_000);
+    const { input, closed } = await script(fixture);
+    input.write('x'.repeat(200_000));
+    await closed;
+    await tick(50);
+    expect(host.size).toBe(0);
   }, 20000);
 
   it('lets go of the backends of a client that leaves while they connect', async () => {

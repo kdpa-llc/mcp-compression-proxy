@@ -12,6 +12,7 @@ jest.mock('../../src/cli/ipc-client.js', () => ({
 
 jest.mock('../../src/config/loader.js', () => ({
   loadJSONServers: jest.fn(),
+  configFiles: () => ({ user: __filename, project: '/nowhere/servers.json' }),
 }));
 
 import { sendRequest, isDaemonRunning } from '../../src/cli/ipc-client.js';
@@ -40,6 +41,8 @@ import {
   handleDoctor,
   mayStartDaemon,
   tailLines,
+  unknownCommand,
+  commandHelp,
 } from '../../src/cli/commands.js';
 import { loadJSONServers } from '../../src/config/loader.js';
 
@@ -88,7 +91,7 @@ describe('CLI commands', () => {
 
       await handleTools(SOCKET);
 
-      expect(mockSendRequest).toHaveBeenCalledWith(SOCKET, 'tools');
+      expect(mockSendRequest).toHaveBeenCalledWith(SOCKET, 'tools', undefined);
       expect(stdoutLines.some(l => l.includes('fs/read_file'))).toBe(true);
       expect(stdoutLines.some(l => l.includes('2 tools'))).toBe(true);
     });
@@ -113,7 +116,25 @@ describe('CLI commands', () => {
 
       await handleTools(SOCKET);
 
-      expect(stdoutLines.some(l => l.includes('No tools found.'))).toBe(true);
+      expect(stdoutLines).toEqual(['No tools found.']);
+    });
+
+    it('tells someone without any server where to begin', async () => {
+      mockSendRequest.mockResolvedValue({ id: '1', result: { tools: [], count: 0, servers: 0 } });
+      await handleTools(SOCKET);
+      await handleSearch(SOCKET, 'issues');
+      expect(stdoutLines).toHaveLength(2);
+      for (const line of stdoutLines) expect(line).toContain('No MCP servers are configured here');
+    });
+
+    it('asks for one server', async () => {
+      mockSendRequest.mockResolvedValue({
+        id: '1',
+        result: { tools: [{ server: 'fs', tool: 'read', description: '' }], count: 1, servers: 4 },
+      });
+      await handleTools(SOCKET, 'fs');
+      expect(mockSendRequest).toHaveBeenCalledWith(SOCKET, 'tools', { server: 'fs' });
+      expect(stdoutLines.at(-1)).toBe('\n(1 tool from 1 server)');
     });
 
     it('exits with 1 on error response', async () => {
@@ -126,6 +147,33 @@ describe('CLI commands', () => {
       expect(exitCode).toBe(1);
       expect(stderrLines.some(l => l.includes('connection error'))).toBe(true);
     });
+  });
+
+  it('names the command that a wrong one may have meant', () => {
+    const usage = 'Usage:\n  mcp-cli tools [server]\n  mcp-cli search <query>\n  mcp-cli daemon start\n  mcp-cli daemon stop';
+    expect(unknownCommand('daemon', usage)).toBeUndefined();
+    expect(unknownCommand('serach', usage)).toBe(
+      "Unknown command: serach. Did you mean 'search'? `mcp-cli help` lists them all."
+    );
+    expect(unknownCommand('xyz', usage)).toBe('Unknown command: xyz. `mcp-cli help` lists them all.');
+  });
+
+  it('picks the lines about one command out of the help', () => {
+    const usage = [
+      'Usage:',
+      '  mcp-cli daemon start   Start it',
+      '  mcp-cli call <x>       Run it',
+      '                         with JSON',
+      '  mcp-cli daemon stop    Stop it',
+      '',
+      'Options:',
+    ].join('\n');
+    expect(commandHelp('daemon', usage)).toBe(
+      'Usage:\n  mcp-cli daemon start   Start it\n  mcp-cli daemon stop    Stop it'
+    );
+    expect(commandHelp('call', usage)).toBe('Usage:\n  mcp-cli call <x>       Run it\n                         with JSON');
+    expect(commandHelp('nope', usage)).toBeUndefined();
+    expect(commandHelp(undefined, usage)).toBeUndefined();
   });
 
   // ── option parsing ──────────────────────────────────────────────────────────
@@ -279,9 +327,26 @@ describe('CLI commands', () => {
       expect(output).toContain('read_file');
     });
 
-    it('exits with 1 when serverTool has no slash', async () => {
-      await expect(handleInfo(SOCKET, 'notool')).rejects.toThrow('process.exit(1)');
-      expect(exitCode).toBe(1);
+    it('lists the tools of a server given without a tool', async () => {
+      mockSendRequest.mockResolvedValue({
+        id: '1',
+        result: { tools: [{ tool: 'read_file', server: 'fs', description: 'Read' }], count: 1 },
+      });
+
+      await handleInfo(SOCKET, 'fs');
+
+      expect(mockSendRequest).toHaveBeenCalledWith(SOCKET, 'tools', { server: 'fs' });
+      expect(stdoutLines.join('\n')).toContain('fs/read_file');
+    });
+
+    it('shows only that server, also when an older daemon answers with all of them', async () => {
+      const tools = ['fs', 'git'].map((server) => ({ tool: 'read', server, description: 'Read' }));
+      mockSendRequest.mockResolvedValue({ id: '1', result: { tools, count: 2 } });
+
+      await handleInfo(SOCKET, 'git');
+      expect(stdoutLines.join('\n')).toMatch(/^git\/read .*\n\n\(1 tool from 1 server\)$/);
+      await handleTools(SOCKET, 'nope');
+      expect(stdoutLines.at(-1)).toBe('No tools found.');
     });
 
     it('exits with 1 on error response', async () => {
@@ -684,6 +749,26 @@ describe('CLI commands', () => {
       expect(mockSendRequest).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ['takes none', { inputSchema: { type: 'object' } }],
+      ['says nothing of them', {}],
+    ])('calls without the arguments that may still be on their way when the tool %s', async (_label, result) => {
+      mockSendRequest.mockResolvedValueOnce({ id: '1', result });
+      mockSendRequest.mockResolvedValueOnce({ id: '2', result: { output: 'ok' } });
+      await handleCall(SOCKET, 'fs/list', undefined);
+      expect(mockSendRequest.mock.calls.map(([, method]) => method)).toEqual(['info', 'call']);
+    });
+
+    it.each([
+      [{ result: { inputSchema: { properties: { path: {} } } } }, /fs\/list takes arguments, .*not called.*Pass - /],
+      [{ error: { code: -1, message: "Tool 'list' not found" } }, /Tool 'list' not found/],
+    ])('does not call without them otherwise', async (answer, message) => {
+      mockSendRequest.mockResolvedValueOnce({ id: '1', ...answer });
+      await expect(handleCall(SOCKET, 'fs/list', undefined)).rejects.toThrow('process.exit(1)');
+      expect(mockSendRequest).toHaveBeenCalledTimes(1);
+      expect(stderrLines.join('')).toMatch(message);
+    });
+
     it('takes null as no arguments', async () => {
       mockSendRequest.mockResolvedValueOnce({ id: '1', result: { output: 'ok' } });
       await handleCall(SOCKET, 'fs/read_file', 'null');
@@ -693,7 +778,7 @@ describe('CLI commands', () => {
     it('exits with 1 for invalid JSON payload', async () => {
       await expect(handleCall(SOCKET, 'fs/read_file', 'not-json')).rejects.toThrow('process.exit(1)');
       expect(exitCode).toBe(1);
-      expect(stderrLines.some(l => l.includes('Invalid JSON'))).toBe(true);
+      expect(stderrLines).toEqual([expect.stringMatching(/Invalid JSON payload\. Unexpected token.*single quotes/)]);
     });
 
     it.each(['"a string"', '[]', '0'])('exits with 1 for a non-object JSON payload: %s', async (payload) => {
@@ -1010,17 +1095,61 @@ describe('CLI commands', () => {
       expect(mockSendRequest).not.toHaveBeenCalled();
     });
 
-    it('reports a missing config without claiming health', async () => {
+    it('says which file to create, and what may go into it, when there is none', async () => {
       mockLoadConfig.mockReturnValue(null);
-      mockSendRequest.mockResolvedValue({ id: '1', result: { pid: 1, servers: [] } });
 
       await expect(handleDoctor(SOCKET)).rejects.toThrow('process.exit(1)');
 
-      expect(stdoutLines.some(l => l.includes('No servers.json found'))).toBe(true);
+      const shown = stdoutLines.join('\n');
+      expect(shown).toContain('No servers.json found');
+      expect(shown).toContain('/nowhere/servers.json');
+      expect(shown).toContain('{"mcpServers":{');
+      expect(mockSendRequest).not.toHaveBeenCalled();
+    });
+
+    it('shows where the configuration comes from and what is odd in it, not the whole log', async () => {
+      mockLoadConfig.mockImplementation((context) => {
+        context?.log?.('[Config] User config contains 2 servers');
+        context?.log?.('[Config] WARNING: server "fs" has unrecognized field(s): foo.');
+        return {
+          servers: [{ name: 'fs', command: 'node' }, { name: 'off', command: 'node', enabled: false }],
+          excludePatterns: ['fs__write*'],
+          noCompressPatterns: ['fs__read*'],
+        };
+      });
+      mockSendRequest.mockResolvedValue({ id: '1', result: { pid: 1, servers: [{ name: 'fs', connected: true }] } });
+
+      await handleDoctor(SOCKET);
+
+      expect(stdoutLines.slice(0, 6)).toEqual([
+        'Configuration',
+        '  ✓ Loaded 2 server(s), 1 disabled',
+        `    from ${__filename}`,
+        '    excludeTools: fs__write*',
+        '    noCompressTools: fs__read*',
+        '  ! server "fs" has unrecognized field(s): foo.',
+      ]);
+      expect(stdoutLines.at(-1)).toContain('All checks passed');
+    });
+
+    it.each([
+      [[], 'No servers in it yet. Add one under "mcpServers"'],
+      [[{ name: 'off', command: 'node', enabled: false }], 'All servers are disabled.'],
+    ])('does not call a configuration without servers to run healthy', async (servers, said) => {
+      mockLoadConfig.mockReturnValue({ servers, excludePatterns: [], noCompressPatterns: [] });
+
+      await expect(handleDoctor(SOCKET)).rejects.toThrow('process.exit(1)');
+
+      expect(stdoutLines.join('\n')).toContain(said);
+      expect(mockSendRequest).not.toHaveBeenCalled();
     });
 
     it('tells a server that is still starting from one that is down', async () => {
-      mockLoadConfig.mockReturnValue(null);
+      mockLoadConfig.mockReturnValue({
+        servers: [{ name: 'slow', command: 'node' }],
+        excludePatterns: [],
+        noCompressPatterns: [],
+      });
       const servers = [
         { name: 'slow', connected: false, state: 'starting' },
         { name: 'idle', connected: false, state: 'closed' },

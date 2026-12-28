@@ -1,5 +1,7 @@
+import type { Writable } from 'stream';
+
 /** setTimeout fires at once for anything longer than this. */
-const LONGEST_TIMEOUT_MS = 2 ** 31 - 1;
+export const LONGEST_TIMEOUT_MS = 2 ** 31 - 1;
 
 /**
  * Wait for a promise to settle, but no longer than `ms`. Resolves to whether
@@ -19,4 +21,12 @@ export async function settledWithin(promise: Promise<unknown>, ms: number): Prom
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Wait until what was written to a stream so far has left this process, or
+ * cannot; exiting before that cuts off a long answer to a slow reader.
+ */
+export function flushedWithin(stream: Writable, ms: number): Promise<boolean> {
+  return settledWithin(new Promise<void>((resolve) => stream.write('', () => resolve())), ms);
 }

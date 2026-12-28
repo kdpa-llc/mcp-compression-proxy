@@ -20,6 +20,9 @@ import {
 const parsed = Number.parseInt(process.env.MOCK_TOOL_COUNT ?? '', 10);
 const TOOL_COUNT = Number.isInteger(parsed) && parsed > 0 ? parsed : 3;
 
+/** MOCK_TOOL_NAMES=a,b names the first tools instead. */
+const NAMES = process.env.MOCK_TOOL_NAMES?.split(',') ?? [];
+
 const server = new Server(
   { name: 'multi-tool-test-server', version: '1.0.0' },
   { capabilities: { tools: {} } }
@@ -31,7 +34,7 @@ const server = new Server(
  * tool_10 sorting before tool_2.
  */
 function toolName(index) {
-  return `tool_${String(index).padStart(3, '0')}`;
+  return NAMES[index] ?? `tool_${String(index).padStart(3, '0')}`;
 }
 
 /**
@@ -119,7 +122,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   return {
     content: [{ type: 'text', text }],
-    isError: !/^tool_\d{3}$/.test(name),
+    isError: !/^tool_\d{3}$/.test(name) && !NAMES.includes(name),
   };
 });
 

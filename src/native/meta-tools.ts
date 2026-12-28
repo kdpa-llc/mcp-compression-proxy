@@ -1,12 +1,12 @@
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { PayloadStore } from '../cli/payload-interceptor.js';
 import type { CallOptions } from '../mcp/tool-call-executor.js';
-import type { CatalogTool, UnavailableServer } from '../mcp/tool-catalog.js';
+import type { ToolCatalog, UnavailableServer } from '../mcp/tool-catalog.js';
 import type { ModelBackend } from '../models/types.js';
 import type { ToolSearch } from '../search/tool-search.js';
 import type { UsageLog } from '../search/usage-log.js';
 import { CallSuggester } from '../services/call-suggester.js';
-import { auditCompression } from '../services/compression-audit.js';
+import { auditCompression, requeueConfusable } from '../services/compression-audit.js';
 import { readShapeSpec, shapeAndStore, shapeCallResult } from '../services/shaped-call.js';
 import type { TextResult } from '../services/result-content.js';
 import { toolArguments } from '../utils/tool-arguments.js';
@@ -130,7 +130,7 @@ export const LAZY_KEPT_MANAGEMENT_TOOLS = [
 ];
 
 export interface MetaToolDeps {
-  catalog: { list(): Promise<CatalogTool[]>; find(server: string, tool: string): Promise<CatalogTool | undefined> };
+  catalog: Pick<ToolCatalog, 'list' | 'find' | 'describeUnknown'>;
   search: ToolSearch;
   /** Current client default; undefined keeps ToolSearch's default. */
   searchLimit?(): number | undefined;
@@ -240,7 +240,7 @@ export class MetaTools {
     const server = String(args.server ?? '');
     const tool = String(args.tool ?? '');
     const found = await this.deps.catalog.find(server, tool);
-    if (!found) return errorText(`Error: Tool '${tool}' not found on server '${server}'`);
+    if (!found) return errorText(`Error: ${this.deps.catalog.describeUnknown(server, tool)}`);
     this.deps.usage?.recordSelection(server, tool);
     return json({
       server,
@@ -317,21 +317,10 @@ export class MetaTools {
   }
 
   private async audit(args: Record<string, unknown>): Promise<CallToolResult> {
-    const audit = await auditCompression(
-      await this.deps.catalog.list(),
-      this.deps.compression,
-      this.deps.embedder?.() ?? this.deps.model()
-    );
-    let requeued = 0;
-    if (args.requeue === true) {
-      for (const finding of audit.confusable) {
-        const slash = finding.tool.indexOf('/');
-        if (this.deps.compression.invalidate(finding.tool.slice(0, slash), finding.tool.slice(slash + 1))) {
-          requeued++;
-        }
-      }
-      if (requeued > 0) await this.deps.compression.saveToDisk();
-    }
+    const { catalog, compression } = this.deps;
+    const tools = await catalog.list();
+    const audit = await auditCompression(tools, compression, this.deps.embedder?.() ?? this.deps.model());
+    const requeued = args.requeue === true ? await requeueConfusable(audit, tools, compression) : 0;
     return json({ ...audit, requeued });
   }
 }

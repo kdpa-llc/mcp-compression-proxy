@@ -1,3 +1,6 @@
+/** Longest message read from anyone: arguments and results may hold whole files. */
+export const MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
+
 /**
  * Splits a byte stream into its newline-terminated lines.
  *

@@ -30,7 +30,7 @@ export class RouterProcess implements SemanticScorer {
   constructor(
     command: string,
     args: string[],
-    private readonly answerWithinMs = ANSWER_WITHIN_MS
+    public answerWithinMs = ANSWER_WITHIN_MS
   ) {
     this.child = spawn(command, args, { stdio: ['pipe', 'pipe', 'inherit'] });
     const lines = new LineSplitter();

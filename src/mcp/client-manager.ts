@@ -11,6 +11,8 @@ import type {
 import type { Logger } from 'pino';
 import { matchesIgnorePattern, type ConfigResult } from '../config/loader.js';
 import { connectionSecrets, redactError } from '../utils/redact.js';
+import { MAX_MESSAGE_BYTES } from '../utils/line-splitter.js';
+import { LONGEST_TIMEOUT_MS } from '../utils/settled-within.js';
 import { SERVER_NAME, VERSION } from '../version.js';
 
 /**
@@ -315,6 +317,7 @@ export class MCPClientManager {
     }
 
     return new StdioClientTransport({
+      maxBufferSize: MAX_MESSAGE_BYTES,
       command,
       args: config.args,
       env: buildServerEnv(config),
@@ -379,7 +382,7 @@ export class MCPClientManager {
 
   private async createConnection(slot: ServerSlot): Promise<ManagedConnection> {
     const { config } = slot;
-    const timeoutMs = (config.timeout || DEFAULT_CONNECT_TIMEOUT_SECONDS) * 1000;
+    const timeoutMs = Math.min((config.timeout || DEFAULT_CONNECT_TIMEOUT_SECONDS) * 1000, LONGEST_TIMEOUT_MS);
 
     slot.lastAttemptAt = Date.now();
     this.logger.info(
@@ -919,7 +922,7 @@ export class MCPClientManager {
 
     connection.hardExpiryTimer = setTimeout(() => {
       this.beginDrain(slot, connection, 'hard-max-age');
-    }, hardAgeSeconds * 1000);
+    }, Math.min(hardAgeSeconds * 1000, LONGEST_TIMEOUT_MS));
     connection.hardExpiryTimer.unref?.();
   }
 

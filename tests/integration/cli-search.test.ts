@@ -4,6 +4,7 @@ import { execFile } from 'child_process';
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync, existsSync, statSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import type { Writable } from 'stream';
 
 /**
  * Ranked search, exclusion and usage learning through the real daemon.
@@ -20,7 +21,8 @@ describe('mcp-cli search and tool policy', () => {
   function runCli(
     args: string[],
     timeoutMs = 30000,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    feed: (stdin: Writable) => void = (stdin) => stdin.end()
   ): Promise<{ code: number | null; stdout: string; stderr: string }> {
     return new Promise((resolve) => {
       const child = execFile(
@@ -41,7 +43,7 @@ describe('mcp-cli search and tool policy', () => {
           resolve({ code, stdout, stderr });
         }
       );
-      child.stdin?.end();
+      if (child.stdin) feed(child.stdin);
     });
   }
 
@@ -99,6 +101,61 @@ describe('mcp-cli search and tool policy', () => {
     expect(info.code).toBe(1);
     expect(info.stderr).toContain('not found');
   }, 30000);
+
+  it('waits for the arguments that a slow pipe was announced to bring', async () => {
+    const call = await runCli(['call', 'multi/tool_001', '-'], 30000, undefined, (stdin) => {
+      setTimeout(() => stdin.end(JSON.stringify({ input: '{"late":true}' })), 2000);
+    });
+    expect(call.stderr).toBe('');
+    expect(call.stdout).toContain('{"late":true}');
+  }, 40000);
+
+  it('does not run a tool without the arguments that a slow command before it is to bring', async () => {
+    const pipeline = (script: string) =>
+      new Promise<{ stdout: string; stderr: string }>((resolve) => {
+        const env = { ...testProcessEnv(testHome), MOCK_TOOL_COUNT: '3', NODE: process.execPath, CLI: cliPath };
+        execFile('/bin/sh', ['-c', script], { env, cwd: testHome, timeout: 30000 }, (_error, stdout, stderr) =>
+          resolve({ stdout, stderr })
+        );
+      });
+    const json = `printf %s '{"input":"[7]"}'`;
+    const [unsure, waiting] = await Promise.all([
+      // Writes only once the call has given up, however long that takes.
+      pipeline(`(until [ -e over ]; do sleep 0.1; done; ${json}) | { "$NODE" "$CLI" call multi/tool_001; echo "exit $?"; touch over; }`),
+      pipeline(`(sleep 2; ${json}) | "$NODE" "$CLI" call multi/tool_001 -`),
+    ]);
+    expect(unsure.stdout).toBe('exit 1\n');
+    expect(unsure.stderr).toContain('so it was not called');
+    expect(waiting.stdout.trim()).toBe('[7]');
+  }, 40000);
+
+  it('does not hang on an input that is left open, and says that it was empty', async () => {
+    const call = await runCli(['call', 'multi/tool_001'], 30000, undefined, () => undefined);
+    expect(call.code).toBe(0);
+    expect(call.stdout).toContain('tool_001 executed successfully');
+    expect(call.stderr).toContain('calling without arguments');
+  }, 40000);
+
+  it('answers --version and help without starting anything', async () => {
+    const { version } = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf-8')) as { version: string };
+    const proxy = (flag: string) =>
+      new Promise<string>((resolve) => {
+        const args = [join(repoRoot, 'dist/index.js'), flag];
+        execFile(process.execPath, args, { env: testProcessEnv(testHome), timeout: 30000 }, (_error, stdout, stderr) =>
+          resolve(stdout + stderr)
+        );
+      });
+    const answers = await Promise.all([proxy('--version'), proxy('--help'), runCli(['--version'])]);
+    expect(answers[0].trim()).toBe(version);
+    expect(answers[1]).toContain('--clear-cache');
+    expect(answers[2].stdout.trim()).toBe(version);
+
+    const all = await runCli(['help']);
+    expect(all.stdout).toMatch(/mcp-cli tools[^]*mcp-cli daemon start[^]*--no-auto-start/);
+    const help = await runCli(['call', '--help']);
+    expect(help.stdout).toContain('mcp-cli call <server>/<tool>');
+    expect(help.stdout).not.toContain('mcp-cli search');
+  }, 40000);
 
   it('shows forwarded tool metadata in info', async () => {
     const info = await runCli(['info', 'multi/tool_001']);

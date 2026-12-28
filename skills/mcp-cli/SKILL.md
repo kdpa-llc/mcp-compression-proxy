@@ -27,7 +27,8 @@ mcp-cli call <server>/<tool> '<json args>'  # run it
 - Always run `info` before the first call to a tool, and build arguments from
   its `inputSchema`. Respect `required` and types. An `outputSchema`, which
   only some servers give, names the fields to use in `--want`.
-- For awkward quoting, pipe the arguments: `echo '{"path":"/tmp/a"}' | mcp-cli call fs/read_file`.
+- For awkward quoting, pipe the arguments: `echo '{"path":"/tmp/a"}' | mcp-cli call fs/read_file -`.
+  To call a tool without its optional arguments, pass `'{}'`.
 - A tool whose `annotations.readOnlyHint` is false or absent may change
   things. Treat it like any other write: be sure it is what the user asked for.
 - A slow tool gets 300 seconds between signs of life unless the user configured
@@ -78,6 +79,8 @@ earlier step. Steps accept `want`/`where` too. `--timeout` applies to each step.
 
 ## When something fails
 
+- `Did you mean ...?`: there is no tool or server by that name. Run `info` on the
+  one that fits before calling it; `mcp-cli tools <server>` lists all of one server.
 - `excluded by the excludeTools configuration`: the user has blocked that
   tool on purpose. Do not look for a way around it; tell the user.
 - `sent no result or progress for Ns and was cancelled`: the tool may still have

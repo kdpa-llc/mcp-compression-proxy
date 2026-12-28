@@ -18,6 +18,8 @@ import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
 import { CallCancelledError } from '../mcp/client-manager.js';
 import type { CatalogTool } from '../mcp/tool-catalog.js';
 import { callToolWithAuthRecovery, type CallOptions } from '../mcp/tool-call-executor.js';
+import type { ToolPath } from '../mcp/tool-path.js';
+import { withNameHint } from '../mcp/unknown-tool.js';
 import type { LocalModel } from '../models/local-model.js';
 import { LAZY_KEPT_MANAGEMENT_TOOLS, MetaTools } from '../native/meta-tools.js';
 import { ToolSearch } from '../search/tool-search.js';
@@ -107,6 +109,9 @@ export interface ProxySessionOptions {
   /** Tools per `tools/list` page; a test can lower it to force pagination. */
   toolsPageSize?: number;
 }
+
+/** How long requests already received may take once the client has closed our input. */
+export const LAST_ANSWERS_MS = 10_000;
 
 /**
  * One MCP client's session with the proxy: the tools it is shown, the calls
@@ -207,9 +212,15 @@ export class ProxySession {
     return answer.finally(() => this.unanswered.delete(answer));
   }
 
-  /** Settles once the requests received so far are answered, or after `ms`. */
+  /** Settles once the requests received so far are answered, or gives up on them after `ms`. */
   async answered(ms: number): Promise<void> {
-    await settledWithin(Promise.allSettled(this.unanswered), ms);
+    // Input that ends together with its last request ends before the SDK has
+    // handed that request to its handler.
+    await new Promise((resolve) => setImmediate(resolve));
+    if (!(await settledWithin(Promise.allSettled(this.unanswered), ms))) {
+      const { size } = this.unanswered;
+      this.services.logger.warn({ unanswered: size }, 'The client closed its input; not waiting any longer');
+    }
     // The answers themselves are sent just after their handlers finish.
     await new Promise((resolve) => setImmediate(resolve));
   }
@@ -267,13 +278,8 @@ export class ProxySession {
     args: ToolArgs,
     options: CallOptions | undefined
   ): Promise<CallToolResult> {
-    return callToolWithAuthRecovery(
-      this.view.backends,
-      this.services.logger,
-      serverName,
-      toolName,
-      args,
-      options
+    return withNameHint(this.view.catalog, serverName, toolName, () =>
+      callToolWithAuthRecovery(this.view.backends, this.services.logger, serverName, toolName, args, options)
     );
   }
 
@@ -554,22 +560,20 @@ export class ProxySession {
       return management(args, options);
     }
 
-    // Tool name format: "serverName__toolName". Split on the first separator
-    // only - backend tools are free to have "__" in their own names.
-    const separatorIndex = name.indexOf('__');
-    if (separatorIndex <= 0 || separatorIndex + 2 >= name.length) {
+    // Tool name format: "serverName__toolName"; either may have "__" in it.
+    let place: ToolPath;
+    try {
+      place = await this.view.catalog.locate(name, '__');
+    } catch (error) {
+      return text(`Error: ${(error as Error).message}`, true);
+    }
+    if (!place.server || !place.tool) {
       return text(
         `Error: Invalid tool name format. Expected "serverName__toolName", got "${name}"`,
         true
       );
     }
-
-    return this.callAggregated(
-      name.slice(0, separatorIndex),
-      name.slice(separatorIndex + 2),
-      args,
-      options
-    );
+    return this.callAggregated(place.server, place.tool, args, options);
   }
 
   private managementHandler(
