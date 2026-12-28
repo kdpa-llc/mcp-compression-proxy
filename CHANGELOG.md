@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.7.0](https://github.com/kdpa-llc/mcp-compression-proxy/compare/v1.6.1...v1.7.0) (2026-12-28)
+
+### Features
+
+* keep clients connected when the daemon dies, and put less in an agent's context ([#90](https://github.com/kdpa-llc/mcp-compression-proxy/issues/90)) ([dec0fb8](https://github.com/kdpa-llc/mcp-compression-proxy/commit/dec0fb8a5a605cdbde951b0d1f73e57909a792d1))
+
 ## [1.6.1](https://github.com/kdpa-llc/mcp-compression-proxy/compare/v1.6.0...v1.6.1) (2026-12-28)
 
 ### Bug Fixes
