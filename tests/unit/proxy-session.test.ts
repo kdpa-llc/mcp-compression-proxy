@@ -538,9 +538,9 @@ describe('ProxySession', () => {
       expect(rest).toBe(`${big.slice(10)}\n[10-${big.length} of ${big.length} chars]`);
     });
 
-    it('returns an answer whole when storing it would not pay, or its tool is read in full', async () => {
+    it('returns an answer whole up to the limit, or when its tool is read in full', async () => {
       const items = { items: Array.from({ length: 40 }, (_, id) => ({ id, title: `t${id}` })) };
-      let answer = 'x'.repeat(75);
+      let answer = 'x'.repeat(50);
       let repeated: { result: string } | undefined;
       const { call, setConfig } = await start({
         config: { cli: { payloadThreshold: 50 } },
@@ -549,15 +549,16 @@ describe('ProxySession', () => {
           ...(repeated ? { structuredContent: repeated } : {}),
         }),
       });
-      // Half as long again as the limit: a pointer and a second call cost more.
       const near = await call('web__fetch');
       expect(textOf(near)).toBe(answer);
       expect(near).not.toHaveProperty('structuredContent');
+      answer += 'x';
+      expect((await call('web__fetch')).structuredContent).toMatchObject({ payload: { chars: 51, shown: 10 } });
 
       // The same text as structured content is no longer, though JSON writes it so.
-      answer = 'a "b"\n'.repeat(12);
+      answer = 'a "b"\n'.repeat(8);
       repeated = { result: answer };
-      expect(JSON.stringify(repeated).length).toBeGreaterThan(75);
+      expect(JSON.stringify(repeated).length).toBeGreaterThan(50);
       expect(await call('web__fetch')).toMatchObject({
         content: [{ type: 'text', text: answer }],
         structuredContent: repeated,
@@ -579,6 +580,25 @@ describe('ProxySession', () => {
         textOf(await call(`${P}call_tool`, { server: 'web', tool: 'fetch', where: 't7', limit: 1 }))
       );
       expect(shaped).toMatchObject({ data: [{ id: 7, title: 't7' }], source: { chars: answer.length } });
+    });
+
+    it('returns an answer whole when it cannot be stored, not as a call that failed', async () => {
+      const answer = 'x'.repeat(200);
+      const { call, payloads, logger } = await start({
+        config: { cli: { payloadThreshold: 50 } },
+        respond: () => ({ content: [{ type: 'text', text: answer }] }),
+      });
+      const full = new Error('ENOSPC: no space left on device');
+      jest.spyOn(payloads, 'capture').mockImplementation(() => {
+        throw full;
+      });
+      const result = await call('web__fetch');
+      expect(result.isError).toBeUndefined();
+      expect(textOf(result)).toBe(answer);
+      expect(logger.warn).toHaveBeenCalledWith(
+        { serverName: 'web', toolName: 'fetch', error: full },
+        'Could not store a large answer'
+      );
     });
 
     it("reaches the proxy's own tools through call_tool where they are not listed", async () => {

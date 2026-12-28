@@ -226,9 +226,9 @@ export const serverConfigSchema = {
         payloadThreshold: {
           type: 'number',
           description:
-            'Size in characters from which a tool output counts as large. An output more than one and a half times as long is stored in a private file, and its beginning is returned with the call for the rest. Default: 10000.',
+            'A tool output longer than this many characters is stored in a private file, and its beginning is returned with the call for the rest. Default: 15000.',
           minimum: 0,
-          default: 10000,
+          default: 15000,
         },
         autoStartDaemon: {
           type: 'boolean',

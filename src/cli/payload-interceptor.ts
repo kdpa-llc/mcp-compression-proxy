@@ -6,17 +6,23 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
-  unlinkSync,
   utimesSync,
-  writeFileSync,
 } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { replacePrivateFile } from '../utils/private-file.js';
 
-export const DEFAULT_PAYLOAD_THRESHOLD = 10_000;
+/**
+ * An answer longer than this is stored, and its beginning returned.
+ *
+ * Getting at a stored answer costs its beginning, a pointer and a second call,
+ * and for that call the model reads its whole conversation again: about 3,000
+ * tokens in a session of 30,000, at the price of cached input. An answer read
+ * to the end half the time is cheaper whole up to nearly this length.
+ */
+export const DEFAULT_PAYLOAD_THRESHOLD = 15_000;
 export const DEFAULT_PAYLOAD_READ_LENGTH = 10_000;
 
 /**
@@ -27,31 +33,19 @@ export const DEFAULT_PAYLOAD_READ_LENGTH = 10_000;
 const REST_AT_ONCE = 2 * DEFAULT_PAYLOAD_READ_LENGTH;
 
 /**
- * The share of the limit that is given of an answer over it. A fifth, 2,000
- * characters by default, shows the outline of a document or the fields of the
- * first items of a list, which is what it takes to decide between reading on,
- * searching and shaping. Reading on starts where it ends, so those characters
- * are never read twice, and are only spent in vain on an answer nobody wants.
+ * What is given of an answer that was stored. This much shows the outline of a
+ * document or the fields of the first items of a list, which is what it takes
+ * to decide between reading on, searching and shaping. Reading on starts where
+ * it ends, so these characters are never read twice, and are only spent in
+ * vain on an answer nobody wants.
  */
+const EXCERPT_CHARS = 2_000;
+/** Whoever sets a low limit wants short answers: no more than this share of it. */
 const EXCERPT_SHARE = 0.2;
-
-/**
- * How far over the limit an answer must be before storing it saves anything.
- * Getting at a stored answer costs its beginning, a pointer and a second call,
- * and for that call the model reads its whole conversation again: about 3,000
- * tokens in a session of 30,000, at the price of cached input. An answer read
- * to the end half the time is cheaper whole up to about 1.45 times the limit.
- */
-const STORING_PAYS_FROM = 1.5;
-
-/** The length above which an answer is stored, for a limit of `threshold`. */
-export function storedAbove(threshold: number): number {
-  return Math.floor(threshold * STORING_PAYS_FROM);
-}
 
 /** How much of an answer over `threshold` is given at once. */
 export function excerptChars(threshold: number): number {
-  return Math.floor(Math.max(0, threshold) * EXCERPT_SHARE);
+  return Math.min(EXCERPT_CHARS, Math.floor(Math.max(0, threshold) * EXCERPT_SHARE));
 }
 
 /** A stored output as its reader is told of it: what reading, finding and shaping take. */
@@ -122,6 +116,8 @@ export interface PayloadFindResult {
   truncated: boolean;
 }
 
+const OUTPUT_PREFIX = 'mcp_output_';
+const MEDIA_PREFIX = 'mcp_media_';
 /** A media file is not removed sooner: its path is in an answer someone is reading. */
 const MEDIA_GRACE_MS = 60_000;
 
@@ -138,12 +134,6 @@ const MEDIA_EXTENSIONS: Record<string, string> = {
   'application/pdf': 'pdf',
   'application/zip': 'zip',
 };
-
-interface PayloadEntry extends PayloadReference {
-  path: string;
-  /** When it was last handed out: the oldest goes first. */
-  createdAt: number;
-}
 
 function callText(call: NextCall | string): string {
   return typeof call === 'string' ? call : `${call.tool} ${JSON.stringify(call.arguments)}`;
@@ -210,7 +200,6 @@ export class PayloadStore {
   private readonly maxEntries: number;
   private readonly configuredDirectory: string | undefined;
   private readonly removeDirectoryOnDestroy: boolean;
-  private readonly entries = new Map<string, PayloadEntry>();
   private payloadDir: string | undefined;
   /** mcp-cli as a reader: it is told the file, and the commands that read it. */
   readonly cli: OutputReader = {
@@ -228,93 +217,75 @@ export class PayloadStore {
   }
 
   private getPayloadDir(): string {
-    if (this.payloadDir === undefined) {
-      if (this.configuredDirectory) {
-        mkdirSync(this.configuredDirectory, {
-          recursive: true,
-          mode: 0o700,
-        });
-        // Tighten an existing directory created under a permissive umask.
-        const mode = statSync(this.configuredDirectory).mode & 0o777;
-        if (mode !== 0o700) {
-          chmodSync(this.configuredDirectory, 0o700);
-        }
-        this.payloadDir = this.configuredDirectory;
-      } else {
-        this.payloadDir = mkdtempSync(join(tmpdir(), 'mcp-output-'));
+    // A proxy runs for weeks, and somebody may have cleaned up meanwhile.
+    if (this.payloadDir !== undefined && existsSync(this.payloadDir)) return this.payloadDir;
+    if (this.configuredDirectory) {
+      mkdirSync(this.configuredDirectory, { recursive: true, mode: 0o700 });
+      // Tighten an existing directory created under a permissive umask.
+      const mode = statSync(this.configuredDirectory).mode & 0o777;
+      if (mode !== 0o700) {
+        chmodSync(this.configuredDirectory, 0o700);
       }
+      this.payloadDir = this.configuredDirectory;
+    } else {
+      this.payloadDir = mkdtempSync(join(tmpdir(), 'mcp-output-'));
     }
     return this.payloadDir;
   }
 
   /** The file a stored output is, or would be, kept in. */
   pathOf(id: string): string {
-    return join(this.getPayloadDir(), `mcp_output_${id}.txt`);
+    return join(this.getPayloadDir(), `${OUTPUT_PREFIX}${id}.txt`);
   }
 
-  private getEntry(id: string): PayloadEntry {
-    if (!/^[a-f0-9]{16,64}$/.test(id)) {
+  private contentOf(id: string): string {
+    if (!/^[a-f0-9]{16,64}$/.test(id) || !existsSync(this.pathOf(id))) {
       throw new Error(`Payload '${id}' not found or expired`);
     }
-
-    let entry = this.entries.get(id);
-    if (!entry) {
-      const path = this.pathOf(id);
-      if (existsSync(path)) {
-        entry = {
-          id,
-          path,
-          chars: readFileSync(path, 'utf-8').length,
-          createdAt: statSync(path).mtimeMs,
-        };
-        this.entries.set(id, entry);
-      }
-    }
-
-    if (!entry || !existsSync(entry.path)) {
-      this.entries.delete(id);
-      throw new Error(`Payload '${id}' not found or expired`);
-    }
-    return entry;
+    return readFileSync(this.pathOf(id), 'utf-8');
   }
 
-  private refreshEntries(): void {
-    const directory = this.getPayloadDir();
-    for (const filename of readdirSync(directory)) {
-      const match = filename.match(/^mcp_output_([a-f0-9]{16,64})\.txt$/);
-      if (!match) continue;
-      const path = join(directory, filename);
-      try {
-        const stat = statSync(path);
-        const known = this.entries.get(match[1]);
-        if (known) {
-          // Another process sharing the directory may have handed it out again.
-          known.createdAt = stat.mtimeMs;
-          continue;
-        }
-        this.entries.set(match[1], {
-          id: match[1],
-          path,
-          chars: stat.size,
-          createdAt: stat.mtimeMs,
-        });
-      } catch {
-        /* another process removed it */
-      }
-    }
-  }
-
-  private evictOldest(): void {
-    this.refreshEntries();
-    const oldest = Array.from(this.entries.values())
-      .sort((left, right) => left.createdAt - right.createdAt)[0];
-    if (!oldest) return;
-
-    this.entries.delete(oldest.id);
+  /**
+   * Whether a file is there, and in full: a write that failed half way may
+   * have left one of an older version. It is then handed out again, so it
+   * counts as new and is not the next to go.
+   */
+  private handOutAgain(path: string, bytes: number): boolean {
     try {
-      unlinkSync(oldest.path);
+      if (statSync(path).size !== bytes) return false;
+      const now = new Date();
+      utimesSync(path, now, now);
+      return true;
     } catch {
-      /* already gone */
+      return false; // not there, or removed just now by another process
+    }
+  }
+
+  /**
+   * Make room for one more file of a kind: the oldest go, unless they were
+   * handed out after `before`. Other processes may use the directory too.
+   */
+  private makeRoom(kind: string, before = Infinity): void {
+    const directory = this.getPayloadDir();
+    const names = readdirSync(directory).filter((name) => name.startsWith(kind));
+    if (names.length < this.maxEntries) return;
+    const byAge = names
+      .flatMap((name) => {
+        const path = join(directory, name);
+        try {
+          return [{ path, handedOut: statSync(path).mtimeMs }];
+        } catch {
+          return []; // another process removed it
+        }
+      })
+      .sort((left, right) => left.handedOut - right.handedOut);
+    for (const { path, handedOut } of byAge.slice(0, Math.max(0, byAge.length - this.maxEntries + 1))) {
+      if (handedOut >= before) continue;
+      try {
+        rmSync(path, { force: true });
+      } catch {
+        /* it stays: one file too many is no reason to store nothing */
+      }
     }
   }
 
@@ -346,42 +317,12 @@ export class PayloadStore {
   private keep(output: string): PayloadReference {
     // The content names the file, so the same output is stored once.
     const id = createHash('sha256').update(output).digest('hex');
-    const reference = { id, chars: output.length };
-    const existing = this.entries.get(id);
-    if (existing && existsSync(existing.path)) {
-      // Handed out again, so not the next to go.
-      const now = new Date();
-      utimesSync(existing.path, now, now);
-      existing.createdAt = now.getTime();
-      return reference;
-    }
-    if (existing) {
-      this.entries.delete(id);
-    }
-
-    this.refreshEntries();
-    while (this.entries.size >= this.maxEntries) {
-      this.evictOldest();
-    }
-
     const path = this.pathOf(id);
-    try {
-      writeFileSync(path, output, {
-        encoding: 'utf-8',
-        mode: 0o600,
-        flag: 'wx',
-      });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
-        throw error;
-      }
-      // Stored by an earlier or another process: handed out again as well.
-      const now = new Date();
-      utimesSync(path, now, now);
+    if (!this.handOutAgain(path, Buffer.byteLength(output))) {
+      this.makeRoom(OUTPUT_PREFIX);
+      replacePrivateFile(path, output);
     }
-
-    this.entries.set(id, { ...reference, path, createdAt: Date.now() });
-    return reference;
+    return { id, chars: output.length };
   }
 
   /**
@@ -394,53 +335,19 @@ export class PayloadStore {
     const content = Buffer.from(data, 'base64');
     const hash = createHash('sha256').update(content).digest('hex');
     const extension = MEDIA_EXTENSIONS[mimeType?.split(';')[0].trim().toLowerCase() ?? ''] ?? 'bin';
-    const directory = this.getPayloadDir();
-    const filename = `mcp_media_${hash}.${extension}`;
-    const path = join(directory, filename);
-    if (existsSync(path)) {
-      const now = new Date();
-      utimesSync(path, now, now); // handed out again, so not old
-    } else {
-      this.evictMedia(directory);
-      // Renamed into place: a write that fails half way leaves no file that
-      // looks complete.
-      const partial = `${path}.${process.pid}.tmp`;
-      try {
-        writeFileSync(partial, content, { mode: 0o600 });
-        renameSync(partial, path);
-      } finally {
-        rmSync(partial, { force: true });
-      }
+    const path = join(this.getPayloadDir(), `${MEDIA_PREFIX}${hash}.${extension}`);
+    if (!this.handOutAgain(path, content.length)) {
+      this.makeRoom(MEDIA_PREFIX, Date.now() - MEDIA_GRACE_MS);
+      replacePrivateFile(path, content);
     }
     return { path, bytes: content.length };
-  }
-
-  /** Make room for one more media file. */
-  private evictMedia(directory: string): void {
-    const files = readdirSync(directory).filter((name) => name.startsWith('mcp_media_'));
-    if (files.length < this.maxEntries) return;
-    const byAge = files
-      .flatMap((name) => {
-        const path = join(directory, name);
-        try {
-          return [{ path, savedAt: statSync(path).mtimeMs }];
-        } catch {
-          return []; // another process removed it
-        }
-      })
-      .sort((left, right) => left.savedAt - right.savedAt);
-    const recent = Date.now() - MEDIA_GRACE_MS;
-    for (const { path, savedAt } of byAge.slice(0, byAge.length - this.maxEntries + 1)) {
-      if (savedAt < recent) rmSync(path, { force: true });
-    }
   }
 
   read(
     id: string,
     options: { offset?: number; length?: number; all?: boolean } = {}
   ): PayloadReadResult {
-    const entry = this.getEntry(id);
-    const content = readFileSync(entry.path, 'utf-8');
+    const content = this.contentOf(id);
     const offset = Math.min(
       Math.max(0, Math.trunc(options.offset ?? 0)),
       content.length
@@ -473,8 +380,7 @@ export class PayloadStore {
       throw new Error('Payload search query must not be empty');
     }
 
-    const entry = this.getEntry(id);
-    const content = readFileSync(entry.path, 'utf-8');
+    const content = this.contentOf(id);
     const caseSensitive = options.caseSensitive ?? false;
     const maxMatches = Math.min(
       100,
@@ -527,7 +433,6 @@ export class PayloadStore {
   }
 
   destroy(): void {
-    this.entries.clear();
     if (this.payloadDir && this.removeDirectoryOnDestroy) {
       rmSync(this.payloadDir, { recursive: true, force: true });
     }

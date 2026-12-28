@@ -207,24 +207,33 @@ describe('a finished call whose output is not all data', () => {
     expect(wordy.output).toContain(JSON.stringify(rows(1)));
     expect(read(wordy.reference?.id)).toBe('word '.repeat(400));
 
-    // Each part would fit, but not both.
+    // Each part would fit, but not both: of the second there is what the first leaves room for.
     const both = captureCallResult(resultOf({ copy: 'x'.repeat(900) }, 'x'.repeat(900)), payloads, 1000);
     expect(both.output.length).toBeLessThan(1500);
-    expect(both.output).toContain('; 200 shown.');
+    expect(both.output).toContain('; 100 shown.');
     expect(JSON.parse(read(both.reference?.id))).toEqual({ copy: 'x'.repeat(900) });
 
     const plain = captureCallResult({ output: 'x'.repeat(2000) }, payloads, 1000);
     expect(read(plain.reference?.id)).toHaveLength(2000);
   });
 
-  it('comes whole while a pointer and a second call would cost more than it saves', () => {
-    // Up to half as long again as the limit; data and text alike.
-    const justOver = { output: 'x'.repeat(1500) };
-    expect(captureCallResult(justOver, payloads, 1000)).toEqual(justOver);
-    expect(captureCallResult({ output: 'x'.repeat(1501) }, payloads, 1000).reference?.chars).toBe(1501);
-    const data = resultOf(rows(50), 'Found 50');
-    expect(data.output.length).toBeGreaterThan(1000);
-    expect(captureCallResult(data, payloads, 1000)).toEqual({ output: data.output });
+  it('comes whole up to the threshold, data and text alike', () => {
+    const plain = { output: 'x'.repeat(1000) };
+    expect(captureCallResult(plain, payloads, 1000)).toEqual(plain);
+    expect(captureCallResult({ output: 'x'.repeat(1001) }, payloads, 1000).reference?.chars).toBe(1001);
+    const data = resultOf(rows(30), 'Found 30');
+    const { length } = data.output;
+    expect(captureCallResult(data, payloads, length)).toEqual({ output: data.output });
+    expect(captureCallResult(data, payloads, length - 2).reference).toBeDefined();
+  });
+
+  it('comes whole when it cannot be stored: the call was made', () => {
+    jest.spyOn(payloads, 'capture').mockImplementation(() => {
+      throw new Error('ENOSPC: no space left on device');
+    });
+    for (const result of [resultOf(rows(80), 'Found 80'), { output: 'x'.repeat(2000) }]) {
+      expect(captureCallResult(result, payloads, 1000)).toEqual({ output: result.output });
+    }
   });
 
   it('comes whole at any length from a tool whose answers are read in full', () => {

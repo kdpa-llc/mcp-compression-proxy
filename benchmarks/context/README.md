@@ -48,9 +48,9 @@ Characters, and in brackets the tools listed. Before is 1.6.1.
 
 ## Answers over the limit
 
-Lazy exposure, `cli.payloadThreshold` at its default of 10,000 characters. Each
-cell is what a client reads that shows its model the text of an answer, then
-what one reads that shows the structured content.
+Lazy exposure, `cli.payloadThreshold` at its default: 15,000 characters, and
+10,000 before. Each cell is what a client reads that shows its model the text
+of an answer, then what one reads that shows the structured content.
 
 | Answer | First answer, before | First answer | Calls to read it all, before | Calls | Characters read, before | Characters read |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -66,8 +66,8 @@ what one reads that shows the structured content.
 - **Now it is the beginning of the output, its size and the exact call for the
   rest**, the same in both forms. The benchmark makes only the calls the
   answers name, once going by the text and once by the structured content.
-- **An answer up to half as long again as the limit comes whole.** That is the
-  document of the first two rows: one call instead of three.
+- **An answer of up to 15,000 characters comes whole.** That is the document of
+  the first two rows: one call instead of three.
 - **Reading on costs what is read.** `read_output` used to return a page quoted
   as JSON, which made a page of JSON a fifth longer. With `all: true` the old
   version also returned the rest in one call (14,144, 21,377 and 72,321
@@ -80,11 +80,12 @@ grown to 30,000 tokens, with cached input at a tenth of the price. One more
 call then costs about 3,000 tokens, or 12,000 characters, for reading the
 conversation again.
 
-- **The beginning is a fifth of the limit** (`excerptChars`): 2,000 characters
-  show the outline of a document or the fields of a list's first items, which
-  is what it takes to choose between reading on, searching and shaping. Reading
-  on starts where it ends, so nothing is read twice.
-- **An answer is stored from one and a half times the limit** (`storedAbove`).
+- **The beginning is 2,000 characters** (`excerptChars`), which show the
+  outline of a document or the fields of a list's first items. That is what it
+  takes to choose between reading on, searching and shaping. Reading on starts
+  where it ends, so nothing is read twice. Whoever sets a limit under 10,000
+  gets a fifth of it.
+- **An answer is stored from 15,000 characters** (`DEFAULT_PAYLOAD_THRESHOLD`).
   Stored, it costs its beginning and the pointer, and for a reader who wants
   all of it the second call as well. If half the answers are read to the end,
   returning one whole is cheaper up to about 14,600 characters.

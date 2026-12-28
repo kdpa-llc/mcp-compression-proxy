@@ -2,12 +2,14 @@ import { describe, it, expect, afterEach, jest } from '@jest/globals';
 import {
   DEFAULT_PAYLOAD_THRESHOLD,
   PayloadStore,
+  excerptChars,
   interceptPayload,
   pagePosition,
   type OutputReader,
 } from '../../src/cli/payload-interceptor.js';
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -16,6 +18,7 @@ import {
   statSync,
   symlinkSync,
   utimesSync,
+  writeFileSync,
 } from 'fs';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
@@ -58,7 +61,7 @@ describe('PayloadInterceptor', () => {
     expect(readFileSync(filePath, 'utf-8')).toBe(output);
   });
 
-  it('should use the 10K default threshold when not specified', () => {
+  it('should use the default threshold when not specified', () => {
     const shortOutput = 'x'.repeat(DEFAULT_PAYLOAD_THRESHOLD);
     expect(interceptPayload(shortOutput)).toBe(shortOutput);
 
@@ -69,6 +72,12 @@ describe('PayloadInterceptor', () => {
     // Clean up
     const match = result.match(/Output saved to (.*?) \(/);
     if (match) createdFiles.push(match[1]);
+  });
+
+  it('gives 2,000 characters of an output over the limit, or a fifth of a limit that is low', () => {
+    expect([DEFAULT_PAYLOAD_THRESHOLD, 100_000, 10_000, 5000, 7, 0, -1].map(excerptChars)).toEqual([
+      2000, 2000, 2000, 1000, 1, 0, 0,
+    ]);
   });
 
   it('should use custom threshold', () => {
@@ -381,6 +390,15 @@ describe('PayloadInterceptor', () => {
       store.destroy();
     });
 
+    it('removes nothing when others have made room enough meanwhile', () => {
+      const store = new PayloadStore({ maxEntries: 4 });
+      const kept = ['one', 'two'].map((output) => store.pathOf(store.capture(output, 1).reference!.id));
+      for (const name of ['a', 'b']) symlinkSync(`${kept[0]}.gone`, store.pathOf(name.repeat(64)));
+      store.capture('three', 1);
+      expect(kept.map((path) => existsSync(path))).toEqual([true, true]);
+      store.destroy();
+    });
+
     it('keeps media whose path was given out just now, even past the limit', () => {
       const store = new PayloadStore({ maxEntries: 1 });
       const save = (text: string) =>
@@ -401,12 +419,48 @@ describe('PayloadInterceptor', () => {
       const store = new PayloadStore({ maxEntries: 2 });
       const first = store.capture('first payload', 1).reference!;
       const second = store.capture('second payload', 1).reference!;
+      // Not left to the clock of a file system that may count in milliseconds.
+      utimesSync(store.pathOf(first.id), new Date(1000), new Date(1000));
       const third = store.capture('third payload', 1).reference!;
 
       expect(() => store.read(first.id)).toThrow('not found');
       expect(store.read(second.id).content).toBe('second payload');
       expect(store.read(third.id).content).toBe('third payload');
 
+      store.destroy();
+    });
+
+    it('stores a payload again whose file was cut short', () => {
+      const store = new PayloadStore();
+      const output = 'an output of some length: ü';
+      const { id } = store.capture(output, 1).reference!;
+      const path = store.pathOf(id);
+      writeFileSync(path, output.slice(0, 10));
+      store.capture(output, 1);
+      expect(store.read(id, { all: true }).content).toBe(output);
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(readdirSync(dirname(path))).toHaveLength(1);
+      store.destroy();
+    });
+
+    it('makes its directory again when somebody has removed it', () => {
+      const directory = join(mkdtempSync(join(tmpdir(), 'mcp-payload-gone-')), 'payloads');
+      const store = new PayloadStore({ directory });
+      const { id } = store.capture('first output', 1).reference!;
+      rmSync(directory, { recursive: true });
+      expect(() => store.read(id)).toThrow('not found');
+      expect(store.read(store.capture('second output', 1).reference!.id).content).toBe('second output');
+      expect(statSync(directory).mode & 0o777).toBe(0o700);
+      rmSync(dirname(directory), { recursive: true, force: true });
+    });
+
+    it('stores one more than wanted when an old file cannot be removed', () => {
+      const store = new PayloadStore({ maxEntries: 1 });
+      const stuck = store.pathOf('a'.repeat(64));
+      mkdirSync(stuck);
+      const { id } = store.capture('an output', 1).reference!;
+      expect(store.read(id).content).toBe('an output');
+      expect(existsSync(stuck)).toBe(true);
       store.destroy();
     });
 

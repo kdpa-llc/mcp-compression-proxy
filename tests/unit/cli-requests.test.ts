@@ -546,7 +546,7 @@ it('builds the default CLI view with the daemon settings', async () => {
       env: fixture.env,
     });
     await view.view.connected();
-    expect(view.threshold()).toBe(10_000);
+    expect(view.threshold()).toBe(15_000);
     expect(view.policy()).toEqual({ noCompressPatterns: [], fallbackBehavior: 'original' });
     expect(view.view.backends.getAuthFailureConfirmer()).toBeUndefined();
 

@@ -187,7 +187,7 @@ export function listOf(chars: number): string {
   return text;
 }
 
-/** The answers measured: a little over the default limit of 10,000 characters, twice it, and far over. */
+/** The answers measured: long but within the default limit of 15,000 characters, over it, and far over. */
 export const ANSWERS: BackendAnswer[] = [
   { name: 'document, 13,065 chars', output: documentOf(13_065), structured: false },
   { name: 'the same, also as structured content', output: documentOf(13_065), structured: true },

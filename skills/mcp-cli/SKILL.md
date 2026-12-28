@@ -53,12 +53,13 @@ mcp-cli call github/list_issues '{"owner":"o","repo":"r"}' \
   of x, leaf types `string|number|integer|boolean|object|array|any`, `a|b` for
   one of those values, `?` for optional. JSON output is projected exactly;
   missing fields come back `null` and are listed in `meta.missing`.
-- `--where` keeps the list items relevant to a topic; it may return none.
+- `--where` keeps the items relevant to a topic, of the list that `--want`
+  names or else the output's main one; it may return none.
 - The full output is saved; `source.id` is its payload ID. What the tool said
   beside its data is in `text`, or when it is long in `textPayload`: its
   beginning (`start`) and the command for the rest (`next`).
 
-An output far over the size threshold (by more than half) is saved, and comes
+An output over 15,000 characters (`cli.payloadThreshold`) is saved, and comes
 back as its beginning followed by one line: the file, the full size, and the
 command for the rest.
 

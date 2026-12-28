@@ -18,7 +18,6 @@ import {
   DEFAULT_PAYLOAD_THRESHOLD,
   excerptChars,
   pagePosition,
-  storedAbove,
   type OutputReader,
 } from '../cli/payload-interceptor.js';
 import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
@@ -79,10 +78,10 @@ function outputReader(listed: boolean): OutputReader {
  * two calls they take: benchmarks/context has the numbers.
  */
 export const AUTO_DIRECT_CHARS = 4000;
+
 function digest(listed: string): string {
   return createHash('sha256').update(listed).digest('base64');
 }
-
 
 function text(message: string, isError = false): CallToolResult {
   return { content: [{ type: 'text', text: message }], ...(isError ? { isError: true } : {}) };
@@ -277,10 +276,10 @@ export class ProxySession {
 
   /** Take over a client whose last session had shown it these tools. */
   async resume(shown: Map<string, string>): Promise<void> {
+    this.shown = shown;
     const [exposure] = shown.get('')?.split(' ') ?? [];
     // Auto exposure had chosen once, for as long as the client stays.
     if (exposure === 'direct' || exposure === 'lazy') this.direct = exposure === 'direct';
-    this.shown = shown;
     const tools = await this.backendTools();
     this.watch();
     this.announceChanges(tools);
@@ -395,13 +394,12 @@ export class ProxySession {
    * their size and the call that returns the rest. A client shows its model
    * either the content or the structured content, so both say all of that.
    * Text and embedded files count together, since both end up in the client's
-   * context; images and links pass through beside them. A part is large when
-   * storing it pays, which is some way over the threshold.
+   * context; images and links pass through beside them.
    */
   private withinThreshold(result: CallToolResult): CallToolResult {
     const { payloadStore } = this.services;
-    const threshold = storedAbove(this.payloadThreshold());
-    const excerpt = { shown: excerptChars(this.payloadThreshold()), reader: this.reader() };
+    const threshold = this.payloadThreshold();
+    const excerpt = { shown: excerptChars(threshold), reader: this.reader() };
     const inline = inlineText(result);
     if (inline.length > threshold) {
       const data = structuredData(result);
@@ -450,7 +448,14 @@ export class ProxySession {
   ): Promise<CallToolResult> {
     try {
       const result = await this.executeBackendTool(serverName, toolName, args, options);
-      return readsWhole(this.view.config(), serverName, toolName) ? result : this.withinThreshold(result);
+      if (readsWhole(this.view.config(), serverName, toolName)) return result;
+      try {
+        return this.withinThreshold(result);
+      } catch (error) {
+        // The call was made, and its answer is better long than lost.
+        this.services.logger.warn({ serverName, toolName, error }, 'Could not store a large answer');
+        return result;
+      }
     } catch (error) {
       if (error instanceof CallCancelledError) {
         this.services.logger.info({ serverName, toolName }, 'Tool call cancelled by the client');

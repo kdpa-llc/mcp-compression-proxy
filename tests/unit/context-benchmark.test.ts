@@ -77,16 +77,16 @@ describe('what the proxy costs in context', () => {
   it('gives an answer over the limit for little more than its length', async () => {
     const costs: AnswerCost[] = [];
     for (const answer of ANSWERS) costs.push(await answerCost(answer));
-    const [near, repeated, twice, far] = costs;
+    const [within, repeated, over, far] = costs;
 
-    // A little over the limit: whole and in one call, whichever form a client shows.
-    expect(near).toMatchObject({ chars: 13065, calls: 1, read: { content: 13065, structured: 13065 } });
+    // Within the limit: whole and in one call, whichever form a client shows.
+    expect(within).toMatchObject({ chars: 13065, calls: 1, read: { content: 13065, structured: 13065 } });
     expect(repeated).toMatchObject({ calls: 1, read: { content: 13065 } });
     expect(repeated.read.structured).toBeLessThanOrEqual(13065 * 1.05);
 
-    for (const cost of [twice, far]) {
+    for (const cost of [over, far]) {
       for (const form of ['content', 'structured'] as const) {
-        // The first answer is the beginning, a fifth of the limit, and the call for the rest.
+        // The first answer is the beginning, 2,000 characters, and the call for the rest.
         expect(cost.first[form]).toBeGreaterThan(2000);
         expect(cost.first[form]).toBeLessThanOrEqual(2900);
         expect(cost.read[form]).toBeLessThanOrEqual(cost.chars * 1.035);
@@ -94,8 +94,8 @@ describe('what the proxy costs in context', () => {
       // Both forms name the same calls for what follows.
       expect(cost.read.content - cost.first.content).toBe(cost.read.structured - cost.first.structured);
     }
-    // Twice the limit: the rest comes in one call. Far over it: in pages.
-    expect(twice.calls).toBe(2);
+    // Up to two pages more: the rest comes in one call. Far over the limit: in pages.
+    expect(over.calls).toBe(2);
     expect(far.calls).toBe(6);
   });
 
