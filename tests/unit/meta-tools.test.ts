@@ -112,12 +112,12 @@ describe('MetaTools', () => {
       }));
       const catalog = {
         list: async () => tools,
-        find: async (server: string, tool: string) =>
+        find: async (server: string, tool: string): Promise<CatalogTool | undefined> =>
           server === OWN_SERVER && backendHas.includes(tool) ? tools[0] : undefined,
         describeUnknown,
         locate,
       };
-      return { ...setup(undefined, { catalog, own: { tools: () => [read, stats], call } }), call };
+      return { ...setup(undefined, { catalog, own: { tools: () => [read, stats], call } }), call, catalog };
     }
 
     it('are called through call_tool by either name, and not counted as a backend tool that was chosen', async () => {
@@ -165,6 +165,14 @@ describe('MetaTools', () => {
         ],
       });
       expect(usage.recordSelection).not.toHaveBeenCalled();
+    });
+
+    it('are there though a backend named like the proxy cannot be reached', async () => {
+      const { meta, call, catalog } = withOwn();
+      catalog.find = async () => Promise.reject(new Error("Server 'mcp-compression-proxy' is unavailable"));
+      const result = await meta.call(META_TOOLS.callTool, { server: OWN_SERVER, tool: 'read_output' });
+      expect(result.isError).toBeUndefined();
+      expect(call.mock.calls).toEqual([[read.name, {}, {}]]);
     });
 
     it('leave to a backend what is not theirs: its own tools, and other names', async () => {

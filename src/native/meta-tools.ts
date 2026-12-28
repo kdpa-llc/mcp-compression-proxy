@@ -197,14 +197,14 @@ export class MetaTools {
   /**
    * One of the proxy's own tools, asked for as a tool of its own server. A
    * backend may be the proxy itself under that name: a tool it really has is
-   * still its own.
+   * still its own. One that is out of reach has none.
    */
   private async own(server: string, tool: string) {
     const { own, catalog } = this.deps;
     if (!own || server !== OWN_SERVER) return undefined;
     const name = `${PREFIX}${tool}`;
     const definition = own.tools().find((entry) => entry.name === name);
-    if (!definition || (await catalog.find(server, tool))) return undefined;
+    if (!definition || (await catalog.find(server, tool).catch(() => undefined))) return undefined;
     return {
       definition,
       call: (args: Record<string, unknown>, options?: CallOptions) => own.call(name, args, options ?? {}),
