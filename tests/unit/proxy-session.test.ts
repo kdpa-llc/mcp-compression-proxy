@@ -973,6 +973,7 @@ describe('lastGoodConfig', () => {
     expect(config()).toBe(good);
     expect(config()).toBe(good);
     expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith({ error: 'Invalid JSON' }, expect.stringContaining('keeping the previous one'));
     expect(config()).toBe(good);
   });
 
@@ -982,7 +983,7 @@ describe('lastGoodConfig', () => {
       throw 'nope';
     }, logger);
     expect(config()).toBeNull();
-    expect(logger.warn).toHaveBeenCalledWith({ error: 'nope' }, expect.any(String));
+    expect(logger.warn).toHaveBeenCalledWith({ error: 'nope' }, expect.stringContaining('no servers run'));
   });
 
   it('tells its owner why the files cannot be used, and when they can again', () => {

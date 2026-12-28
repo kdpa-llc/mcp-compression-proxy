@@ -110,6 +110,7 @@ export class SessionHost {
 
     const session = new ProxySession(view, this.options.services, {
       toolsPageSize: Number.parseInt(request.env.MCP_TOOLS_PAGE_SIZE ?? '', 10),
+      instructions: view.setupHelp(),
     });
     const hosted: HostedSession = { session, view, socket, cwd: request.cwd, since: Date.now() };
     this.sessions.set(id, hosted);

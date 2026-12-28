@@ -280,6 +280,41 @@ describe('Config Loader', () => {
       );
     });
 
+    it('names the file, and says what to write instead', async () => {
+      const problem = async (config: unknown): Promise<string> => {
+        writeFileSync(join(testDir, 'servers.json'), JSON.stringify(config));
+        const { loadJSONServers } = await importLoader();
+        try {
+          loadJSONServers({ log: () => undefined });
+        } catch (error) {
+          return (error as Error).message;
+        }
+        return 'no error';
+      };
+      const server = { name: 'a', command: 'x' };
+
+      expect(await problem({ mcpServers: [], toolExposure: 'eager' })).toBe(
+        `Invalid server configuration in ${join(process.cwd(), 'servers.json')}:\n` +
+          '  - /toolExposure: must be one of "full", "lazy"\n    Found: "eager"'
+      );
+      expect(await problem({ mcpServers: [], toolExposur: 'lazy' })).toContain(
+        `root: has an unknown field "toolExposur". Did you mean 'toolExposure'`
+      );
+      // One mistake, one line: not what each of the choices misses.
+      const eitherOr = /servers\.json:\n {2}- \/mcpServers\/0: must have either "command" or "url"\n.*$/;
+      expect(await problem({ mcpServers: [{ name: 'a' }] })).toMatch(eitherOr);
+      expect(await problem({ mcpServers: [{ ...server, url: 'http://x' }] })).toMatch(eitherOr);
+      expect(await problem({ mcpServers: [], inheritEnv: 'yes' })).toMatch(
+        /servers\.json:\n {2}- \/inheritEnv: must be boolean or a list of names\n.*$/
+      );
+      expect(await problem({ mcpServers: [{ ...server, headers: {} }] })).toContain(
+        `in ${join(process.cwd(), 'servers.json')}: "a" sets headers`
+      );
+      expect(await problem({ mcpServers: [{ name: 'a', url: 'http://x', args: [] }] })).toContain(
+        `in ${join(process.cwd(), 'servers.json')}: "a" sets args`
+      );
+    });
+
     it('says what it found without repeating secrets', async () => {
       const lines: string[] = [];
       const failure = async (config: unknown): Promise<string> => {
@@ -288,9 +323,9 @@ describe('Config Loader', () => {
         try {
           loadJSONServers({ log: (line: string) => lines.push(line) });
         } catch (error) {
-          return (error as Error).message;
+          lines.push((error as Error).message);
         }
-        return 'no error';
+        return lines[lines.length - 1];
       };
       const env = { TOKEN: 'hunter2' };
 
@@ -305,7 +340,6 @@ describe('Config Loader', () => {
       );
       expect(await failure({ mcpServers: [{ name: 'x', command: 7 }] })).toContain('Found: 7');
       expect(await failure([1, 2])).toContain('Found: a list of 2');
-      expect(lines.join('\n')).toContain('Validation failed');
       expect(lines.join('\n')).not.toContain('hunter2');
     });
 
@@ -716,6 +750,40 @@ describe('Config Loader', () => {
 
       const elsewhere = createConfigLoader({ cwd: join(testDir, 'nowhere'), env: {} });
       expect(elsewhere()?.servers ?? []).toEqual([]);
+    });
+
+    it('reads files that it cannot use again only once they have changed', async () => {
+      mkdirSync(join(testDir, '.mcp-compression-proxy'), { recursive: true });
+      writeFileSync(join(testDir, '.mcp-compression-proxy', 'servers.json'), JSON.stringify({ mcpServers: [] }));
+      const project = join(testDir, 'servers.json');
+      writeFileSync(project, '{"mcpServers": 7}');
+      const { createConfigLoader } = await importLoader();
+      const lines: string[] = [];
+      const load = createConfigLoader({ log: (line: string) => lines.push(line) });
+      const problem = () => {
+        try {
+          return load();
+        } catch (error) {
+          return error;
+        }
+      };
+
+      expect(problem()).toMatchObject({ message: expect.stringContaining('/mcpServers: must be array') });
+      const logged = lines.length;
+      expect(logged).toBeGreaterThan(0);
+      expect(problem()).toBe(problem());
+      expect(lines).toHaveLength(logged);
+
+      writeFileSync(project, JSON.stringify({ mcpServers: [{ name: 'fixed', command: 'x' }] }));
+      expect(load()?.servers).toEqual([{ name: 'fixed', command: 'x' }]);
+
+      // What the system refuses may be allowed later without the file changing.
+      unlinkSync(project);
+      mkdirSync(project);
+      const refused = problem();
+      expect(refused).toMatchObject({ code: 'EISDIR' });
+      expect(problem()).not.toBe(refused);
+      rmdirSync(project);
     });
 
     it('appends shareIgnoreEnv patterns from both files', async () => {

@@ -135,11 +135,7 @@ async function runLocal(): Promise<void> {
   }
 
   const initial = config();
-  if (!initial) {
-    logger.warn(
-      'No valid configuration found. Server will start with no backend MCP servers. Please create a servers.json file to add MCP servers.'
-    );
-  } else {
+  if (initial) {
     const enabled = initial.servers.filter((server) => server.enabled !== false);
     logger.info(
       { total: initial.servers.length, enabled: enabled.length, servers: enabled.map((server) => server.name) },
@@ -158,6 +154,9 @@ async function runLocal(): Promise<void> {
     { catalogTtlMs: TOOL_CACHE_TTL_MS, loadConfig: loadJSONServersCached }
   );
   await view.current();
+  const instructions = view.setupHelp();
+  // What is wrong with a configuration has been logged.
+  if (instructions && !view.unusableConfig()) logger.warn(instructions);
 
   const session = new ProxySession(
     view,
@@ -168,7 +167,7 @@ async function runLocal(): Promise<void> {
       models,
       usageLogFile: join(runtimePaths.baseDir, 'search-usage.jsonl'),
     },
-    { toolsPageSize: Number.parseInt(process.env.MCP_TOOLS_PAGE_SIZE ?? '', 10) }
+    { toolsPageSize: Number.parseInt(process.env.MCP_TOOLS_PAGE_SIZE ?? '', 10), instructions }
   );
   session.warmSearch();
 

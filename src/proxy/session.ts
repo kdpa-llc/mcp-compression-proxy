@@ -108,6 +108,8 @@ function parseCursor(cursor: string | undefined): number | undefined {
 export interface ProxySessionOptions {
   /** Tools per `tools/list` page; a test can lower it to force pagination. */
   toolsPageSize?: number;
+  /** Shown to the client's model, by clients that do so. */
+  instructions?: string;
 }
 
 /** How long requests already received may take once the client has closed our input. */
@@ -146,7 +148,10 @@ export class ProxySession {
   ) {
     const { logger, compressionCache, payloadStore } = services;
 
-    this.server = new Server({ name: SERVER_NAME, version: VERSION }, { capabilities: { tools: { listChanged: true } } });
+    this.server = new Server(
+      { name: SERVER_NAME, version: VERSION },
+      { capabilities: { tools: { listChanged: true } }, instructions: options.instructions }
+    );
     this.sessions = new SessionManager(logger);
     this.stats = new StatsService(logger, view.backends, compressionCache, this.sessions, () =>
       view.config()

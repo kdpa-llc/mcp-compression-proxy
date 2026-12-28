@@ -2,6 +2,7 @@ import { readFileSync, existsSync, statSync, realpathSync } from 'fs';
 import { join, resolve } from 'path';
 import { configHomeDirectory } from './home-directory.js';
 import { describeJsonError } from './json-error.js';
+import { didYouMean } from '../search/nearest.js';
 import type { MCPServerConfig } from '../types/index.js';
 import { connectionSecrets, redactError } from '../utils/redact.js';
 import {
@@ -15,7 +16,7 @@ import {
   type ModelConfig,
   type CompressorConfig,
 } from './schema.js';
-import Ajv from 'ajv';
+import Ajv, { type ErrorObject } from 'ajv';
 
 // verbose: errors carry the value they are about; see describeInvalid.
 const ajv = new Ajv({ allErrors: true, verbose: true });
@@ -115,19 +116,40 @@ function describeInvalid(path: string, data: unknown): string {
   return /\/(env|headers|args|url|apiKey)(\/|$)/.test(path) ? `a ${typeof data}` : JSON.stringify(data);
 }
 
+/** What to write instead, where the validator only says that a value is wrong. */
+function describeRule({ keyword, message, params, parentSchema, schema }: ErrorObject): string | undefined {
+  switch (keyword) {
+    case 'enum':
+      return `must be one of ${(schema as unknown[]).map((value) => JSON.stringify(value)).join(', ')}`;
+    case 'additionalProperties': {
+      const { additionalProperty: unknown } = params as { additionalProperty: string };
+      const known = Object.keys((parentSchema as { properties: object }).properties);
+      return `has an unknown field "${unknown}".${didYouMean(unknown, known)}`;
+    }
+    case 'oneOf': {
+      const choices = schema as { required?: string[]; type?: string }[];
+      return choices[0].required
+        ? `must have either ${choices.map(({ required }) => `"${required}"`).join(' or ')}`
+        : `must be ${choices.map(({ type }) => (type === 'array' ? 'a list of names' : type)).join(' or ')}`;
+    }
+    default:
+      return message;
+  }
+}
+
 /**
  * Validates JSON config against schema
  */
-function validateConfig(config: unknown, log: Log): ServerConfigJSON {
+function validateConfig(config: unknown, filePath: string, log: Log): ServerConfigJSON {
   if (!validate(config)) {
-    const errors = validate.errors
-      ?.map(
+    const errors = (validate.errors as ErrorObject[])
+      // What each choice of a oneOf misses says less than what the choices are.
+      .filter(({ schemaPath }) => !schemaPath.includes('/oneOf/'))
+      .map(
         (err) =>
-          `  - ${err.instancePath || 'root'}: ${err.message}\n    Found: ${describeInvalid(err.instancePath, err.data)}`
-      )
-      .join('\n');
-    log(`[Config] Validation failed:\n${errors}`);
-    throw new Error(`Invalid server configuration:\n${errors}`);
+          `  - ${err.instancePath || 'root'}: ${describeRule(err)}\n    Found: ${describeInvalid(err.instancePath, err.data)}`
+      );
+    throw new Error(`Invalid server configuration in ${filePath}:\n${errors.join('\n')}`);
   }
 
   const validated = config as ServerConfigJSON;
@@ -161,12 +183,11 @@ function validateConfig(config: unknown, log: Log): ServerConfigJSON {
     if (server.url) {
       const offending = STDIO_ONLY_FIELDS.filter((field) => server[field] !== undefined);
       if (offending.length > 0) {
-        const message =
-          `Invalid server configuration: "${server.name}" sets ${offending.join(', ')} ` +
-          `alongside "url". Those fields configure a locally spawned process and have no ` +
-          `effect on a remote server; use "headers" to send credentials instead.`;
-        log(`[Config] Validation failed:\n  - ${message}`);
-        throw new Error(message);
+        throw new Error(
+          `Invalid server configuration in ${filePath}: "${server.name}" sets ${offending.join(', ')} ` +
+            `alongside "url". Those fields configure a locally spawned process and have no ` +
+            `effect on a remote server; use "headers" to send credentials instead.`
+        );
       }
       continue;
     }
@@ -175,11 +196,10 @@ function validateConfig(config: unknown, log: Log): ServerConfigJSON {
     // spawned server they would be dropped in silence - the same failure mode
     // that rejecting unknown keys was meant to end.
     if (server.headers !== undefined) {
-      const message =
-        `Invalid server configuration: "${server.name}" sets headers alongside "command". ` +
-        `Headers are only sent to a remote server; use "env" to pass values to a spawned one.`;
-      log(`[Config] Validation failed:\n  - ${message}`);
-      throw new Error(message);
+      throw new Error(
+        `Invalid server configuration in ${filePath}: "${server.name}" sets headers alongside "command". ` +
+          `Headers are only sent to a remote server; use "env" to pass values to a spawned one.`
+      );
     }
   }
 
@@ -246,7 +266,7 @@ function loadJSONConfig(filePath: string, env: NodeJS.ProcessEnv, log: Log): Ser
   try {
     content = readFileSync(filePath, 'utf-8');
     const parsed = withServerList(JSON.parse(content));
-    const validated = validateConfig(parsed, log);
+    const validated = validateConfig(parsed, filePath, log);
 
     // Expand environment variables
     const unresolved = new Set<string>();
@@ -654,41 +674,36 @@ function configSignature(context: ConfigContext): string {
     .join('|');
 }
 
-let configCache: { signature: string; result: ConfigResult } | null = null;
-
 /**
- * Cached wrapper around {@link loadJSONServers}.
- *
- * `tools/list` runs on every client refresh, and re-reading, re-validating and
- * re-logging both config files each time is pure overhead. The cache is keyed
- * on file mtime/size, so edits are still picked up without a restart.
- */
-export function loadJSONServersCached(): ConfigResult {
-  const signature = configSignature({});
-
-  if (configCache && configCache.signature === signature) {
-    return configCache.result;
-  }
-
-  const result = loadJSONServers();
-  configCache = { signature, result };
-  return result;
-}
-
-/**
- * A cached loader for one client's configuration, re-read only when its
- * files change; see {@link loadJSONServersCached}. Like it, it returns the
- * same object while nothing changed, so callers can compare by identity.
+ * A cached loader for one client's configuration. `tools/list` runs on every
+ * client refresh, and reading, validating and logging both files each time is
+ * pure overhead, so they are read again only when their time or size changes.
+ * While nothing changed it returns the same object, so callers can compare by
+ * identity, or throws the same error for files that cannot be used.
  */
 export function createConfigLoader(context: ConfigContext): () => ConfigResult {
-  let cache: { signature: string; result: ConfigResult } | undefined;
+  let last: { signature: string; result: ConfigResult; error?: unknown } | undefined;
   return () => {
     const signature = configSignature(context);
-    if (cache?.signature !== signature) {
-      cache = { signature, result: loadJSONServers(context) };
+    if (last?.signature !== signature) {
+      try {
+        last = { signature, result: loadJSONServers(context) };
+      } catch (error) {
+        // Such as a missing permission: that may change without the file.
+        if ((error as NodeJS.ErrnoException).code) throw error;
+        last = { signature, result: null, error };
+      }
     }
-    return cache.result;
+    if (last.error) throw last.error;
+    return last.result;
   };
+}
+
+let ownConfig = createConfigLoader({});
+
+/** The configuration of this process, cached; see {@link createConfigLoader}. */
+export function loadJSONServersCached(): ConfigResult {
+  return ownConfig();
 }
 
 /**
@@ -696,7 +711,7 @@ export function createConfigLoader(context: ConfigContext): () => ConfigResult {
  * within a single process.
  */
 export function clearConfigCache(): void {
-  configCache = null;
+  ownConfig = createConfigLoader({});
 }
 
 /**
