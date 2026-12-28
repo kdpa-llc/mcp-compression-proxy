@@ -142,7 +142,6 @@ function fakeManager() {
     withClient: jest.fn(async (name: string, operation: (context: ManagedClientContext) => Promise<unknown>) =>
       operation({ client: { name } as never, generation: 1, markFailure: () => undefined, invalidate: () => undefined })
     ),
-    getAuthRecoveryPolicy: (name: string) => ({ authErrorPatterns: [name], authRetryTools: [] }),
     getServerStatuses: () => current.map((server) => ({ name: server.name, connected: true })),
     disconnectAll: jest.fn(async () => undefined),
     hurry: jest.fn(),
@@ -246,6 +245,8 @@ describe('BackendPool', () => {
     await one.apply(
       configOf([git, { ...git, name: 'git', args: ['--later-wins'] }, { name: 'off', command: 'x', enabled: false }], {
         excludePatterns: ['git__push'],
+        authErrorPatterns: ['401'],
+        authRetryTools: ['git__status'],
       })
     );
 
@@ -257,10 +258,67 @@ describe('BackendPool', () => {
     await expect(one.withClient('nope', async () => 1)).rejects.toThrow("Server 'nope' is not configured. Configured: git.");
     expect(one.isToolExcluded('git', 'push')).toBe(true);
     expect(one.getExcludePatterns()).toEqual(['git__push']);
-    expect(one.getAuthRecoveryPolicy('git').authErrorPatterns).toEqual([slot]);
+    expect(one.getAuthRecoveryPolicy('git')).toEqual({ authErrorPatterns: ['401'], authRetryTools: ['git__status'] });
     expect(one.getAuthRecoveryPolicy('nope')).toEqual({ authErrorPatterns: [], authRetryTools: [] });
     expect(one.getAuthFailureConfirmer()).toBe(confirmer);
     expect(pool.client(client()).getAuthFailureConfirmer()).toBeUndefined();
+  });
+
+  it('waits for a backend that an edit replaces instead of failing the call', async () => {
+    const { manager, running, typed } = fakeManager();
+    const pool = new BackendPool(makeLogger(), { manager: typed });
+    const one = pool.client(client());
+    const fs = { name: 'fs', command: 'fs-mcp' };
+    await one.apply(configOf([git, fs]));
+
+    let stopped = (): void => undefined;
+    const oldOneGone = new Promise<void>((resolve) => (stopped = resolve));
+    const install = manager.install.getMockImplementation() as Install;
+    manager.install.mockImplementationOnce(async (servers) => {
+      await oldOneGone;
+      await install(servers);
+    });
+    manager.withClient.mockImplementation(async (name, operation) => {
+      if (!manager.getServerStatuses().some((status) => status.name === name)) {
+        throw new Error(`Server '${name}' is not configured`);
+      }
+      return operation({ client: { name } } as never);
+    });
+    const label = ({ client: called }: ManagedClientContext) => (called as unknown as { name: string }).name;
+
+    const edited = one.apply(
+      configOf([{ ...git, args: ['--verbose'] }, fs], { authErrorPatterns: ['401'], authRetryTools: ['git__status'] })
+    );
+    const call = one.withClient('git', async (context) => label(context));
+    // The policy is the new one from the start, or a failed login would pass for an answer.
+    expect(one.getAuthRecoveryPolicy('git')).toEqual({ authErrorPatterns: ['401'], authRetryTools: ['git__status'] });
+
+    stopped();
+    expect(await call).toMatch(/^git#/);
+    await edited;
+    expect(running()).toEqual(['fs', 'git']);
+  });
+
+  it('does not hold up calls to a server that an edit leaves alone', async () => {
+    const { manager, typed } = fakeManager();
+    const pool = new BackendPool(makeLogger(), { manager: typed });
+    const one = pool.client(client());
+    const fs = { name: 'fs', command: 'fs-mcp' };
+    await one.apply(configOf([git, fs]));
+    manager.install.mockImplementationOnce(() => new Promise(() => undefined)); // the old one never stops
+    void one.apply(configOf([{ ...git, args: ['--verbose'] }, fs]));
+    expect(await one.withClient('fs', async () => 'answered')).toBe('answered');
+  });
+
+  it('reports a backend under every name one client has for it', async () => {
+    const { typed } = fakeManager();
+    const pool = new BackendPool(makeLogger(), { manager: typed });
+    const one = pool.client(client());
+    await one.apply(configOf([git, { ...git, name: 'vcs' }]));
+    expect(one.getServerStatuses()).toEqual([
+      { name: 'git', connected: true },
+      { name: 'vcs', connected: true },
+    ]);
   });
 
   it("answers with each client's own call limit without splitting the backend they share", async () => {

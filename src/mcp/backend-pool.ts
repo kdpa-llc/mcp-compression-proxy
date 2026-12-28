@@ -150,6 +150,8 @@ export function backendSpec(
 interface PoolEntry {
   spec: BackendSpec;
   holders: Set<string>;
+  /** Whether the manager knows it yet: a backend it replaces stops first. */
+  inPlace: boolean;
   releaseTimer?: ReturnType<typeof setTimeout>;
 }
 
@@ -192,7 +194,7 @@ export class BackendPool {
     for (const spec of specs) {
       let entry = this.entries.get(spec.id);
       if (!entry) {
-        entry = { spec, holders: new Set() };
+        entry = { spec, holders: new Set(), inPlace: false };
         this.entries.set(spec.id, entry);
       }
       entry.holders.add(clientId);
@@ -224,6 +226,15 @@ export class BackendPool {
    */
   slotName(id: string): string | undefined {
     return this.entries.get(id)?.spec.config.name;
+  }
+
+  /** How a held backend runs, whether or not it is in place yet. */
+  configOf(id: string): ResolvedServerConfig | undefined {
+    return this.entries.get(id)?.spec.config;
+  }
+
+  isInPlace(id: string): boolean {
+    return this.entries.get(id)?.inPlace === true;
   }
 
   /** Every backend with the number of clients holding it. */
@@ -281,7 +292,9 @@ export class BackendPool {
   private sync(): Promise<void> {
     const run = async () => {
       if (this.closed) return;
-      await this.manager.install([...this.entries.values()].map((entry) => entry.spec.config));
+      const entries = [...this.entries.values()];
+      await this.manager.install(entries.map((entry) => entry.spec.config));
+      for (const entry of entries) entry.inPlace = true;
     };
     this.applying = this.applying.then(run, run);
     return this.applying;
@@ -423,14 +436,19 @@ export class PooledBackends implements BackendAccess {
     } while (ready !== this.catalogReady);
   }
 
-  withClient<T>(
+  /**
+   * Run an operation on a backend. After an edit of servers.json its
+   * replacement comes once the old one has stopped, and is waited for; the
+   * servers that the edit left alone are not held up.
+   */
+  async withClient<T>(
     serverName: string,
     operation: (context: ManagedClientContext) => Promise<T>
   ): Promise<T> {
+    const id = this.aliases.get(serverName);
+    if (id !== undefined && !this.pool.isInPlace(id)) await this.waitForCatalogReady();
     const slot = this.slot(serverName);
-    if (!slot) {
-      return Promise.reject(new Error(unknownServer(serverName, this.getConfiguredServerNames())));
-    }
+    if (!slot) throw new Error(unknownServer(serverName, this.getConfiguredServerNames()));
     return this.pool.manager.withClient(slot, operation);
   }
 
@@ -443,10 +461,12 @@ export class PooledBackends implements BackendAccess {
   }
 
   getAuthRecoveryPolicy(serverName: string): { authErrorPatterns: string[]; authRetryTools: string[] } {
-    const slot = this.slot(serverName);
-    return slot
-      ? this.pool.manager.getAuthRecoveryPolicy(slot)
-      : { authErrorPatterns: [], authRetryTools: [] };
+    const id = this.aliases.get(serverName);
+    const config = id === undefined ? undefined : this.pool.configOf(id);
+    return {
+      authErrorPatterns: [...(config?.authErrorPatterns ?? [])],
+      authRetryTools: [...(config?.authRetryTools ?? [])],
+    };
   }
 
   getAuthFailureConfirmer(): AuthFailureConfirmer | undefined {
@@ -461,17 +481,14 @@ export class PooledBackends implements BackendAccess {
     return this.connectTimeouts.get(serverName);
   }
 
-  /** The pool's status of each backend, under this client's name for it. */
+  /** The pool's status of each backend, under each name this client has for it. */
   getServerStatuses(): ServerStatus[] {
-    const names = new Map(
-      [...this.aliases.keys()].flatMap((alias) => {
-        const slot = this.slot(alias);
-        return slot ? [[slot, alias] as const] : [];
-      })
+    const statuses = new Map(
+      this.pool.manager.getServerStatuses().map((status) => [status.name, status])
     );
-    return this.pool.manager.getServerStatuses().flatMap((status) => {
-      const alias = names.get(status.name);
-      return alias ? [{ ...status, name: alias }] : [];
+    return [...this.aliases.keys()].flatMap((alias) => {
+      const status = statuses.get(this.slot(alias) ?? '');
+      return status ? [{ ...status, name: alias }] : [];
     });
   }
 
