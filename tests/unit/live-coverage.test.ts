@@ -105,13 +105,14 @@ describe('StatsService live coverage', () => {
       expect(coverage.originalChars).toBe(0);
     });
 
-    it('prefers the cached original over the live description', () => {
+    it('measures the description a server gives now, not the one that was compressed', () => {
       cache.saveCompressed('a', 'one', 'short', 'o'.repeat(500));
 
       const coverage = stats.computeCoverage([tools[0]]);
 
-      // 500 from the cache, not the 100-char live description.
-      expect(coverage.originalChars).toBe(500);
+      // Without the compression a client would be listed 100 characters, not 500.
+      expect(coverage.originalChars).toBe(100);
+      expect(coverage.estimatedTokensSaved).toBe(Math.round(95 / 4));
     });
 
     it('reflects a cleared cache immediately', () => {
@@ -188,10 +189,11 @@ describe('StatsService live coverage', () => {
     });
 
     it('compacts large savings counts', () => {
-      cache.saveCompressed('big', 'tool', 'c', 'x'.repeat(80_000));
+      const description = 'x'.repeat(80_000);
+      cache.saveCompressed('big', 'tool', 'c', description);
 
       const line = stats.formatCoverage(
-        stats.computeCoverage([{ serverName: 'big', toolName: 'tool' }])
+        stats.computeCoverage([{ serverName: 'big', toolName: 'tool', description }])
       );
 
       expect(line).toMatch(/~\d+\.\dk tokens saved/);

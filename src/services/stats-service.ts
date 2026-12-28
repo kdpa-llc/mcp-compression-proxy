@@ -310,11 +310,9 @@ export class StatsService {
     };
   }
 
-  /** How long a tool's description is, and how much of it a client gets listed. */
+  /** How long the description is that a server gives a tool now, and how much of it a client gets listed. */
   private lengths(tool: ObservedTool, config: ConfigResult): { original: number; listed: number } {
-    const { serverName, toolName, description } = tool;
-    const original =
-      this.compressionCache.getOriginalDescription(serverName, toolName, description) ?? description ?? '';
+    const { serverName, toolName, description: original = '' } = tool;
     // Of a tool with a description there is always something to list, if only nothing.
     const listed = this.compressionCache.getDescription(serverName, toolName, original, false, {
       noCompressPatterns: config?.noCompressPatterns,
