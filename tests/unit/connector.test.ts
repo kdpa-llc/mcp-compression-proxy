@@ -60,6 +60,7 @@ describe('Connector', () => {
     });
   });
   afterEach(async () => {
+    jest.restoreAllMocks();
     input.destroy(); // or a connector would go on looking for a daemon
     for (const daemon of running) await daemon.kill();
     rmSync(dir, { recursive: true, force: true });
@@ -182,12 +183,15 @@ describe('Connector', () => {
     });
     const { connector, backends, onEnd, ended } = connecting(relaunch);
     await connector.start();
-    for (const name of ['1', '2', '3']) {
+    const clock = Date.now;
+    for (const name of ['1', '2', '3', '4']) {
       expect(await ask('tools/list')).toMatchObject({ result: name });
       await lose(current);
+      // The first one does not count: that was more than a minute before.
+      if (name === '1') jest.spyOn(Date, 'now').mockImplementation(() => clock() + 61_000);
     }
     expect(await ask('tools/list')).toMatchObject({ result: 'own' });
-    expect(relaunch).toHaveBeenCalledTimes(2);
+    expect(relaunch).toHaveBeenCalledTimes(3);
 
     input.end();
     await ended;

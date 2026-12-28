@@ -35,6 +35,7 @@ import {
 } from '../services/shaped-call.js';
 import { StatsService } from '../services/stats-service.js';
 import type { IPCRequest, IPCResponse, RequestContext } from '../types/index.js';
+import { quieter } from '../utils/logger.js';
 import { stableJson } from '../utils/stable-json.js';
 import { toolArguments } from '../utils/tool-arguments.js';
 
@@ -67,7 +68,7 @@ export class CliView {
           this.model()?.embeddings?.score(query, tools) ?? Promise.resolve(undefined),
       },
     });
-    this.sessions = new SessionManager(services.logger);
+    this.sessions = new SessionManager(quieter(services.logger));
     this.stats = new StatsService(
       services.logger,
       view.backends,

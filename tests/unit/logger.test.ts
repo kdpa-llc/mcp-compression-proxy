@@ -1,5 +1,6 @@
 import { describe, it, expect } from '@jest/globals';
-import { describeLoggedError, loggerOptions } from '../../src/utils/logger.js';
+import { pino } from 'pino';
+import { describeLoggedError, loggerOptions, quieter } from '../../src/utils/logger.js';
 
 describe('describeLoggedError', () => {
   it('shows what an Error says, which JSON alone would drop', () => {
@@ -33,5 +34,23 @@ describe('loggerOptions', () => {
     const { serializers, ...options } = loggerOptions('name', level, 2);
     expect(options).toMatchObject({ name: 'name', level, transport: { options: { destination: 2 } } });
     expect(serializers?.error(new Error('boom'))).toEqual({ name: 'Error', message: 'boom', stack });
+  });
+
+  it('leaves the writing to a stream, if there is one', () => {
+    expect(loggerOptions('name', 'info').transport).toBeUndefined();
+  });
+});
+
+describe('quieter', () => {
+  it.each([
+    ['info', [['warn', 40]]],
+    ['debug', [['info', 20], ['debug', 20], ['warn', 40]]],
+  ])('at %s logs info as debug, and the rest as it is', (level, expected) => {
+    const lines: string[] = [];
+    const logger = quieter(pino(loggerOptions('name', level), { write: (line) => void lines.push(line) }));
+    logger.info({ n: 1 }, 'info');
+    logger.debug('debug');
+    logger.warn('warn');
+    expect(lines.map((line) => JSON.parse(line)).map(({ msg, level }) => [msg, level])).toEqual(expected);
   });
 });

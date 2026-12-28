@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { pino } from 'pino';
+import { prettyFactory } from 'pino-pretty';
 import { CompressionCache } from '../services/compression-cache.js';
 import { loadJSONServers, type ConfigResult } from '../config/loader.js';
 import { PayloadStore } from './payload-interceptor.js';
@@ -15,9 +16,10 @@ import type { ProxyServices } from '../proxy/view.js';
 import { SessionHost } from '../daemon/session-host.js';
 import { CliRequests, CliViews, cliViewFactory } from '../daemon/cli-requests.js';
 import { claimPidFile, removeDaemonFiles } from '../daemon/launcher.js';
+import { logFile } from '../daemon/log-file.js';
 import { serveRequests } from '../daemon/serve-requests.js';
 import { isAttachRequest, readLine, stringEnv } from '../daemon/protocol.js';
-import { loggerOptions } from '../utils/logger.js';
+import { LINE_FORMAT, loggerOptions, quieter } from '../utils/logger.js';
 import { VERSION } from '../version.js';
 
 const RUNTIME_PATHS = getDaemonRuntimePaths();
@@ -71,26 +73,29 @@ async function startDaemon(): Promise<void> {
     settingsError = error;
   }
   const logger = pino(
-    loggerOptions(
-      'mcp-cli-daemon',
-      process.env.LOG_LEVEL || settings?.daemonLogLevel || 'info',
-      LOG_FILE
-    )
+    loggerOptions('mcp-cli-daemon', process.env.LOG_LEVEL || settings?.daemonLogLevel || 'info'),
+    logFile(LOG_FILE, prettyFactory(LINE_FORMAT))
   );
-  if (settingsError) {
-    logger.warn({ error: settingsError }, 'Could not read servers.json; using default daemon settings');
-  }
+  // Nobody sees what goes to stderr here, so the log has to tell why it ended.
+  process.on('uncaughtExceptionMonitor', (error) =>
+    logger.fatal({ error, stack: error.stack?.split('\n') }, 'The daemon crashed')
+  );
 
   // Two clients may start a daemon at the same moment; the PID file decides
   // which one runs. The other would otherwise take over the socket and strand
-  // the first.
-  if (!(await claimPidFile(PID_FILE))) {
-    logger.info('Another daemon is already running; exiting');
-    process.exit(0);
-  }
+  // the first. It leaves no word in the log, which is the first one's now.
+  const { claimed, died } = await claimPidFile(PID_FILE);
+  if (!claimed) process.exit(0);
 
   const startTime = Date.now();
-  logger.info({ pid: process.pid, releaseId: RELEASE_ID, version: VERSION }, 'Daemon starting');
+  // Not `pid`, which every entry has and no line shows.
+  logger.info({ daemon: process.pid, releaseId: RELEASE_ID, version: VERSION }, 'Daemon starting');
+  if (died !== undefined) {
+    logger.warn({ daemon: died }, 'The daemon before this one was killed or crashed: it never shut down');
+  }
+  if (settingsError) {
+    logger.warn({ error: settingsError }, 'Could not read servers.json; using default daemon settings');
+  }
 
   const payloadStore = new PayloadStore({ directory: PAYLOAD_DIR, removeDirectoryOnDestroy: false });
   const compressionCache = new CompressionCache(logger);
@@ -107,7 +112,7 @@ async function startDaemon(): Promise<void> {
   });
   // Backends outlive a client by a minute, so one that reconnects - an MCP
   // client restarting, a CLI view expiring and coming back - finds them warm.
-  const pool = new BackendPool(logger, { releaseGraceMs: 60_000 });
+  const pool = new BackendPool(quieter(logger), { releaseGraceMs: 60_000 });
   const services: ProxyServices = {
     logger,
     payloadStore,
@@ -225,7 +230,7 @@ async function startDaemon(): Promise<void> {
   }
 
   server.listen(SOCKET_PATH, () => {
-    logger.info({ socketPath: SOCKET_PATH, pid: process.pid }, 'Daemon listening');
+    logger.info({ socketPath: SOCKET_PATH }, 'Daemon listening');
     // Signal readiness by writing a ready marker
     fs.writeFileSync(READY_FILE, String(Date.now()), 'utf-8');
   });
@@ -245,8 +250,9 @@ async function startDaemon(): Promise<void> {
     } catch (error) {
       logger.error({ error }, 'Error while shutting down');
     }
-    await removeDaemonFiles(process.pid, RUNTIME_PATHS).catch(() => undefined);
+    // Before the next daemon can start, and write to the same log.
     logger.info('Daemon stopped');
+    await removeDaemonFiles(process.pid, RUNTIME_PATHS).catch(() => undefined);
     process.exit(0);
   }
 
@@ -254,8 +260,6 @@ async function startDaemon(): Promise<void> {
   process.on('SIGINT', () => void shutdown('SIGINT'));
 }
 
-// Entry point when run directly
-startDaemon().catch((error) => {
-  console.error('Failed to start daemon:', error);
-  process.exit(1);
-});
+// Entry point when run directly. If it fails, that ends the process like any
+// other crash, and the log says why.
+void startDaemon();

@@ -67,6 +67,7 @@ tests/
 │   ├── live-coverage.test.ts              # Coverage stats and formatting
 │   ├── logger.test.ts                     # Errors that say something in the log
 │   ├── local-model.test.ts                # Needle bridge client, embedding index
+│   ├── log-file.test.ts                   # The daemon's log: small, private, followed
 │   ├── meta-tools.test.ts                 # search/get/call/suggest/shape/audit tools
 │   ├── openai-compressor.test.ts          # Compressor endpoint
 │   ├── output-shaper.test.ts              # --want / --where
@@ -88,6 +89,7 @@ tests/
 │   ├── start-cost.test.ts                    # A client of the daemon loads no more than it needs
 │   ├── cli-daemon-lifecycle.test.ts          # ⭐ Drives the built mcp-cli binary
 │   ├── cli-search.test.ts                    # Search, exclusion, shaping, suggest, describe, install-skill
+│   ├── daemon-log.test.ts                    # What the daemon logs, and mcp-cli shows of it
 │   ├── daemon-survival.test.ts               # Clients and the daemon, each killed under the other
 │   ├── lazy-mode.test.ts                     # Native proxy with toolExposure: lazy
 │   ├── live-tools.test.ts                    # tools/list_changed, from a server and from servers.json
