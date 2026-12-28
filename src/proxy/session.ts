@@ -110,6 +110,9 @@ export interface ProxySessionOptions {
   toolsPageSize?: number;
 }
 
+/** How long requests already received may take once the client has closed our input. */
+export const LAST_ANSWERS_MS = 10_000;
+
 /**
  * One MCP client's session with the proxy: the tools it is shown, the calls
  * it makes, and its expanded-tool state.
@@ -209,9 +212,15 @@ export class ProxySession {
     return answer.finally(() => this.unanswered.delete(answer));
   }
 
-  /** Settles once the requests received so far are answered, or after `ms`. */
+  /** Settles once the requests received so far are answered, or gives up on them after `ms`. */
   async answered(ms: number): Promise<void> {
-    await settledWithin(Promise.allSettled(this.unanswered), ms);
+    // Input that ends together with its last request ends before the SDK has
+    // handed that request to its handler.
+    await new Promise((resolve) => setImmediate(resolve));
+    if (!(await settledWithin(Promise.allSettled(this.unanswered), ms))) {
+      const { size } = this.unanswered;
+      this.services.logger.warn({ unanswered: size }, 'The client closed its input; not waiting any longer');
+    }
     // The answers themselves are sent just after their handlers finish.
     await new Promise((resolve) => setImmediate(resolve));
   }

@@ -6,6 +6,7 @@ import { unlinkSync, existsSync } from 'fs';
 import { randomUUID } from 'crypto';
 import { NO_TIMEOUT, sendRequest, isDaemonRunning } from '../../src/cli/ipc-client.js';
 import type { IPCRequest, IPCResponse } from '../../src/types/index.js';
+import { MAX_MESSAGE_BYTES } from '../../src/utils/line-splitter.js';
 
 describe('IPC Client', () => {
   const socketPath = join(tmpdir(), `mcp-test-${randomUUID()}.sock`);
@@ -85,6 +86,11 @@ describe('IPC Client', () => {
       await sendRequest(socketPath, 'search', { query: 'file' });
 
       expect(receivedParams).toEqual({ query: 'file' });
+    });
+
+    it('refuses a request longer than the daemon reads, instead of a broken pipe', async () => {
+      const big = 'x'.repeat(MAX_MESSAGE_BYTES);
+      await expect(sendRequest(socketPath, 'call', { big }, NO_TIMEOUT)).rejects.toThrow('larger than 64 MB');
     });
 
     it('should reject when daemon is not running', async () => {

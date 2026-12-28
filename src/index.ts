@@ -13,13 +13,15 @@ import { isManagedRouterConfigured } from './cli/runtime-mode.js';
 import { ModelRegistry } from './models/model-registry.js';
 import { answerInsteadOfStarting, unknownOptions } from './proxy/command-line.js';
 import { refuseOwnProxy } from './proxy/own-backend.js';
-import { ProxySession } from './proxy/session.js';
+import { LAST_ANSWERS_MS, ProxySession } from './proxy/session.js';
 import { ClientView } from './proxy/client-view.js';
 import { lastGoodConfig } from './proxy/view.js';
 import { connectToDaemon } from './daemon/connect.js';
 import { launchDaemon } from './daemon/launcher.js';
 import { stringEnv } from './daemon/protocol.js';
+import { MAX_MESSAGE_BYTES } from './utils/line-splitter.js';
 import { loggerOptions } from './utils/logger.js';
+import { flushedWithin } from './utils/settled-within.js';
 import { VERSION } from './version.js';
 
 /**
@@ -43,9 +45,6 @@ const logger = pino(loggerOptions('mcp-compression-proxy', process.env.LOG_LEVEL
  * changed backend surfaces almost immediately.
  */
 const TOOL_CACHE_TTL_MS = 3000;
-
-/** How long requests already received may take once the client has closed our input. */
-const LAST_ANSWERS_MS = 10_000;
 
 /** A daemon the proxy starts itself exits after this long with no client. */
 const DEFAULT_DAEMON_IDLE_SECONDS = '1800';
@@ -95,8 +94,11 @@ async function runViaDaemon(): Promise<boolean> {
   logger.info({ session: result.session }, 'Attached to the shared daemon');
   void result.closed.then(() => {
     logger.info('Daemon connection closed');
+    await flushedWithin(process.stdout, LAST_ANSWERS_MS);
     process.exit(0);
   });
+  // Nobody reads the answers any more.
+  process.stdout.on('error', () => process.exit(0));
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => process.exit(0));
   }
@@ -203,7 +205,10 @@ async function runLocal(): Promise<void> {
   for (const event of ['end', 'close'] as const) {
     process.stdin.once(event, () => {
       clientGone = true;
-      void session.answered(LAST_ANSWERS_MS).then(() => shutdown('client disconnected'));
+      void session
+        .answered(LAST_ANSWERS_MS)
+        .then(() => flushedWithin(process.stdout, LAST_ANSWERS_MS))
+        .then(() => shutdown('client disconnected'));
     });
   }
   session.server.onclose = () => {
@@ -221,7 +226,9 @@ async function runLocal(): Promise<void> {
     });
   }
 
-  await session.connect(new StdioServerTransport());
+  await session.connect(
+    new StdioServerTransport(process.stdin, process.stdout, { maxBufferSize: MAX_MESSAGE_BYTES })
+  );
   logger.info('MCP Compression Proxy Server ready and connected to stdio');
 }
 

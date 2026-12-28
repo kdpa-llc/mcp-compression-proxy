@@ -11,6 +11,7 @@ import type {
 import type { Logger } from 'pino';
 import { matchesIgnorePattern, type ConfigResult } from '../config/loader.js';
 import { connectionSecrets, redactError } from '../utils/redact.js';
+import { MAX_MESSAGE_BYTES } from '../utils/line-splitter.js';
 import { LONGEST_TIMEOUT_MS } from '../utils/settled-within.js';
 import { SERVER_NAME, VERSION } from '../version.js';
 
@@ -316,6 +317,7 @@ export class MCPClientManager {
     }
 
     return new StdioClientTransport({
+      maxBufferSize: MAX_MESSAGE_BYTES,
       command,
       args: config.args,
       env: buildServerEnv(config),

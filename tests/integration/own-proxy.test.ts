@@ -6,6 +6,7 @@ import { join } from 'path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { CONFIG_CHAIN_ENV, extendedConfigChain } from '../../src/config/config-chain.js';
+import { pipeRequests } from '../helpers/pipe-requests.js';
 import { testProcessEnv } from '../helpers/test-process-env.js';
 
 /**
@@ -63,6 +64,14 @@ describe('a servers.json that lists the proxy itself', () => {
     await expect(listTools('mcp-compression-proxy', { [CONFIG_CHAIN_ENV]: chain })).rejects.toThrow(
       'This entry starts the proxy itself'
     );
+  }, 30000);
+
+  it('answers a script below it that closes its side at once', async () => {
+    const below = { ...env, [CONFIG_CHAIN_ENV]: '0123456789abcdef' };
+    const call = { method: 'tools/call', params: { name: 'mock__tool_000', arguments: {} } };
+    const answers = await pipeRequests(below, home, [{ method: 'ping' }, call]);
+    expect(answers.map(({ id }) => id).sort()).toEqual([0, 1, 2]);
+    expect(JSON.stringify(answers)).toContain('tool_000 executed successfully');
   }, 30000);
 
   it('is named by doctor, with the file to correct', async () => {
