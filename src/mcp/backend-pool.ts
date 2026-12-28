@@ -8,6 +8,7 @@ import type { MCPServerConfig, ServerStatus } from '../types/index.js';
 import { stableJson } from '../utils/stable-json.js';
 import type { BackendAccess } from './backend-access.js';
 import {
+  DEFAULT_CONNECT_TIMEOUT_SECONDS,
   MCPClientManager,
   buildServerEnv,
   resolveServerConfig,
@@ -172,8 +173,8 @@ export class BackendPool {
   }
 
   /**
-   * Make these the backends a client holds. Resolves once new ones have
-   * connected or failed to, so a caller can wait before listing tools.
+   * Make these the backends a client holds. Resolves once they are in place
+   * and connecting; see MCPClientManager.connected.
    */
   hold(clientId: string, specs: BackendSpec[]): Promise<void> {
     const next = new Set(specs.map((spec) => spec.id));
@@ -225,6 +226,11 @@ export class BackendPool {
     }));
   }
 
+  /** Give backends no more time to stop by themselves; see MCPClientManager.hurry. */
+  hurry(): void {
+    this.manager.hurry();
+  }
+
   async close(): Promise<void> {
     this.closed = true;
     for (const entry of this.entries.values()) {
@@ -260,11 +266,11 @@ export class BackendPool {
     entry.releaseTimer.unref?.();
   }
 
-  /** Bring the manager in line with the entries, one reconcile at a time. */
+  /** Bring the manager in line with the entries, one change at a time. */
   private sync(): Promise<void> {
     const run = async () => {
       if (this.closed) return;
-      await this.manager.reconcile([...this.entries.values()].map((entry) => entry.spec.config));
+      await this.manager.install([...this.entries.values()].map((entry) => entry.spec.config));
     };
     this.applying = this.applying.then(run, run);
     return this.applying;
@@ -281,6 +287,9 @@ export class PooledBackends implements BackendAccess {
   private catalogRevision = 0;
   private catalogReady: Promise<void> = Promise.resolve();
   private excludePatterns: string[] = [];
+  private callTimeouts = new Map<string, number | undefined>();
+  private connectTimeouts = new Map<string, number | undefined>();
+  private readonly toolsListeners = new Set<() => void>();
   private watchTimer: ReturnType<typeof setInterval> | undefined;
   private released = false;
 
@@ -290,9 +299,12 @@ export class PooledBackends implements BackendAccess {
     private readonly options: { authConfirmer?: () => AuthFailureConfirmer | undefined }
   ) {}
 
-  /** Hold the backends this configuration describes and apply its exclusions. */
-  apply(config: ConfigResult): Promise<void> {
-    if (this.released) return Promise.resolve();
+  /**
+   * Hold the backends this configuration describes and apply its exclusions.
+   * Resolves once they have connected or failed to.
+   */
+  async apply(config: ConfigResult): Promise<void> {
+    if (this.released) return;
     // A later entry with the same name wins, as it always has.
     const servers = new Map(
       (config?.servers ?? [])
@@ -304,13 +316,31 @@ export class PooledBackends implements BackendAccess {
       : [];
     this.aliases = new Map([...servers.keys()].map((name, index) => [name, specs[index].id]));
     this.excludePatterns = [...(config?.excludePatterns ?? [])];
+    // How long this client waits, not what the backend is: clients with
+    // different limits still share it.
+    this.callTimeouts = new Map(
+      [...servers].map(([name, server]) => [name, server.callTimeout ?? config?.callTimeout])
+    );
+    // The default is for servers that fail to start; only one raised for slow
+    // servers says that they are worth waiting for.
+    const raised = (config?.defaultTimeout ?? 0) > DEFAULT_CONNECT_TIMEOUT_SECONDS;
+    this.connectTimeouts = new Map(
+      [...servers].map(([name, server]) => [
+        name,
+        server.timeout || (raised ? config?.defaultTimeout : undefined),
+      ])
+    );
     const key = stableJson([[...this.aliases].sort(), this.excludePatterns]);
     if (key !== this.catalogKey) {
       this.catalogKey = key;
       this.catalogRevision += 1;
     }
     this.catalogReady = this.pool.hold(this.context.id, specs);
-    return this.catalogReady;
+    for (const listener of this.toolsListeners) listener();
+    await this.catalogReady;
+    await this.pool.manager.connected(
+      specs.flatMap((spec) => this.pool.slotName(spec.id) ?? [])
+    );
   }
 
   /**
@@ -349,7 +379,27 @@ export class PooledBackends implements BackendAccess {
     return this.catalogRevision;
   }
 
-  /** Do not list aliases whose replacement connections are still reconciling. */
+  getToolsRevision(serverName: string): number | undefined {
+    const slot = this.slot(serverName);
+    return slot === undefined ? undefined : this.pool.manager.getToolsRevision(slot);
+  }
+
+  /**
+   * Be told when the tools of one of this client's backends may have changed,
+   * or its configuration was applied anew.
+   */
+  onToolsChanged(listener: () => void): () => void {
+    this.toolsListeners.add(listener);
+    const stop = this.pool.manager.onToolsChanged((slot) => {
+      if ([...this.aliases.keys()].some((name) => this.slot(name) === slot)) listener();
+    });
+    return () => {
+      this.toolsListeners.delete(listener);
+      stop();
+    };
+  }
+
+  /** Do not list aliases whose replacements are not in place yet. */
   async waitForCatalogReady(): Promise<void> {
     let ready: Promise<void>;
     do {
@@ -390,6 +440,14 @@ export class PooledBackends implements BackendAccess {
 
   getAuthFailureConfirmer(): AuthFailureConfirmer | undefined {
     return this.options.authConfirmer?.();
+  }
+
+  getCallTimeout(serverName: string): number | undefined {
+    return this.callTimeouts.get(serverName);
+  }
+
+  getConnectTimeout(serverName: string): number | undefined {
+    return this.connectTimeouts.get(serverName);
   }
 
   /** The pool's status of each backend, under this client's name for it. */

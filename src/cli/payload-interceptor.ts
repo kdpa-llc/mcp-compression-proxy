@@ -6,9 +6,11 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'fs';
 import { join } from 'path';
@@ -52,6 +54,23 @@ export interface PayloadFindResult {
   matches: PayloadFindMatch[];
   truncated: boolean;
 }
+
+/** A media file is not removed sooner: its path is in an answer someone is reading. */
+const MEDIA_GRACE_MS = 60_000;
+
+/** File extensions for the media types tools commonly return. */
+const MEDIA_EXTENSIONS: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/svg+xml': 'svg',
+  'audio/mpeg': 'mp3',
+  'audio/wav': 'wav',
+  'audio/ogg': 'ogg',
+  'application/pdf': 'pdf',
+  'application/zip': 'zip',
+};
 
 interface PayloadEntry extends PayloadReference {
   hash: string;
@@ -138,10 +157,16 @@ export class PayloadStore {
     const directory = this.getPayloadDir();
     for (const filename of readdirSync(directory)) {
       const match = filename.match(/^mcp_output_([a-f0-9]{16,64})\.txt$/);
-      if (!match || this.entries.has(match[1])) continue;
+      if (!match) continue;
       const path = join(directory, filename);
       try {
         const stat = statSync(path);
+        const known = this.entries.get(match[1]);
+        if (known) {
+          // Another process sharing the directory may have handed it out again.
+          known.createdAt = stat.mtimeMs;
+          continue;
+        }
         this.entries.set(match[1], {
           id: match[1],
           path,
@@ -181,6 +206,10 @@ export class PayloadStore {
     const id = hash;
     const existing = this.entries.get(id);
     if (existing && existing.hash === hash && existsSync(existing.path)) {
+      // Handed out again, so not the next to go.
+      const now = new Date();
+      utimesSync(existing.path, now, now);
+      existing.createdAt = now.getTime();
       return {
         output: this.referenceMessage(existing),
         reference: existing,
@@ -207,6 +236,9 @@ export class PayloadStore {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
         throw error;
       }
+      // Stored by an earlier or another process: handed out again as well.
+      const now = new Date();
+      utimesSync(path, now, now);
     }
 
     const entry: PayloadEntry = {
@@ -227,8 +259,60 @@ export class PayloadStore {
   private referenceMessage(reference: PayloadReference): string {
     return (
       `Output saved to ${reference.path} (${reference.chars} chars). ` +
-      `Payload ID: ${reference.id}. Use mcp_find_output or mcp_read_output to inspect it.`
+      `Payload ID: ${reference.id}. Use find_output or read_output to inspect it ` +
+      '(with mcp-cli: output find, output read).'
     );
+  }
+
+  /**
+   * Keep a binary part of a result - an image, audio, a file - as a file a
+   * caller without the bytes can open. Bounded like payloads: past the entry
+   * limit the oldest is removed, once whoever was given its path has had a
+   * minute to use it.
+   */
+  saveMedia(data: string, mimeType: string | undefined): { path: string; bytes: number } {
+    const content = Buffer.from(data, 'base64');
+    const hash = createHash('sha256').update(content).digest('hex');
+    const extension = MEDIA_EXTENSIONS[mimeType?.split(';')[0].trim().toLowerCase() ?? ''] ?? 'bin';
+    const directory = this.getPayloadDir();
+    const filename = `mcp_media_${hash}.${extension}`;
+    const path = join(directory, filename);
+    if (existsSync(path)) {
+      const now = new Date();
+      utimesSync(path, now, now); // handed out again, so not old
+    } else {
+      this.evictMedia(directory);
+      // Renamed into place: a write that fails half way leaves no file that
+      // looks complete.
+      const partial = `${path}.${process.pid}.tmp`;
+      try {
+        writeFileSync(partial, content, { mode: 0o600 });
+        renameSync(partial, path);
+      } finally {
+        rmSync(partial, { force: true });
+      }
+    }
+    return { path, bytes: content.length };
+  }
+
+  /** Make room for one more media file. */
+  private evictMedia(directory: string): void {
+    const files = readdirSync(directory).filter((name) => name.startsWith('mcp_media_'));
+    if (files.length < this.maxEntries) return;
+    const byAge = files
+      .flatMap((name) => {
+        const path = join(directory, name);
+        try {
+          return [{ path, savedAt: statSync(path).mtimeMs }];
+        } catch {
+          return []; // another process removed it
+        }
+      })
+      .sort((left, right) => left.savedAt - right.savedAt);
+    const recent = Date.now() - MEDIA_GRACE_MS;
+    for (const { path, savedAt } of byAge.slice(0, byAge.length - this.maxEntries + 1)) {
+      if (savedAt < recent) rmSync(path, { force: true });
+    }
   }
 
   read(
@@ -280,15 +364,26 @@ export class PayloadStore {
       2000,
       Math.max(0, Math.trunc(options.contextChars ?? 200))
     );
-    const haystack = caseSensitive ? content : content.toLowerCase();
-    const needle = caseSensitive ? query : query.toLowerCase();
+    // Not by lower-casing the content: that changes the length of some
+    // letters, and every offset after one would then point at the wrong text.
+    const pattern = new RegExp(
+      query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+      caseSensitive ? 'g' : 'gi'
+    );
     const matches: PayloadFindMatch[] = [];
-    let fromIndex = 0;
+    let truncated = false;
+    let line = 1;
+    let counted = 0;
 
-    while (matches.length < maxMatches) {
-      const offset = haystack.indexOf(needle, fromIndex);
-      if (offset === -1) break;
-
+    for (const found of content.matchAll(pattern)) {
+      if (matches.length === maxMatches) {
+        truncated = true;
+        break;
+      }
+      const offset = found.index;
+      for (; counted < offset; counted++) {
+        if (content.charCodeAt(counted) === 10) line++;
+      }
       const contextStart = Math.max(0, offset - contextChars);
       const contextEnd = Math.min(
         content.length,
@@ -296,11 +391,10 @@ export class PayloadStore {
       );
       matches.push({
         offset,
-        line: content.slice(0, offset).split('\n').length,
-        match: content.slice(offset, offset + query.length),
+        line,
+        match: found[0],
         context: content.slice(contextStart, contextEnd),
       });
-      fromIndex = offset + Math.max(1, query.length);
     }
 
     return {
@@ -308,7 +402,7 @@ export class PayloadStore {
       query,
       totalChars: content.length,
       matches,
-      truncated: haystack.indexOf(needle, fromIndex) !== -1,
+      truncated,
     };
   }
 

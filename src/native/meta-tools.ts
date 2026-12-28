@@ -1,12 +1,15 @@
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { PayloadStore } from '../cli/payload-interceptor.js';
-import type { CatalogTool } from '../mcp/tool-catalog.js';
+import type { CallOptions } from '../mcp/tool-call-executor.js';
+import type { CatalogTool, UnavailableServer } from '../mcp/tool-catalog.js';
 import type { ModelBackend } from '../models/types.js';
 import type { ToolSearch } from '../search/tool-search.js';
 import type { UsageLog } from '../search/usage-log.js';
 import { CallSuggester } from '../services/call-suggester.js';
 import { auditCompression } from '../services/compression-audit.js';
-import { readShapeSpec, shapeAndStore, shapeCompletedCall } from '../services/shaped-call.js';
+import { readShapeSpec, shapeAndStore, shapeCallResult } from '../services/shaped-call.js';
+import type { TextResult } from '../services/result-content.js';
+import { toolArguments } from '../utils/tool-arguments.js';
 
 const PREFIX = 'mcp-compression-proxy__';
 
@@ -47,7 +50,8 @@ const DEFINITIONS: Record<string, Tool> = {
   },
   [META_TOOLS.getTool]: {
     name: META_TOOLS.getTool,
-    description: "Get one backend tool's full description, input schema and annotations.",
+    description:
+      "Get one backend tool's full description, input schema, annotations and, if the server declares it, the outputSchema of its results (field names to use in want).",
     inputSchema: {
       type: 'object',
       properties: { server: { type: 'string' }, tool: { type: 'string' } },
@@ -131,6 +135,8 @@ export interface MetaToolDeps {
   /** Current client default; undefined keeps ToolSearch's default. */
   searchLimit?(): number | undefined;
   usage?: UsageLog;
+  /** Configured servers that cannot be reached, so an empty search is not misread. */
+  unavailable?(): UnavailableServer[];
   compression: {
     getCompressedDescription(serverName: string, toolName: string, liveOriginal?: string): string | undefined;
     applySchemaDescriptions?<T>(serverName: string, toolName: string, schema: T, liveOriginal?: string): T;
@@ -143,37 +149,28 @@ export interface MetaToolDeps {
   /** Embeddings for the audit, cached when the model has an index; defaults to model(). */
   embedder?(): Pick<ModelBackend, 'embed'> | undefined;
   /** A backend call as the client would see it, payload capture applied. */
-  callBackend(server: string, tool: string, args: Record<string, unknown>): Promise<CallToolResult>;
-  /** A backend call's joined text, for shaping. */
-  executeText(server: string, tool: string, args: Record<string, unknown>): Promise<{ output: string; isError?: boolean }>;
+  callBackend(
+    server: string,
+    tool: string,
+    args: Record<string, unknown>,
+    options?: CallOptions
+  ): Promise<CallToolResult>;
+  /** A backend call reduced to text and structured data, for shaping. */
+  executeText(
+    server: string,
+    tool: string,
+    args: Record<string, unknown>,
+    options?: CallOptions
+  ): Promise<TextResult>;
 }
 
+/** Not indented: a model reads it as well, and it is a third shorter. */
 function json(value: unknown): CallToolResult {
-  return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] };
+  return { content: [{ type: 'text', text: JSON.stringify(value) }] };
 }
 
 function errorText(message: string): CallToolResult {
   return { content: [{ type: 'text', text: message }], isError: true };
-}
-
-/**
- * call_tool's `arguments` as an object. Models often send a nested object as a
- * JSON string; anything that is not an object would reach the backend as a
- * malformed call, so it is refused here with a message the model can act on.
- */
-function toolArguments(value: unknown): Record<string, unknown> {
-  let parsed = value ?? {};
-  if (typeof parsed === 'string') {
-    try {
-      parsed = JSON.parse(parsed || '{}');
-    } catch {
-      throw new Error('arguments must be a JSON object');
-    }
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('arguments must be a JSON object');
-  }
-  return parsed as Record<string, unknown>;
 }
 
 /**
@@ -195,7 +192,11 @@ export class MetaTools {
     return name in DEFINITIONS;
   }
 
-  async call(name: string, args: Record<string, unknown>): Promise<CallToolResult> {
+  async call(
+    name: string,
+    args: Record<string, unknown>,
+    options?: CallOptions
+  ): Promise<CallToolResult> {
     try {
       switch (name) {
         case META_TOOLS.searchTools:
@@ -203,9 +204,9 @@ export class MetaTools {
         case META_TOOLS.getTool:
           return await this.getTool(args);
         case META_TOOLS.callTool:
-          return await this.callTool(args);
+          return await this.callTool(args, options);
         case META_TOOLS.suggestTool:
-          return await this.suggestTool(args);
+          return await this.suggestTool(args, options);
         case META_TOOLS.shapeOutput:
           return await this.shapeSaved(args);
         case META_TOOLS.auditCompression:
@@ -226,10 +227,12 @@ export class MetaTools {
       query,
       Number.isInteger(limit) && limit > 0 ? limit : this.deps.searchLimit?.()
     );
+    const unavailable = this.deps.unavailable?.() ?? [];
     return json({
       tools: result.hits.map(({ server, tool, description }) => ({ server, tool, description })),
       shown: result.hits.length,
       total: result.total,
+      ...(unavailable.length > 0 ? { unavailable } : {}),
     });
   }
 
@@ -246,12 +249,16 @@ export class MetaTools {
       inputSchema:
         this.deps.compression.applySchemaDescriptions?.(server, tool, found.inputSchema, found.description) ??
         found.inputSchema,
+      ...(found.outputSchema !== undefined ? { outputSchema: found.outputSchema } : {}),
       ...(found.title !== undefined ? { title: found.title } : {}),
       ...(found.annotations !== undefined ? { annotations: found.annotations } : {}),
     });
   }
 
-  private async callTool(args: Record<string, unknown>): Promise<CallToolResult> {
+  private async callTool(
+    args: Record<string, unknown>,
+    options: CallOptions | undefined
+  ): Promise<CallToolResult> {
     const server = String(args.server ?? '');
     const tool = String(args.tool ?? '');
     if (!server || !tool) return errorText('Error: server and tool are required');
@@ -260,19 +267,22 @@ export class MetaTools {
 
     const spec = readShapeSpec(args);
     if (!spec) {
-      return this.deps.callBackend(server, tool, toolArgs);
+      return this.deps.callBackend(server, tool, toolArgs, options);
     }
 
-    const { output, isError } = await this.deps.executeText(server, tool, toolArgs);
-    if (isError) return errorText(output);
+    const executed = await this.deps.executeText(server, tool, toolArgs, options);
+    if (executed.isError) return errorText(executed.output);
     return json(
-      await shapeCompletedCall(output, this.deps.payloadStore, () =>
-        shapeAndStore(output, spec, this.deps.payloadStore, this.deps.threshold(), this.deps.model())
+      await shapeCallResult(executed, spec, this.deps.payloadStore, (source) =>
+        shapeAndStore(source, spec, this.deps.payloadStore, this.deps.threshold(), this.deps.model())
       )
     );
   }
 
-  private async suggestTool(args: Record<string, unknown>): Promise<CallToolResult> {
+  private async suggestTool(
+    args: Record<string, unknown>,
+    options: CallOptions | undefined
+  ): Promise<CallToolResult> {
     const request = String(args.request ?? '').trim();
     if (!request) return errorText('Error: request is required');
     const suggestion = await new CallSuggester(
@@ -287,11 +297,11 @@ export class MetaTools {
 
     const { server, tool, arguments: toolArgs } = suggestion.proposal;
     this.deps.usage?.recordSelection(server, tool);
-    const ran = await this.deps.callBackend(server, tool, toolArgs);
+    const ran = await this.deps.callBackend(server, tool, toolArgs, options);
     return {
       ...ran,
       content: [
-        { type: 'text', text: JSON.stringify({ suggestion }, null, 2) },
+        { type: 'text', text: JSON.stringify({ suggestion }) },
         ...ran.content,
       ],
     };

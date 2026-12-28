@@ -1,6 +1,9 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import { PayloadStore } from '../../src/cli/payload-interceptor.js';
 import { runCallScript } from '../../src/mcp/call-script.js';
+import { CallCancelledError } from '../../src/mcp/client-manager.js';
+
+const view = (value: object) => ({ value, json: JSON.stringify(value), beside: '' });
 
 describe('runCallScript', () => {
   it('executes sequential calls and resolves JSON Pointer references', async () => {
@@ -132,6 +135,149 @@ describe('runCallScript', () => {
       execute,
       new PayloadStore()
     )).rejects.toThrow('at most 20 steps');
+  });
+
+  it.each([
+    ['a step that is null', null, 'requires a non-empty id'],
+    ['a numeric id', { id: 1, server: 's', tool: 't' }, 'requires a non-empty id'],
+    ['a blank server', { id: 'bad', server: ' ', tool: 't' }, 'requires non-empty server and tool names'],
+    ['a missing tool', { id: 'bad', server: 's' }, 'requires non-empty server and tool names'],
+    ['array arguments', { id: 'bad', server: 's', tool: 't', arguments: [] }, 'must be an object'],
+    ['string arguments', { id: 'bad', server: 's', tool: 't', arguments: '{}' }, 'must be an object'],
+  ])('refuses %s before any backend call', async (_label, step, message) => {
+    const execute = jest.fn(async () => ({ output: 'ok' }));
+
+    await expect(runCallScript(
+      [{ id: 'valid', server: 's', tool: 't' }, step] as unknown as Parameters<typeof runCallScript>[0],
+      execute,
+      new PayloadStore()
+    )).rejects.toThrow(message);
+
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('points references into structured data, and gives a whole step as its text', async () => {
+    const execute = jest.fn(async (_s: string, tool: string, _args: Record<string, unknown>) =>
+      tool === 'find'
+        ? {
+            output: 'Found 1\n{"items":[{"id":7}]}',
+            text: 'Found 1',
+            data: view({ items: [{ id: 7 }] }),
+          }
+        : { output: 'ok' }
+    );
+    await runCallScript(
+      [
+        { id: 'find', server: 's', tool: 'find' },
+        {
+          id: 'use',
+          server: 's',
+          tool: 'use',
+          arguments: { id: { $ref: 'find#/items/0/id' }, text: { $ref: 'find' } },
+        },
+      ],
+      execute,
+      new PayloadStore()
+    );
+    expect(execute).toHaveBeenLastCalledWith('s', 'use', { id: 7, text: 'Found 1' });
+  });
+
+  it('points references into the declared form or the text, whichever has the field', async () => {
+    const execute = jest.fn(async (_s: string, tool: string, _args: Record<string, unknown>) =>
+      tool === 'one'
+        ? {
+            output: '{"id":7}',
+            data: view({ result: [{ id: 7 }] }),
+            alternative: view({ id: 7 }),
+          }
+        : { output: 'ok' }
+    );
+    await runCallScript(
+      [
+        { id: 'one', server: 's', tool: 'one' },
+        {
+          id: 'use',
+          server: 's',
+          tool: 'use',
+          arguments: { declared: { $ref: 'one#/result/0/id' }, said: { $ref: 'one#/id' }, whole: { $ref: 'one' } },
+        },
+      ],
+      execute,
+      new PayloadStore()
+    );
+    expect(execute).toHaveBeenLastCalledWith('s', 'use', { declared: 7, said: 7, whole: { id: 7 } });
+  });
+
+  it.each<[string, string, unknown]>([
+    ['a part only the text has', '{"user":{"id":1,"email":"e"}}', 'e'],
+    ['nothing in text that is no data', 'Found 1', undefined],
+  ])('looks past the first name of a reference: %s', async (_label, text, email) => {
+    const value = { user: { id: 1 }, trace: 'r' };
+    const execute = jest.fn(async (_s: string, tool: string, _args: Record<string, unknown>) =>
+      tool === 'one' ? { output: text, text, data: view(value) } : { output: 'ok' }
+    );
+    const result = await runCallScript(
+      [
+        { id: 'one', server: 's', tool: 'one' },
+        { id: 'use', server: 's', tool: 'use', arguments: { email: { $ref: 'one#/user/email' } } },
+      ],
+      execute,
+      new PayloadStore()
+    );
+    if (email) expect(execute).toHaveBeenLastCalledWith('s', 'use', { email });
+    else expect(JSON.stringify(result)).toContain('JSON Pointer property not found: \\"email\\"');
+  });
+
+  it('goes on after any kind of failed step only when the step says so', async () => {
+    const execute = jest.fn(async (_s: string, tool: string, _args: Record<string, unknown>) => {
+      if (tool === 'throws') throw new Error('refused');
+      return { output: tool, isError: tool === 'fails' };
+    });
+    const failures = [
+      { id: 'reference', server: 's', tool: 'echo', arguments: { $ref: 'none' } },
+      { id: 'thrown', server: 's', tool: 'throws' },
+      { id: 'returned', server: 's', tool: 'fails' },
+    ];
+    const last = {
+      id: 'last',
+      server: 's',
+      tool: 'echo',
+      arguments: { seen: { $ref: 'thrown' }, kept: { $ref: 'returned' } },
+    };
+    const run = await runCallScript(
+      [...failures.map((step) => ({ ...step, continueOnError: true })), last],
+      execute,
+      new PayloadStore()
+    );
+    expect(run.stoppedAt).toBeUndefined();
+    expect(run.steps.map(({ isError }) => isError)).toEqual([true, true, true, false]);
+    expect(execute).toHaveBeenLastCalledWith('s', 'echo', { seen: 'refused', kept: 'fails' });
+
+    for (const step of failures) {
+      const stopped = await runCallScript([step, { ...last, arguments: {} }], execute, new PayloadStore());
+      expect(stopped).toMatchObject({ stoppedAt: step.id, steps: [{ isError: true }] });
+    }
+  });
+
+  it('stops when cancelled, whatever continueOnError says', async () => {
+    const steps = ['a', 'b'].map((id) => ({ id, server: 's', tool: 't', continueOnError: true }));
+    const controller = new AbortController();
+    const execute = jest.fn(async () => {
+      controller.abort();
+      return { output: 'ok' };
+    });
+    const run = runCallScript(steps, execute, new PayloadStore(), undefined, undefined, {
+      signal: controller.signal,
+    });
+    await expect(run).rejects.toBeInstanceOf(CallCancelledError);
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats null arguments as none', async () => {
+    const execute = jest.fn(async (_s: string, _t: string, _a: Record<string, unknown>) => ({ output: 'ok' }));
+    const steps = [{ id: 'a', server: 's', tool: 't', arguments: null }];
+    await runCallScript(steps as unknown as Parameters<typeof runCallScript>[0], execute, new PayloadStore());
+    expect(execute).toHaveBeenCalledWith('s', 't', {});
   });
 
   it('caches large step output while retaining it for later references', async () => {

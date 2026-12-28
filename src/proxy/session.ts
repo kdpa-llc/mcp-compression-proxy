@@ -1,10 +1,13 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/protocol.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
   type CallToolResult,
   type ListToolsResult,
+  type ServerNotification,
+  type ServerRequest,
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
 import { readFileSync, writeFileSync } from 'fs';
@@ -12,8 +15,9 @@ import { resolve } from 'path';
 import { matchesIgnorePattern } from '../config/loader.js';
 import { DEFAULT_PAYLOAD_THRESHOLD } from '../cli/payload-interceptor.js';
 import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
+import { CallCancelledError } from '../mcp/client-manager.js';
 import type { CatalogTool } from '../mcp/tool-catalog.js';
-import { callToolWithAuthRecovery } from '../mcp/tool-call-executor.js';
+import { callToolWithAuthRecovery, type CallOptions } from '../mcp/tool-call-executor.js';
 import type { LocalModel } from '../models/local-model.js';
 import { LAZY_KEPT_MANAGEMENT_TOOLS, MetaTools } from '../native/meta-tools.js';
 import { ToolSearch } from '../search/tool-search.js';
@@ -21,9 +25,17 @@ import { UsageLog } from '../search/usage-log.js';
 import type { DisplayPolicy } from '../services/compression-cache.js';
 import { CompressionSampler } from '../services/compression-sampler.js';
 import { openAiSamplingHost } from '../services/openai-compressor.js';
+import {
+  inlineText,
+  isInlineText,
+  structuredData,
+  textResult,
+  type TextResult,
+} from '../services/result-content.js';
 import { SessionManager } from '../services/session-manager.js';
 import { shapeAndStore } from '../services/shaped-call.js';
 import { StatsService } from '../services/stats-service.js';
+import { settledWithin } from '../utils/settled-within.js';
 import { SERVER_NAME, VERSION } from '../version.js';
 import { managementTools } from './management-tools.js';
 import type { ProxyServices, ProxyView } from './view.js';
@@ -48,10 +60,31 @@ function thrown(error: unknown): CallToolResult {
   return text(error instanceof Error ? error.message : String(error), true);
 }
 
-function toolResultText(result: CallToolResult): string {
-  return result.content
-    .flatMap((item) => (item.type === 'text' && item.text ? [item.text] : []))
-    .join('\n');
+/**
+ * How a client waits for one of its calls: whether it still does, and where
+ * it wants progress reported. The MCP spec requires reported progress to
+ * increase, so a report that does not - a call replayed after an auth
+ * failure starts over - is left out.
+ */
+function clientCallOptions(
+  extra: Pick<
+    RequestHandlerExtra<ServerRequest, ServerNotification>,
+    'signal' | '_meta' | 'sendNotification'
+  >
+): CallOptions {
+  const progressToken = extra._meta?.progressToken;
+  if (progressToken === undefined) return { signal: extra.signal };
+  let reported = -Infinity;
+  return {
+    signal: extra.signal,
+    onProgress: (progress) => {
+      if (progress.progress <= reported) return;
+      reported = progress.progress;
+      extra
+        .sendNotification({ method: 'notifications/progress', params: { ...progress, progressToken } })
+        .catch(() => undefined); // the client is gone, and the call ends with it
+    },
+  };
 }
 
 /**
@@ -94,6 +127,12 @@ export class ProxySession {
   private readonly search: ToolSearch;
   private readonly metaTools: MetaTools;
   private readonly pageSize: number;
+  /** The tools the client last listed, per server; undefined until it asks. */
+  private shown: Map<string, string> | undefined;
+  private stopWatching: (() => void) | undefined;
+  private closed = false;
+  /** Requests the client is still waiting for. */
+  private readonly unanswered = new Set<Promise<unknown>>();
 
   constructor(
     private readonly view: ProxyView,
@@ -102,7 +141,7 @@ export class ProxySession {
   ) {
     const { logger, compressionCache, payloadStore } = services;
 
-    this.server = new Server({ name: SERVER_NAME, version: VERSION }, { capabilities: { tools: {} } });
+    this.server = new Server({ name: SERVER_NAME, version: VERSION }, { capabilities: { tools: { listChanged: true } } });
     this.sessions = new SessionManager(logger);
     this.stats = new StatsService(logger, view.backends, compressionCache, this.sessions, () =>
       view.config()
@@ -128,6 +167,7 @@ export class ProxySession {
       search: this.search,
       searchLimit: () => view.config()?.search?.limit,
       usage: this.usage,
+      unavailable: () => view.catalog.unavailable(),
       compression: {
         getCompressedDescription: (server, tool, original) =>
           compressionCache.getCompressedDescription(server, tool, original),
@@ -140,11 +180,8 @@ export class ProxySession {
       threshold: () => this.payloadThreshold(),
       model: () => this.model()?.backend,
       embedder: () => this.model()?.embeddings,
-      callBackend: (server, tool, args) => this.callAggregated(server, tool, args),
-      executeText: async (server, tool, args) => {
-        const executed = await this.executeBackendTool(server, tool, args);
-        return { output: executed.output, isError: executed.result.isError };
-      },
+      callBackend: (server, tool, args, call) => this.callAggregated(server, tool, args, call),
+      executeText: (server, tool, args, call) => this.executeText(server, tool, args, call),
     });
     // Anything unparseable or non-positive falls back rather than producing an
     // empty page forever.
@@ -152,11 +189,29 @@ export class ProxySession {
     this.pageSize = Number.isInteger(pageSize) && pageSize > 0 ? pageSize : DEFAULT_TOOLS_PAGE_SIZE;
 
     this.server.setRequestHandler(ListToolsRequestSchema, (request) =>
-      this.listTools(request.params?.cursor)
+      this.answering(this.listTools(request.params?.cursor))
     );
-    this.server.setRequestHandler(CallToolRequestSchema, (request) =>
-      this.callTool(request.params.name, (request.params.arguments ?? {}) as ToolArgs)
+    this.server.setRequestHandler(CallToolRequestSchema, (request, extra) =>
+      this.answering(
+        this.callTool(
+          request.params.name,
+          (request.params.arguments ?? {}) as ToolArgs,
+          clientCallOptions(extra)
+        )
+      )
     );
+  }
+
+  private answering<T>(answer: Promise<T>): Promise<T> {
+    this.unanswered.add(answer);
+    return answer.finally(() => this.unanswered.delete(answer));
+  }
+
+  /** Settles once the requests received so far are answered, or after `ms`. */
+  async answered(ms: number): Promise<void> {
+    await settledWithin(Promise.allSettled(this.unanswered), ms);
+    // The answers themselves are sent just after their handlers finish.
+    await new Promise((resolve) => setImmediate(resolve));
   }
 
   connect(transport: Transport): Promise<void> {
@@ -165,7 +220,9 @@ export class ProxySession {
 
   /** Close the client connection and drop this session's state. Backends stay up. */
   async close(): Promise<void> {
+    this.closed = true;
     this.sessions.destroy();
+    this.stopWatching?.();
     try {
       await this.server.close();
     } catch (error) {
@@ -204,19 +261,74 @@ export class ProxySession {
     };
   }
 
-  private async executeBackendTool(
+  private executeBackendTool(
     serverName: string,
     toolName: string,
-    args: ToolArgs
-  ): Promise<{ result: CallToolResult; output: string }> {
-    const result = await callToolWithAuthRecovery(
+    args: ToolArgs,
+    options: CallOptions | undefined
+  ): Promise<CallToolResult> {
+    return callToolWithAuthRecovery(
       this.view.backends,
       this.services.logger,
       serverName,
       toolName,
-      args
+      args,
+      options
     );
-    return { result, output: toolResultText(result) };
+  }
+
+  /** A backend call for shaping and scripts, which work on text and data. */
+  private async executeText(
+    serverName: string,
+    toolName: string,
+    args: ToolArgs,
+    options: CallOptions | undefined
+  ): Promise<TextResult> {
+    return textResult(
+      await this.executeBackendTool(serverName, toolName, args, options),
+      this.services.payloadStore
+    );
+  }
+
+  /**
+   * A result with its large parts replaced by payload references. Text and
+   * embedded files count together, since both end up in the client's context;
+   * images and links pass through beside the reference.
+   */
+  private withinThreshold(result: CallToolResult): CallToolResult {
+    const { payloadStore } = this.services;
+    const threshold = this.payloadThreshold();
+    const inline = inlineText(result);
+    if (inline.length > threshold) {
+      const data = structuredData(result);
+      // The same data, but as JSON that can be shaped; an embedded file is not in it.
+      const asJson = data?.relation === 'same' && !result.content.some((item) => item.type !== 'text' && isInlineText(item));
+      const text = payloadStore.capture(asJson ? JSON.stringify(data.value) : inline, 0);
+      const kept =
+        data?.relation === 'new'
+          ? payloadStore.capture(JSON.stringify(data.value), threshold)
+          : undefined;
+      return {
+        content: [
+          { type: 'text', text: text.output },
+          ...(kept ? [{ type: 'text' as const, text: kept.output }] : []),
+          ...result.content.filter((item) => !isInlineText(item)),
+        ],
+        isError: result.isError,
+        structuredContent: {
+          payload: text.reference,
+          ...(kept ? { structured: kept.reference ? { payload: kept.reference } : data?.value } : {}),
+        },
+      };
+    }
+    if (result.structuredContent === undefined) return result;
+    const structured = payloadStore.capture(JSON.stringify(result.structuredContent), threshold);
+    if (!structured.reference) return result;
+    return {
+      ...result,
+      content: [...result.content, { type: 'text', text: structured.output }],
+      structuredContent: { payload: structured.reference },
+    };
   }
 
   /**
@@ -226,20 +338,18 @@ export class ProxySession {
   private async callAggregated(
     serverName: string,
     toolName: string,
-    args: ToolArgs
+    args: ToolArgs,
+    options: CallOptions | undefined
   ): Promise<CallToolResult> {
     try {
-      const executed = await this.executeBackendTool(serverName, toolName, args);
-      const captured = this.services.payloadStore.capture(executed.output, this.payloadThreshold());
-      if (!captured.reference) {
-        return executed.result;
-      }
-      return {
-        content: [{ type: 'text', text: captured.output }],
-        isError: executed.result.isError,
-        structuredContent: { payload: captured.reference },
-      };
+      return this.withinThreshold(
+        await this.executeBackendTool(serverName, toolName, args, options)
+      );
     } catch (error) {
+      if (error instanceof CallCancelledError) {
+        this.services.logger.info({ serverName, toolName }, 'Tool call cancelled by the client');
+        return text(error.message, true);
+      }
       this.services.logger.error({ serverName, toolName, error }, 'Tool call failed');
       return text(`Error calling tool: ${errorMessage(error)}`, true);
     }
@@ -267,6 +377,61 @@ export class ProxySession {
     );
   }
 
+  /**
+   * What a client's tool list depends on, per server and, under '', on its
+   * configuration. Compressions and coverage are left out: they change on
+   * their own all the time, and a client that lists again rebuilds the prompt
+   * it had cached.
+   */
+  private listed(tools: CatalogTool[]): Map<string, string> {
+    const config = this.view.config();
+    const lazy = config?.toolExposure === 'lazy';
+    const listed = new Map<string, string>([
+      [
+        '',
+        JSON.stringify([
+          config?.toolExposure,
+          config?.excludePatterns,
+          config?.noCompressPatterns,
+          config?.compressionFallbackBehavior,
+        ]),
+      ],
+    ]);
+    for (const { serverName, outputSchema: _notListed, ...tool } of tools) {
+      const name = `${serverName}__${tool.toolName}`;
+      if (lazy && !matchesIgnorePattern(name, config.pinnedTools ?? [])) continue;
+      listed.set(serverName, `${listed.get(serverName) ?? ''}${JSON.stringify(tool)}\n`);
+    }
+    return listed;
+  }
+
+  /**
+   * Have the client list its tools again if they differ from what it was
+   * shown. Those of a server that is out of reach do not count as gone: it is
+   * usually back soon, and calls to it reconnect.
+   */
+  private announceChanges(tools: CatalogTool[]): boolean {
+    const shown = this.shown as Map<string, string>;
+    const listed = this.listed(tools);
+    for (const { server } of this.view.catalog.unavailable()) {
+      const last = shown.get(server);
+      if (last !== undefined) listed.set(server, last);
+    }
+    this.shown = listed;
+    if (shown.size === listed.size && [...listed].every(([server, value]) => shown.get(server) === value)) {
+      return false;
+    }
+    this.requestRelisting();
+    return true;
+  }
+
+  private requestRelisting(): void {
+    this.services.logger.info('The tools changed; asking the client to list them again');
+    this.server
+      .sendToolListChanged()
+      .catch((error) => this.services.logger.debug({ error }, 'Could not announce changed tools'));
+  }
+
   /** List backend tools plus the proxy's own, as this client's config asks. */
   private async listTools(cursor: string | undefined): Promise<ListToolsResult> {
     const { logger, compressionCache } = this.services;
@@ -277,6 +442,13 @@ export class ProxySession {
     const backendTools = await this.backendTools();
     const liveStats = this.stats.formatCoverage(this.stats.computeCoverage(backendTools));
     const policy = this.displayPolicy();
+    if (cursor === undefined) {
+      this.shown = this.listed(backendTools);
+      // The client may have left while the servers were being asked.
+      if (!this.closed) {
+        this.stopWatching ??= this.view.catalog.onChange((tools) => this.announceChanges(tools));
+      }
+    }
 
     const aggregatedTools: Tool[] = backendTools.map((tool) => {
       const isExpanded = this.sessions.isToolExpanded(
@@ -360,7 +532,11 @@ export class ProxySession {
   }
 
   /** Call a management tool, a discovery tool, or a backend tool. */
-  private async callTool(name: string, args: ToolArgs): Promise<CallToolResult> {
+  private async callTool(
+    name: string,
+    args: ToolArgs,
+    options: CallOptions
+  ): Promise<CallToolResult> {
     this.services.logger.debug({ tool: name, args }, 'Handling tools/call request');
 
     // Exclusion applies to the public name too, before a management tool or
@@ -370,12 +546,12 @@ export class ProxySession {
     }
 
     if (this.metaTools.handles(name)) {
-      return this.metaTools.call(name, args);
+      return this.metaTools.call(name, args, options);
     }
 
     const management = this.managementHandler(name);
     if (management) {
-      return management(args);
+      return management(args, options);
     }
 
     // Tool name format: "serverName__toolName". Split on the first separator
@@ -388,10 +564,17 @@ export class ProxySession {
       );
     }
 
-    return this.callAggregated(name.slice(0, separatorIndex), name.slice(separatorIndex + 2), args);
+    return this.callAggregated(
+      name.slice(0, separatorIndex),
+      name.slice(separatorIndex + 2),
+      args,
+      options
+    );
   }
 
-  private managementHandler(name: string): ((args: ToolArgs) => Promise<CallToolResult>) | undefined {
+  private managementHandler(
+    name: string
+  ): ((args: ToolArgs, options: CallOptions) => Promise<CallToolResult>) | undefined {
     switch (name) {
       case `${PREFIX}create_session`:
         return async () => this.createSession();
@@ -420,7 +603,7 @@ export class ProxySession {
       case `${PREFIX}find_output`:
         return async (args) => this.findOutput(args);
       case `${PREFIX}run_script`:
-        return (args) => this.runScript(args);
+        return (args, options) => this.runScript(args, options);
       default:
         return undefined;
     }
@@ -753,20 +936,25 @@ export class ProxySession {
     }
   }
 
-  private async runScript(args: ToolArgs): Promise<CallToolResult> {
+  private async runScript(args: ToolArgs, options: CallOptions): Promise<CallToolResult> {
     const { steps } = args as { steps: CallScriptStep[] };
     const { payloadStore } = this.services;
     try {
       const threshold = this.payloadThreshold();
       const result = await runCallScript(
         steps,
-        async (serverName, toolName, stepArgs) => {
-          const executed = await this.executeBackendTool(serverName, toolName, stepArgs);
-          return { output: executed.output, isError: executed.result.isError };
-        },
+        // A step's own progress would count from zero again each time, so the
+        // client is told how many steps are done instead.
+        (serverName, toolName, stepArgs) =>
+          this.executeText(serverName, toolName, stepArgs, { signal: options.signal }),
         payloadStore,
         threshold,
-        (output, spec) => shapeAndStore(output, spec, payloadStore, threshold, this.model()?.backend)
+        (output, spec) => shapeAndStore(output, spec, payloadStore, threshold, this.model()?.backend),
+        {
+          signal: options.signal,
+          onStep: (done, step) =>
+            options.onProgress?.({ progress: done, total: steps.length, message: `Finished step ${step.id}` }),
+        }
       );
       return text(JSON.stringify(result, null, 2));
     } catch (error) {

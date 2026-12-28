@@ -17,6 +17,7 @@ describe('ClientView', () => {
           apply: async () => Promise.reject(new Error('reconcile failed')),
           watch,
           release,
+          waitForCatalogReady: async () => Promise.reject(new Error('reconcile failed')),
           getExcludePatterns: () => [],
           getConfiguredServerNames: () => [],
         };
@@ -27,14 +28,66 @@ describe('ClientView', () => {
     const config = { servers: [], excludePatterns: [], noCompressPatterns: [], model: { provider: 'needle' as const } };
 
     const view = new ClientView(pool, models, logger, { id: 'x', cwd: '/p', env: {} }, { loadConfig: () => config });
-    await view.ready;
+    await view.connected();
 
-    expect(logger.error).toHaveBeenCalledWith(expect.anything(), 'Error during backend server initialization');
+    expect(logger.error).toHaveBeenCalledWith(expect.anything(), 'Failed to apply backend server configuration');
     expect(watch).toHaveBeenCalled();
     expect(view.cwd).toBe('/p');
     confirmer?.();
     expect(authConfirmer).toHaveBeenCalledWith({ provider: 'needle' });
     view.close();
     expect(release).toHaveBeenCalled();
+  });
+
+  it('applies an edited config before the next command, once, even when that fails', async () => {
+    const logger = { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() } as unknown as Logger;
+    const apply = jest.fn<(config: unknown) => Promise<void>>().mockResolvedValue(undefined);
+    const pool = {
+      client: () => ({
+        apply,
+        watch: jest.fn(),
+        release: jest.fn(),
+        waitForCatalogReady: async () => undefined,
+      }),
+    } as unknown as BackendPool;
+    const first = { servers: [], excludePatterns: [], noCompressPatterns: [] };
+    let config = first;
+    const view = new ClientView(
+      pool,
+      {} as unknown as ModelRegistry,
+      logger,
+      { id: 'x', cwd: '/p', env: {} },
+      { loadConfig: () => config }
+    );
+    await view.current();
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(view.unusableConfig()).toBeUndefined();
+
+    config = { ...first };
+    apply.mockRejectedValueOnce(new Error('spawn failed'));
+    await view.current();
+    await view.current();
+    expect(apply).toHaveBeenCalledTimes(2);
+    expect(apply).toHaveBeenLastCalledWith(config);
+    expect(logger.error).toHaveBeenCalledWith(expect.anything(), 'Failed to apply backend server configuration');
+  });
+
+  it('is current before its backends connect, and waits for them only so long', async () => {
+    const pool = {
+      client: () => ({
+        apply: () => new Promise(() => undefined),
+        watch: jest.fn(),
+        waitForCatalogReady: async () => undefined,
+      }),
+    } as unknown as BackendPool;
+    const view = new ClientView(
+      pool,
+      {} as unknown as ModelRegistry,
+      {} as unknown as Logger,
+      { id: 'x', cwd: '/p', env: {} },
+      { loadConfig: () => null }
+    );
+    await view.current();
+    await view.connected(1);
   });
 });

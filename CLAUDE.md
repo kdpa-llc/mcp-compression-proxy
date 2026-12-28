@@ -37,6 +37,7 @@ npm test               # full suite (builds first via pretest)
 npm run test:unit      # unit only
 npm run test:coverage  # global coverage floors
 npm run test:coverage:patch -- --base origin/main --head HEAD # exact committed patch gate
+npm run bench:discovery # compare ways of finding a tool, on a frozen catalog
 npm run lint           # eslint, must be 0 problems
 npm run typecheck      # tsc --noEmit
 npm run sync-version   # align src/version.ts with package.json
@@ -50,7 +51,7 @@ missing build fails them with `MODULE_NOT_FOUND`.
 
 | Location | Covers |
 |---|---|
-| `tests/unit/` | modules in isolation, 41 suites |
+| `tests/unit/` | modules in isolation, 54 suites |
 | `tests/integration/` | spawns the built binaries over stdio |
 | `tests/e2e/` | full workflows against mocked clients |
 | `tests/e2e-real/` | real Ollama, and real Needle when `NEEDLE_PYTHON` is set; excluded from the default run |
@@ -84,9 +85,13 @@ only gate on an action. `suggest --run` also requires `readOnlyHint`,
 grounded arguments and a single call. Tests use
 `tests/__mocks__/fake-model-bridge.js`, never real weights.
 
-**Measure ranking changes, do not guess.** `tests/fixtures/search-catalog.ts`
-holds labelled queries; `tool-search.test.ts` pins floors for lexical search
-and `e2e-real/needle-model.test.ts` logs the numbers with the model. Two
+**Measure ranking changes, do not guess.** `benchmarks/discovery/catalog.json`
+holds labelled requests; `npm run bench:discovery` measures every mode on them,
+`tool-search.test.ts` and `discovery-benchmark.test.ts` pin floors for lexical
+search and `e2e-real/needle-model.test.ts` logs the numbers with the model. The
+catalog is frozen: a test holds it to its hash, and `results.json` keeps the
+misses as well as the hits. After a ranking change, run it with
+`--json benchmarks/discovery/results.json` and update its README. Two
 tuning mistakes it caught: equal-weight fusion with Needle cost top-one
 accuracy, and centering embeddings on the mean of a two-item list inverts
 their scores (so `centerFor` needs at least 8 vectors).
@@ -147,6 +152,32 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   `excludeTools` matches; a call path that bypasses it would let a hidden
   tool run again. List tools through `ToolCatalog`, which follows
   `tools/list` cursors; a bare `client.listTools()` reads only page one.
+- **No server may hold up another.** Connections start in the background
+  (`MCPClientManager.install`); only work on a server waits for it. Code that
+  asks every server needs a limit per server, like `ToolCatalog.list()`, and
+  should name the ones it left out (`ToolCatalog.unavailable()`).
+- **Tell a client about changed tools only when what it lists differs.** Listing
+  again rebuilds the client's cached prompt, so `ProxySession` compares first
+  and ignores compression state and servers that are merely out of reach.
+- **A tool result is reduced to text only by `src/services/result-content.ts`.**
+  Picking out `type: 'text'` items by hand silently drops embedded files,
+  images and structured content. Shape or store a `TextResult` with
+  `shapeCallResult` and `captureCallResult` (`src/services/shaped-call.ts`),
+  which keep its data apart from the text around it.
+- **An error from a connection or a config file may quote a credential.**
+  `redactError` (`src/utils/redact.ts`) and `describeJsonError` clean those at
+  the source; do not log or attach the original as `cause`.
+- **Log a thrown value as `error`.** `loggerOptions` (`src/utils/logger.ts`)
+  serializes that key; a bare pino logger prints an `Error` there as `{}`.
+- **Pass `CallOptions` down every call path.** It carries the caller's
+  `AbortSignal`, progress and time limit; a path that drops it leaves the
+  backend working for a client that has gone. A `CallCancelledError` is not a
+  backend failure and must not be recorded or retried as one.
+- **A client gives us four seconds to stop.** The SDK's closes our input, sends
+  SIGTERM after two seconds and SIGKILL after four; a backend still running
+  then is left behind. `MCPClientManager.hurry` skips the usual grace period.
+- **Decode sockets with `LineSplitter`, not `chunk.toString()`.** A character
+  cut by a chunk boundary turns into U+FFFD.
 - **`skills/mcp-cli/` is shipped and user-facing.** It must match the real
   CLI: a renamed command or flag is a broken skill. `mcp-cli install-skill`
   copies it; `describe` is the no-API-key path for compressing and rewriting

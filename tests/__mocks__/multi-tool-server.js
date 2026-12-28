@@ -9,6 +9,7 @@
  * has to ship its own server.
  */
 
+import { writeFileSync } from 'fs';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -54,6 +55,10 @@ function tool(index) {
     ...(index === 1
       ? { title: 'Tool One', annotations: { readOnlyHint: true } }
       : {}),
+    // MOCK_OUTPUT_SCHEMA=1: tool_002 says what its results hold.
+    ...(index === 2 && process.env.MOCK_OUTPUT_SCHEMA === '1'
+      ? { outputSchema: { type: 'object', properties: { email: { type: 'string' } } } }
+      : {}),
   };
 }
 
@@ -95,6 +100,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   // A JSON input is echoed back, so shaping can be tested on real output.
   // @pid, @cwd and @env:NAME report on this process, so a test can see which
   // process answered and what directory and environment it was given.
+  // @wait:MS answers late, for limits on how long a call may take; with
+  // @wait:MS:FILE, that file says the call has arrived.
   let text = `${name} executed successfully`;
   if (typeof input === 'string' && /^[[{]/.test(input.trim())) {
     text = input;
@@ -104,6 +111,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     text = process.cwd();
   } else if (typeof input === 'string' && input.startsWith('@env:')) {
     text = process.env[input.slice(5)] ?? '(unset)';
+  } else if (typeof input === 'string' && input.startsWith('@wait:')) {
+    const [, ms, arrived] = /^@wait:(\d+)(?::(.+))?$/.exec(input);
+    if (arrived) writeFileSync(arrived, '');
+    await new Promise((resolve) => setTimeout(resolve, Number(ms)));
   }
 
   return {

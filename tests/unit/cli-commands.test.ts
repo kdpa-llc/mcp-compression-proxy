@@ -7,6 +7,7 @@ import { join } from 'path';
 jest.mock('../../src/cli/ipc-client.js', () => ({
   sendRequest: jest.fn(),
   isDaemonRunning: jest.fn(),
+  NO_TIMEOUT: 0,
 }));
 
 jest.mock('../../src/config/loader.js', () => ({
@@ -27,6 +28,7 @@ import {
   handleCompress,
   handlePayloadShape,
   takeShapeOptions,
+  takeTimeout,
   handleDescribe,
   formatReview,
   installSkill,
@@ -36,6 +38,7 @@ import {
   handleStats,
   handleDaemonStatus,
   handleDoctor,
+  mayStartDaemon,
   tailLines,
 } from '../../src/cli/commands.js';
 import { loadJSONServers } from '../../src/config/loader.js';
@@ -88,6 +91,18 @@ describe('CLI commands', () => {
       expect(mockSendRequest).toHaveBeenCalledWith(SOCKET, 'tools');
       expect(stdoutLines.some(l => l.includes('fs/read_file'))).toBe(true);
       expect(stdoutLines.some(l => l.includes('2 tools'))).toBe(true);
+    });
+
+    it('says on stderr which servers the listing is missing', async () => {
+      const unavailable = [{ server: 'github', error: 'connect ECONNREFUSED' }];
+      mockSendRequest.mockResolvedValue({ id: '1', result: { tools: [], hits: [], count: 0, unavailable } });
+
+      await handleTools(SOCKET);
+      await handleSearch(SOCKET, 'issues');
+
+      const warning = 'Warning: github is unavailable, so its tools are not listed: connect ECONNREFUSED';
+      expect(stderrLines.filter((line) => line === warning)).toHaveLength(2);
+      expect(stdoutLines.join('\n')).not.toContain('github');
     });
 
     it('prints "No tools found." when list is empty', async () => {
@@ -498,7 +513,7 @@ describe('CLI commands', () => {
         want: { a: 'number' },
         where: 'x',
         limit: 2,
-      });
+      }, 0);
       expect(JSON.parse(stdoutLines.join('\n')).data).toEqual({ a: 1 });
     });
 
@@ -529,7 +544,7 @@ describe('CLI commands', () => {
         request: 'list files',
         run: true,
         candidates: 3,
-      });
+      }, 0);
       expect(stdoutLines.join('\n')).toContain('listing');
     });
 
@@ -643,7 +658,7 @@ describe('CLI commands', () => {
         server: 'fs',
         tool: 'read_file',
         arguments: { path: '/tmp/a' },
-      });
+      }, 0);
       expect(stdoutLines.some(l => l.includes('file contents'))).toBe(true);
     });
 
@@ -663,10 +678,50 @@ describe('CLI commands', () => {
       expect(exitCode).toBe(1);
     });
 
+    it.each(['/read_file', 'fs/'])('exits with 1 when serverTool is incomplete: %s', async (serverTool) => {
+      await expect(handleCall(SOCKET, serverTool, '{}')).rejects.toThrow('process.exit(1)');
+      expect(exitCode).toBe(1);
+      expect(mockSendRequest).not.toHaveBeenCalled();
+    });
+
+    it('takes null as no arguments', async () => {
+      mockSendRequest.mockResolvedValueOnce({ id: '1', result: { output: 'ok' } });
+      await handleCall(SOCKET, 'fs/read_file', 'null');
+      expect(mockSendRequest.mock.calls[0][2]).toMatchObject({ arguments: {} });
+    });
+
     it('exits with 1 for invalid JSON payload', async () => {
       await expect(handleCall(SOCKET, 'fs/read_file', 'not-json')).rejects.toThrow('process.exit(1)');
       expect(exitCode).toBe(1);
       expect(stderrLines.some(l => l.includes('Invalid JSON'))).toBe(true);
+    });
+
+    it.each(['"a string"', '[]', '0'])('exits with 1 for a non-object JSON payload: %s', async (payload) => {
+      await expect(handleCall(SOCKET, 'fs/read_file', payload)).rejects.toThrow('process.exit(1)');
+      expect(exitCode).toBe(1);
+      expect(stderrLines.some(l => l.includes('must be an object'))).toBe(true);
+      expect(mockSendRequest).not.toHaveBeenCalled();
+    });
+
+    it('sends --timeout with the call, and waits for as long as the daemon does', async () => {
+      mockSendRequest.mockResolvedValue({ id: '1', result: { output: 'ok' } });
+      await handleCall(SOCKET, 'fs/read_file', '{}', { timeout: 90 });
+      expect(mockSendRequest).toHaveBeenCalledWith(
+        SOCKET,
+        'call',
+        { server: 'fs', tool: 'read_file', arguments: {}, timeout: 90 },
+        0
+      );
+    });
+
+    it('takes --timeout out of the arguments and refuses one that is not a number', () => {
+      expect(takeTimeout(['a/b', '{}'])).toEqual({ rest: ['a/b', '{}'] });
+      expect(takeTimeout(['a/b', '--timeout', '2.5', '{}'])).toEqual({ rest: ['a/b', '{}'], timeout: 2.5 });
+      expect(takeTimeout(['--timeout=0'])).toEqual({ rest: [], timeout: 0 });
+      for (const args of [['--timeout'], ['--timeout='], ['--timeout', 'soon'], ['--timeout', '-1']]) {
+        expect(() => takeTimeout(args)).toThrow('process.exit(1)');
+      }
+      expect(stderrLines.join('\n')).toContain('--timeout must be a number of seconds');
     });
 
     it('defaults to empty args when payload is empty', async () => {
@@ -681,7 +736,7 @@ describe('CLI commands', () => {
         server: 'fs',
         tool: 'list',
         arguments: {},
-      });
+      }, 0);
     });
 
     it('exits with 1 on error response', async () => {
@@ -756,9 +811,16 @@ describe('CLI commands', () => {
       expect(mockSendRequest).toHaveBeenCalledWith(
         SOCKET,
         'script',
-        { steps: [{ id: 'one', server: 's', tool: 't' }] }
+        { steps: [{ id: 'one', server: 's', tool: 't' }] },
+        0
       );
       expect(stdoutLines.join('\n')).toContain('"one"');
+    });
+
+    it('sends a time limit with a script', async () => {
+      mockSendRequest.mockResolvedValue({ id: '1', result: { steps: [] } });
+      await handleScript(SOCKET, '[]', { timeout: 0 });
+      expect(mockSendRequest).toHaveBeenCalledWith(SOCKET, 'script', { steps: [], timeout: 0 }, 0);
     });
 
     it('rejects invalid script JSON before IPC', async () => {
@@ -908,6 +970,31 @@ describe('CLI commands', () => {
     });
   });
 
+  describe('mayStartDaemon', () => {
+    const config = { servers: [], excludePatterns: [], noCompressPatterns: [] };
+
+    it.each([
+      ['no configuration', null, true],
+      ['no preference', config, true],
+      ['autoStartDaemon: true', { ...config, cli: { autoStartDaemon: true } }, true],
+      ['autoStartDaemon: false', { ...config, cli: { autoStartDaemon: false } }, false],
+    ])('with %s', (_name, loaded, expected) => {
+      mockLoadConfig.mockImplementation((context) => {
+        context?.log?.('kept off the terminal');
+        return loaded;
+      });
+      expect(mayStartDaemon()).toBe(expected);
+      expect(stderrLines).toEqual([]);
+    });
+
+    it('lets the daemon report a configuration it cannot read', () => {
+      mockLoadConfig.mockImplementation(() => {
+        throw new Error('Invalid JSON');
+      });
+      expect(mayStartDaemon()).toBe(true);
+    });
+  });
+
   describe('handleDoctor', () => {
     it('formats a schema error instead of throwing a stack trace', async () => {
       mockLoadConfig.mockImplementation(() => {
@@ -930,6 +1017,22 @@ describe('CLI commands', () => {
       await expect(handleDoctor(SOCKET)).rejects.toThrow('process.exit(1)');
 
       expect(stdoutLines.some(l => l.includes('No servers.json found'))).toBe(true);
+    });
+
+    it('tells a server that is still starting from one that is down', async () => {
+      mockLoadConfig.mockReturnValue(null);
+      const servers = [
+        { name: 'slow', connected: false, state: 'starting' },
+        { name: 'idle', connected: false, state: 'closed' },
+        { name: 'down', connected: false, state: 'failed', lastError: 'refused' },
+      ];
+      mockSendRequest.mockResolvedValue({ id: '1', result: { pid: 1, servers } });
+
+      await expect(handleDoctor(SOCKET)).rejects.toThrow('process.exit(1)');
+
+      expect(stdoutLines).toEqual(
+        expect.arrayContaining(['  ✗ slow: still starting', '  ✗ idle: not connected', '  ✗ down: refused'])
+      );
     });
 
     it('passes when every configured server is connected', async () => {

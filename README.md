@@ -144,7 +144,7 @@ Set `"toolExposure": "lazy"` to list a few discovery tools instead of every back
 | Tool                                  | Does                                                        |
 | ------------------------------------- | ----------------------------------------------------------- |
 | `mcp-compression-proxy__search_tools` | Ranked search over every backend tool                       |
-| `mcp-compression-proxy__get_tool`     | One tool's description, input schema and annotations        |
+| `mcp-compression-proxy__get_tool`     | One tool's description, schemas and annotations             |
 | `mcp-compression-proxy__call_tool`    | Call it, optionally with `want`/`where` to shape the result |
 | `mcp-compression-proxy__suggest_tool` | Candidate tools, and a proposed call with the local model   |
 | `mcp-compression-proxy__shape_output` | Shape a saved large output                                  |
@@ -183,7 +183,11 @@ Exact savings depend on the number of servers, their schema sizes, and which too
 - **Progressive discovery:** Ranked search (BM25 over names and descriptions, optionally blended with a local model) and only the schema needed for the next call.
 - **Shaped results:** `--want` a shape and `--where` a topic to get back only the fields and items you need, with the full output kept for checking.
 - **Large-output control:** Store results above a configurable threshold in private local files, then search or page through them.
+- **Complete results:** Embedded files, images, links and structured content all reach the caller, as text or as a saved file where only text can be shown.
+- **Cancellation and progress:** Stopping a call stops it at the backend, and the backend's progress reports reach the client.
 - **Warm, replaceable connections:** Reuse backend processes while draining old generations without interrupting active calls.
+- **Independent servers:** One that is slow, down or hung is named and left out; the others answer as usual.
+- **Live tool lists:** Clients are told (`tools/list_changed`) when a server's tools or `servers.json` change, or when a slow server is ready.
 - **Authentication recovery:** Reconnect after configured authentication failures and retry only tools explicitly marked safe.
 - **Declarative call chains:** Run dependent MCP calls with JSON Pointer references and no arbitrary shell or JavaScript execution.
 - **Operational visibility:** Inspect live server state, connection age, active calls, retries, failures, and compression coverage.
@@ -207,7 +211,7 @@ flowchart TD
 
 | Command                                              | Purpose                                            |
 | ---------------------------------------------------- | -------------------------------------------------- |
-| `mcp-cli search <query> [--limit N]`                 | Ranked search over tool names and descriptions     |
+| `mcp-cli search <query> [--limit N]`                 | Ranked search over what tools do and return        |
 | `mcp-cli info <server>/<tool>`                       | Load the full schema for one tool                  |
 | `mcp-cli call <server>/<tool> '<json>'`              | Execute a tool                                     |
 | `mcp-cli call ... --want '<shape>' --where '<text>'` | Execute a tool and return only what you asked for  |
@@ -246,7 +250,9 @@ mcp-cli output read <payload-id> 0 10000
 mcp-cli output read <payload-id> 10000 all
 ```
 
-The payload directory is mode `0700` and payload files are mode `0600`. Up to 100 entries are retained by the running process; the oldest are evicted first.
+Files a server embeds in its answer count as text here: `mcp-cli` prints them, and large ones are stored. Images, audio and other binary parts cannot be printed, so `mcp-cli` saves them in the same directory and prints the path. Native clients receive them unchanged.
+
+The payload directory is mode `0700` and payload files are mode `0600`. Up to 100 outputs and 100 binary files are retained; the oldest are evicted first.
 
 ### Return only what you need
 
@@ -262,6 +268,7 @@ mcp-cli call github/list_issues '{"owner":"o","repo":"r"}' \
 - Leaf types are `string`, `number`, `integer`, `boolean`, `object`, `array` or `any`; `open|closed` means one of those values; a trailing `?` makes a field optional.
 - JSON output is projected with no model: nothing is invented, missing fields come back as `null` and are listed in `meta.missing`.
 - `--where` ranks items by shared words, blended with meaning when the local model is configured, and keeps up to `--limit` (default 20). It can return nothing.
+- When a tool answers with a sentence and puts the data in `structuredContent`, the data is what gets shaped; the sentence comes along as `text`, or as `textPayload` when it is long. Where text and structured data name things differently, fields can be asked for by either.
 - Text output needs the local model to extract fields; those answers are labelled `model-extraction` with the model's confidence.
 - The full output is always saved: `source.id` works with `output read`, `output find` and `output shape`.
 
@@ -359,7 +366,8 @@ Local servers inherit the proxy's environment by default. Set `inheritEnv` to `f
 
 | Option                        | Default      | Purpose                                                            |
 | ----------------------------- | ------------ | ------------------------------------------------------------------ |
-| `defaultTimeout`              | `30`         | Backend timeout in seconds; overridable per server                 |
+| `defaultTimeout`              | `30`         | Seconds a server gets to start and connect; `timeout` per server   |
+| `callTimeout`                 | `300`        | Seconds a call may go without a result or progress; `0` no limit   |
 | `excludeTools`                | `[]`         | Hide matching `server__tool` names and refuse calls to them        |
 | `noCompressTools`             | `[]`         | Always show original descriptions for matching tools               |
 | `compressionFallbackBehavior` | `"original"` | Show `"original"` or `"blank"` before compression exists           |
@@ -382,6 +390,10 @@ Local servers inherit the proxy's environment by default. Set `inheritEnv` to `f
 | `search.learnFromUsage`       | `false`      | Record which result was used, to rank it higher next time          |
 | `model`                       | none         | Optional [local model](#-optional-local-model)                     |
 | `compressor`                  | none         | [OpenAI-compatible endpoint](#compressor-endpoint) for compression |
+
+A listing or search waits up to 10 seconds for a server that has not answered yet, then goes on without it and picks it up once it does. Give a server that needs longer to start its own `timeout`, or raise `defaultTimeout` above 30, and listings wait that long instead; `mcp-cli` waits 20 seconds at most.
+
+`callTimeout` may also be set per server, and `mcp-cli call` and `mcp-cli script` take `--timeout SECONDS` for one command. Each progress report from the backend starts the limit again, so a long job that reports what it is doing is not cut off. When the limit passes, the client cancels, or an `mcp-cli` command is interrupted, the backend is told to stop. Clients have limits of their own, which this does not extend.
 
 Set either connection age to `0` to disable that policy. Lifecycle and authentication options may also be set per server. Authentication failures always replace the backend generation that produced them, but automatic replay occurs only for names matching `authRetryTools`.
 
@@ -449,13 +461,17 @@ python3 -m venv ~/.mcp-compression-proxy/needle
 
 The proxy starts its bundled `needle_bridge.py` with that interpreter on first use, keeps it idle-unreferenced, and stops it after `idleTimeout` seconds (default 600). The first start downloads about 35 MB of weights from Hugging Face; after that it runs offline. Needle's usage telemetry is always switched off. Tool embeddings are cached in `~/.mcp-compression-proxy/embeddings.json`, and rebuilt in the background when `command`, `args` or `env` change, since vectors from different weights cannot be compared.
 
-What to expect, measured on a 43-tool catalog with 30 labelled queries (`tests/fixtures/search-catalog.ts`):
+As of 27 December 2026 a new `cactus-needle` installation (3.2.10) cannot start: the engine it downloads on first use is no longer published. Installations that already have it keep working, and search goes on without the model.
+
+What to expect, measured on a 43-tool catalog with 30 labelled queries:
 
 | Search                   | Right tool first | Right tool in top five |
 | ------------------------ | ---------------- | ---------------------- |
 | Previous substring match | 2 / 30           | 2 / 30                 |
 | BM25, no model           | 17 / 30          | 23 / 30                |
 | BM25 + Needle similarity | 15 / 30          | 26 / 30                |
+
+These were measured on names and descriptions. Search also reads the result fields of tools that declare an `outputSchema`; with those, BM25 alone puts the right tool in the top five for 25 of the 30. [benchmarks/discovery](https://github.com/kdpa-llc/mcp-compression-proxy/tree/main/benchmarks/discovery) has the catalog, a wider comparison and what search still gets wrong.
 
 The model finds paraphrases that share no word with the tool ("remember a fact about a person") at a small cost to first place. Its call proposals and its confidence are less reliable: it chose wrong tools while reporting 0.95-1.0, which is why `suggest --run` requires `readOnlyHint` and grounded arguments as well. `model.confirmAuthFailures` (opt-in) asks it whether a long result matching an auth error pattern is really a failure; the base weights were not accurate enough for that to change anything in testing, so it is meant for fine-tuned weights (`model.args` can point the bridge at them).
 
@@ -494,6 +510,8 @@ mcp-cli daemon status
 mcp-cli daemon logs -n 100
 ```
 
+- When `servers.json` cannot be read, every CLI command says what is wrong with it. The fix takes effect on the next command, with no restart.
+- A listing that is missing a server's tools names that server and its error on stderr; `search_tools` returns the same as `unavailable`.
 - After changing daemon-specific settings, run `mcp-cli daemon restart`.
 - Clear saved descriptions with `mcp-compression-proxy --clear-cache`.
 - Native MCP logs go to stderr so stdout remains valid JSON-RPC.

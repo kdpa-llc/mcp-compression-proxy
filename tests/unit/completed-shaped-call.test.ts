@@ -67,7 +67,7 @@ function cli(
     }
   );
   const view = {
-    view: { ready: Promise.resolve(), backends },
+    view: { current: async () => undefined, unusableConfig: () => undefined, backends },
     usage: { recordSelection() {} },
     threshold: () => options.threshold ?? 10_000,
     model: () => {
@@ -76,7 +76,7 @@ function cli(
     },
   } as unknown as CliView;
   const handler = new CliRequests({
-    views: { get: () => view } as unknown as CliViews,
+    views: { use: (_context: unknown, answer: (cli: typeof view) => unknown) => answer(view) } as unknown as CliViews,
     services: { logger, payloadStore } as ProxyServices,
     fallbackContext: { cwd: process.cwd(), env: {} },
     status: () => ({}),

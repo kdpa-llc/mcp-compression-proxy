@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { Logger } from 'pino';
-import { MCPClientManager } from '../../src/mcp/client-manager.js';
+import { CallCancelledError, MCPClientManager } from '../../src/mcp/client-manager.js';
 import { callToolWithAuthRecovery, ToolExcludedError } from '../../src/mcp/tool-call-executor.js';
 
 jest.mock('@modelcontextprotocol/sdk/client/index.js');
@@ -186,6 +186,24 @@ describe('callToolWithAuthRecovery', () => {
     expect(result.isError).toBe(true);
     expect(client.close).not.toHaveBeenCalled();
     expect(manager.getServerStatuses()[0].consecutiveFailures).toBe(1);
+  });
+
+  it('does not hold a cancelled call against the server', async () => {
+    const controller = new AbortController();
+    const callTool = jest.fn<Client['callTool']>().mockImplementation(async () => {
+      controller.abort();
+      throw new Error("Authentication failed. Please run 'mwinit'");
+    });
+    const client = clientWithCall(callTool);
+    await initializeWithClients([client]);
+
+    await expect(
+      callToolWithAuthRecovery(manager, logger, 'builder-mcp', 'InternalSearch', {}, { signal: controller.signal })
+    ).rejects.toBeInstanceOf(CallCancelledError);
+
+    expect(callTool).toHaveBeenCalledTimes(1);
+    expect(client.close).not.toHaveBeenCalled();
+    expect(manager.getServerStatuses()[0]).toMatchObject({ consecutiveFailures: 0, authInvalidations: 0 });
   });
 
   it('refuses a tool matched by excludeTools without calling the backend', async () => {

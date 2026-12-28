@@ -3,12 +3,11 @@
 import net from 'net';
 import fs from 'fs';
 import path from 'path';
-import pino from 'pino';
 import { fileURLToPath } from 'url';
+import { pino } from 'pino';
 import { CompressionCache } from '../services/compression-cache.js';
-import { createConfigLoader } from '../config/loader.js';
+import { loadJSONServers, type ConfigResult } from '../config/loader.js';
 import { PayloadStore } from './payload-interceptor.js';
-import type { IPCRequest, IPCResponse } from '../types/index.js';
 import { getDaemonRuntimePaths } from './runtime-paths.js';
 import { BackendPool } from '../mcp/backend-pool.js';
 import { ModelRegistry } from '../models/model-registry.js';
@@ -16,7 +15,9 @@ import type { ProxyServices } from '../proxy/view.js';
 import { SessionHost } from '../daemon/session-host.js';
 import { CliRequests, CliViews, cliViewFactory } from '../daemon/cli-requests.js';
 import { claimPidFile } from '../daemon/launcher.js';
+import { serveRequests } from '../daemon/serve-requests.js';
 import { isAttachRequest, readLine, stringEnv } from '../daemon/protocol.js';
+import { loggerOptions } from '../utils/logger.js';
 import { VERSION } from '../version.js';
 
 const RUNTIME_PATHS = getDaemonRuntimePaths();
@@ -59,20 +60,26 @@ async function startDaemon(): Promise<void> {
     fs.mkdirSync(path.dirname(runtimePath), { recursive: true, mode: 0o700 });
   }
 
-  const logger = pino({
-    name: 'mcp-cli-daemon',
-    level: process.env.LOG_LEVEL || 'info',
-    transport: {
-      target: 'pino-pretty',
-      options: {
-        colorize: false,
-        translateTime: 'HH:MM:ss Z',
-        ignore: 'pid,hostname',
-        destination: LOG_FILE,
-        mkdir: true,
-      },
-    },
-  });
+  // Settings of the daemon itself, read once. A servers.json that cannot be
+  // read must not stop it: it serves other directories too, and it is what
+  // tells mcp-cli about the problem.
+  let settings: NonNullable<ConfigResult>['cli'];
+  let settingsError: unknown;
+  try {
+    settings = loadJSONServers()?.cli;
+  } catch (error) {
+    settingsError = error;
+  }
+  const logger = pino(
+    loggerOptions(
+      'mcp-cli-daemon',
+      process.env.LOG_LEVEL || settings?.daemonLogLevel || 'info',
+      LOG_FILE
+    )
+  );
+  if (settingsError) {
+    logger.warn({ error: settingsError }, 'Could not read servers.json; using default daemon settings');
+  }
 
   // Two clients may start a daemon at the same moment; the PID file decides
   // which one runs. The other would otherwise take over the socket and strand
@@ -152,45 +159,6 @@ async function startDaemon(): Promise<void> {
     fs.unlinkSync(SOCKET_PATH);
   }
 
-  /** Serve mcp-cli's newline-delimited requests, starting with one already read. */
-  function serveRequests(socket: net.Socket, firstLine: string, rest: Buffer): void {
-    let buffer = rest.toString('utf-8');
-    const handleLine = (line: string) => {
-      if (!line.trim()) return;
-      let request: IPCRequest;
-      try {
-        request = JSON.parse(line) as IPCRequest;
-      } catch {
-        logger.error({ line: line.slice(0, 200) }, 'Failed to parse IPC request');
-        return;
-      }
-      touch();
-      cli
-        .handle(request)
-        .catch(
-          (error): IPCResponse => ({
-            id: request.id,
-            error: { code: -1, message: error instanceof Error ? error.message : 'Unknown error' },
-          })
-        )
-        .then((response) => {
-          touch();
-          if (!socket.destroyed) socket.write(JSON.stringify(response) + '\n');
-        });
-    };
-
-    handleLine(firstLine);
-    socket.on('data', (data) => {
-      buffer += data.toString();
-      let newline: number;
-      while ((newline = buffer.indexOf('\n')) !== -1) {
-        handleLine(buffer.slice(0, newline));
-        buffer = buffer.slice(newline + 1);
-      }
-    });
-    socket.resume();
-  }
-
   const server = net.createServer((socket) => {
     socket.on('error', (error) => logger.debug({ error: error.message }, 'Socket error'));
     readLine(socket)
@@ -204,7 +172,11 @@ async function startDaemon(): Promise<void> {
         if (isAttachRequest(parsed)) {
           return host.attach(socket, parsed, rest);
         }
-        serveRequests(socket, line, rest);
+        serveRequests(
+          socket,
+          { line, rest },
+          { logger, handle: (request, options) => cli.handle(request, options), onActivity: touch }
+        );
         return undefined;
       })
       .catch((error) => {
@@ -240,13 +212,12 @@ async function startDaemon(): Promise<void> {
   });
 
   // Exit after a quiet period when asked to: a daemon the proxy started on its
-  // own should not outlive its clients forever. Read once, at startup.
-  const idleSeconds = Number(
-    process.env.MCP_DAEMON_IDLE_TIMEOUT ?? createConfigLoader({})()?.cli?.daemonIdleTimeout ?? 0
-  );
+  // own should not outlive its clients forever.
+  const idleSeconds = Number(process.env.MCP_DAEMON_IDLE_TIMEOUT ?? settings?.daemonIdleTimeout ?? 0);
   if (Number.isFinite(idleSeconds) && idleSeconds > 0) {
     const idleMs = idleSeconds * 1000;
     const idleTimer = setInterval(() => {
+      if (views.busy) touch(); // a long call is not a quiet period
       if (host.size === 0 && Date.now() - lastActivity >= idleMs) {
         void shutdown(`idle for ${idleSeconds}s`);
       }

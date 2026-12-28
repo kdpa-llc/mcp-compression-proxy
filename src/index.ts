@@ -3,7 +3,7 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { fileURLToPath } from 'url';
 import { join } from 'path';
-import pino from 'pino';
+import { pino } from 'pino';
 import { BackendPool } from './mcp/backend-pool.js';
 import { CompressionCache } from './services/compression-cache.js';
 import { loadJSONServersCached } from './config/loader.js';
@@ -17,6 +17,7 @@ import { lastGoodConfig } from './proxy/view.js';
 import { connectToDaemon } from './daemon/connect.js';
 import { launchDaemon } from './daemon/launcher.js';
 import { stringEnv } from './daemon/protocol.js';
+import { loggerOptions } from './utils/logger.js';
 import { VERSION } from './version.js';
 
 /**
@@ -28,19 +29,8 @@ import { VERSION } from './version.js';
  * way the session is src/proxy/session.ts.
  */
 
-const logger = pino({
-  name: 'mcp-compression-proxy',
-  level: process.env.LOG_LEVEL || 'info',
-  transport: {
-    target: 'pino-pretty',
-    options: {
-      colorize: false,
-      translateTime: 'HH:MM:ss Z',
-      ignore: 'pid,hostname',
-      destination: 2, // Forces output to stderr (FD 2) to keep stdout clean for MCP JSON-RPC
-    },
-  },
-});
+// To stderr (FD 2), keeping stdout clean for MCP JSON-RPC.
+const logger = pino(loggerOptions('mcp-compression-proxy', process.env.LOG_LEVEL || 'info', 2));
 
 /**
  * How long a backend tool snapshot stays reusable.
@@ -51,6 +41,9 @@ const logger = pino({
  * changed backend surfaces almost immediately.
  */
 const TOOL_CACHE_TTL_MS = 3000;
+
+/** How long requests already received may take once the client has closed our input. */
+const LAST_ANSWERS_MS = 10_000;
 
 /** A daemon the proxy starts itself exits after this long with no client. */
 const DEFAULT_DAEMON_IDLE_SECONDS = '1800';
@@ -150,9 +143,9 @@ async function runLocal(): Promise<void> {
     );
   }
 
-  // Connect backend servers BEFORE connecting to the client, so all tools are
-  // available when it first asks. The view keeps following servers.json
-  // afterwards - also when there was none yet at startup.
+  // Start the backend servers BEFORE connecting to the client; its first
+  // tools/list waits for those still connecting. The view keeps following
+  // servers.json afterwards - also when there was none yet at startup.
   const view = new ClientView(
     pool,
     models,
@@ -160,8 +153,7 @@ async function runLocal(): Promise<void> {
     { id: 'local', cwd: process.cwd(), env: process.env },
     { catalogTtlMs: TOOL_CACHE_TTL_MS, loadConfig: loadJSONServersCached }
   );
-  await view.ready;
-  logger.info('Backend MCP servers initialization complete');
+  await view.current();
 
   const session = new ProxySession(
     view,
@@ -200,12 +192,29 @@ async function runLocal(): Promise<void> {
     process.exit(0);
   };
 
-  // When the client disconnects, take the backend servers down with us.
+  // When the client disconnects, take the backend servers down with us. The
+  // stdio transport does not notice the end of its input, which is all that a
+  // client that crashed leaves behind, and running backends keep this process
+  // alive. A script may close it right after its last request, though, and
+  // still read the answer.
+  let clientGone = false;
+  for (const event of ['end', 'close'] as const) {
+    process.stdin.once(event, () => {
+      clientGone = true;
+      void session.answered(LAST_ANSWERS_MS).then(() => shutdown('client disconnected'));
+    });
+  }
   session.server.onclose = () => {
     void shutdown('client disconnected');
   };
+  // Nobody reads the answers any more.
+  process.stdout.on('error', () => {
+    void shutdown('client disconnected');
+  });
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => {
+      // A client that has closed our input, or asks again, kills us next.
+      if (clientGone || shuttingDown) pool.hurry();
       void shutdown(signal);
     });
   }

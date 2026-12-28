@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { join } from 'path';
 import type { Logger } from 'pino';
-import type { ConfigResult } from '../../src/config/loader.js';
+import type { ConfigResult, ConfiguredServer } from '../../src/config/loader.js';
 import { BackendPool, backendSpec, VOLATILE_ENV, type ClientContext } from '../../src/mcp/backend-pool.js';
 import type { MCPClientManager, ManagedClientContext } from '../../src/mcp/client-manager.js';
 import type { MCPServerConfig } from '../../src/types/index.js';
@@ -13,7 +13,7 @@ function makeLogger(): Logger {
 }
 
 function configOf(
-  servers: MCPServerConfig[],
+  servers: ConfiguredServer[],
   extra: Partial<NonNullable<ConfigResult>> = {}
 ): NonNullable<ConfigResult> {
   return { servers, excludePatterns: [], noCompressPatterns: [], ...extra };
@@ -116,12 +116,14 @@ describe('backendSpec', () => {
   });
 });
 
-type Reconcile = (servers: MCPServerConfig[]) => Promise<void>;
+type Install = (servers: MCPServerConfig[]) => Promise<void>;
 
 function fakeManager() {
   let current: MCPServerConfig[] = [];
+  const listeners = new Set<(name: string) => void>();
+  const revisions = new Map<string, number>();
   const manager = {
-    reconcile: jest.fn<Reconcile>(async (servers) => {
+    install: jest.fn<Install>(async (servers) => {
       current = servers;
     }),
     withClient: jest.fn(async (name: string, operation: (context: ManagedClientContext) => Promise<unknown>) =>
@@ -130,9 +132,16 @@ function fakeManager() {
     getAuthRecoveryPolicy: (name: string) => ({ authErrorPatterns: [name], authRetryTools: [] }),
     getServerStatuses: () => current.map((server) => ({ name: server.name, connected: true })),
     disconnectAll: jest.fn(async () => undefined),
+    hurry: jest.fn(),
+    connected: async () => undefined,
+    getToolsRevision: (name: string) => revisions.get(name),
+    onToolsChanged: (listener: (name: string) => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
   };
   const running = () => current.map((server) => server.name.split('#')[0]).sort();
-  return { manager, running, typed: manager as unknown as MCPClientManager };
+  return { manager, running, listeners, revisions, typed: manager as unknown as MCPClientManager };
 }
 
 describe('BackendPool', () => {
@@ -159,7 +168,7 @@ describe('BackendPool', () => {
     expect(running()).toEqual(['git']);
     await jest.advanceTimersByTimeAsync(1000);
     expect(running()).toEqual([]);
-    expect(manager.reconcile).toHaveBeenLastCalledWith([]);
+    expect(manager.install).toHaveBeenLastCalledWith([]);
   });
 
   it('keeps a backend for a client that comes back within the grace period', async () => {
@@ -174,7 +183,7 @@ describe('BackendPool', () => {
     await pool.client(client({ id: 'again' })).apply(configOf([git]));
     await jest.advanceTimersByTimeAsync(1000);
     expect(running()).toEqual(['git']);
-    expect(manager.reconcile).toHaveBeenCalledTimes(2);
+    expect(manager.install).toHaveBeenCalledTimes(2);
   });
 
   it("stops a backend at once when its only client's config drops it", async () => {
@@ -210,7 +219,7 @@ describe('BackendPool', () => {
     const pool = new BackendPool(logger, { manager: typed, releaseGraceMs: 0 });
     const one = pool.client(client());
     await one.apply(configOf([git]));
-    manager.reconcile.mockRejectedValueOnce(new Error('stuck'));
+    manager.install.mockRejectedValueOnce(new Error('stuck'));
     one.release();
     await new Promise((resolve) => setImmediate(resolve));
     expect(logger.error).toHaveBeenCalledWith(expect.anything(), 'Failed to stop an unused backend');
@@ -228,9 +237,9 @@ describe('BackendPool', () => {
     );
 
     expect(one.getConfiguredServerNames()).toEqual(['git']);
-    const slot = manager.reconcile.mock.calls[0][0][0].name;
+    const slot = manager.install.mock.calls[0][0][0].name;
     expect(slot).toMatch(/^git#/);
-    expect(manager.reconcile.mock.calls[0][0][0].args).toEqual(['--later-wins']);
+    expect(manager.install.mock.calls[0][0][0].args).toEqual(['--later-wins']);
     expect(await one.withClient('git', async (context) => (context.client as unknown as { name: string }).name)).toBe(slot);
     await expect(one.withClient('nope', async () => 1)).rejects.toThrow("Server 'nope' is not configured");
     expect(one.isToolExcluded('git', 'push')).toBe(true);
@@ -239,6 +248,70 @@ describe('BackendPool', () => {
     expect(one.getAuthRecoveryPolicy('nope')).toEqual({ authErrorPatterns: [], authRetryTools: [] });
     expect(one.getAuthFailureConfirmer()).toBe(confirmer);
     expect(pool.client(client()).getAuthFailureConfirmer()).toBeUndefined();
+  });
+
+  it("answers with each client's own call limit without splitting the backend they share", async () => {
+    const { manager, typed } = fakeManager();
+    const pool = new BackendPool(makeLogger(), { manager: typed });
+    const patient = pool.client(client());
+    const hasty = pool.client(client({ id: 'two' }));
+    await patient.apply(configOf([{ ...git, callTimeout: 0 }], { callTimeout: 60 }));
+    await hasty.apply(configOf([git], { callTimeout: 60 }));
+
+    expect(patient.getCallTimeout('git')).toBe(0);
+    expect(hasty.getCallTimeout('git')).toBe(60);
+    expect(manager.install.mock.lastCall?.[0]).toHaveLength(1);
+
+    await hasty.apply(configOf([git]));
+    expect(hasty.getCallTimeout('git')).toBeUndefined();
+    await hasty.apply(null);
+    expect(hasty.getCallTimeout('git')).toBeUndefined();
+  });
+
+  it("signals changes to a client's own backends and configuration, by its own names", async () => {
+    const { typed, manager, listeners, revisions } = fakeManager();
+    const pool = new BackendPool(makeLogger(), { manager: typed });
+    const mine = pool.client(client());
+    const other = pool.client(client({ id: 'two' }));
+    await mine.apply(configOf([{ ...git, timeout: 45 }]));
+    await other.apply(configOf([{ name: 'fs', command: 'fs-mcp' }]));
+    const [gitSlot, fsSlot] = (manager.install.mock.lastCall?.[0] ?? []).map((server) => server.name);
+    revisions.set(gitSlot, 7);
+    const changed = jest.fn();
+    const stop = mine.onToolsChanged(changed);
+
+    listeners.forEach((listener) => listener(fsSlot));
+    expect(changed).not.toHaveBeenCalled();
+    listeners.forEach((listener) => listener(gitSlot));
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(mine.getToolsRevision('git')).toBe(7);
+    expect(mine.getToolsRevision('fs')).toBeUndefined();
+    expect(mine.getConnectTimeout('git')).toBe(45);
+
+    await mine.apply(configOf([git]));
+    expect(changed).toHaveBeenCalledTimes(2);
+    expect(mine.getConnectTimeout('git')).toBeUndefined();
+
+    // A default that only repeats or lowers the built-in one asks for nothing.
+    await mine.apply(configOf([git], { defaultTimeout: 30 }));
+    expect(mine.getConnectTimeout('git')).toBeUndefined();
+    await mine.apply(configOf([{ ...git, timeout: 0 }], { defaultTimeout: 90 }));
+    expect(mine.getConnectTimeout('git')).toBe(90);
+
+    changed.mockClear();
+    stop();
+    await mine.apply(configOf([]));
+    expect(changed).not.toHaveBeenCalled();
+    expect(listeners.size).toBe(0);
+  });
+
+  it('passes on that there is no time left for backends to stop', async () => {
+    const { manager, typed } = fakeManager();
+    const pool = new BackendPool(makeLogger(), { manager: typed });
+    const closing = pool.close();
+    pool.hurry();
+    await closing;
+    expect(manager.hurry).toHaveBeenCalledTimes(1);
   });
 
   it('follows config changes while watched, and stops after release', async () => {
@@ -274,7 +347,7 @@ describe('BackendPool', () => {
     const one = new BackendPool(logger, { manager: typed }).client(client());
     let config: ConfigResult = configOf([]);
     one.watch(() => config, 100);
-    manager.reconcile.mockRejectedValueOnce(new Error('bad'));
+    manager.install.mockRejectedValueOnce(new Error('bad'));
     config = configOf([git]);
     await jest.advanceTimersByTimeAsync(100);
     expect(logger.error).toHaveBeenCalledWith(expect.anything(), 'Failed to apply backend server configuration');
@@ -290,9 +363,9 @@ describe('BackendPool', () => {
     await pool.close();
     expect(manager.disconnectAll).toHaveBeenCalled();
     await jest.advanceTimersByTimeAsync(1000);
-    expect(manager.reconcile).toHaveBeenCalledTimes(1);
+    expect(manager.install).toHaveBeenCalledTimes(1);
     await pool.client(client()).apply(configOf([git]));
-    expect(manager.reconcile).toHaveBeenCalledTimes(1);
+    expect(manager.install).toHaveBeenCalledTimes(1);
   });
 
   it('builds its own manager by default', async () => {
@@ -331,6 +404,24 @@ describe('BackendPool', () => {
 });
 
 describe('BackendPool with real servers', () => {
+  it('lets one client start while a server of another hangs', async () => {
+    const pool = new BackendPool(makeLogger());
+    const hung = pool.client(client());
+    const other = pool.client(client({ id: 'two' }));
+    let settled = false;
+    const applying = hung
+      .apply(configOf([{ name: 'hung', command: process.execPath, args: ['-e', 'process.stdin.resume()'] }]))
+      .then(() => {
+        settled = true;
+      });
+    await other.apply(configOf([]));
+    await hung.waitForCatalogReady();
+    expect(settled).toBe(false);
+    expect(hung.getServerStatuses()).toMatchObject([{ name: 'hung', state: 'starting' }]);
+    await pool.close();
+    await applying;
+  }, 20000);
+
   const server = join(process.cwd(), 'tests/__mocks__/multi-tool-server.js');
 
   it("starts one process for two clients, in the client's directory with its environment", async () => {

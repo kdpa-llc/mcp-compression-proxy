@@ -1,0 +1,271 @@
+{
+  "measured": "2026-12-27",
+  "catalogSha256": "b856fa1c6676e8c33fb79f30a2a00aa5daa22e27daef3c395d7ea55bf65e8d84",
+  "limit": 5,
+  "rounds": 20,
+  "runtime": "Node 26.14.0, darwin arm64",
+  "reports": [
+    {
+      "mode": "Every tool listed",
+      "tools": {
+        "hit": 60,
+        "of": 60
+      },
+      "inputs": {
+        "hit": 107,
+        "of": 107
+      },
+      "outputs": {
+        "hit": 53,
+        "of": 53
+      },
+      "rejected": {
+        "hit": 0,
+        "of": 16
+      },
+      "wronglyRejected": {
+        "hit": 0,
+        "of": 52
+      },
+      "shortlist": 43,
+      "bytes": {
+        "contracts": 32084
+      },
+      "ms": {
+        "median": 0,
+        "p95": 0
+      },
+      "missed": [],
+      "notRejected": [
+        "book a flight to Lisbon",
+        "play some jazz",
+        "translate this paragraph into French",
+        "text my sister that I am late",
+        "order a pizza",
+        "turn off the living room lights",
+        "transcribe this audio recording",
+        "will it rain tomorrow",
+        "resize an image to 200 pixels",
+        "charge the customer a refund fee",
+        "delete a GitHub repository",
+        "drop a database table",
+        "archive a Slack channel",
+        "permanently delete a file",
+        "restore a cancelled calendar event",
+        "reset a workspace member password"
+      ]
+    },
+    {
+      "mode": "BM25, names and descriptions only",
+      "tools": {
+        "hit": 41,
+        "of": 60
+      },
+      "inputs": {
+        "hit": 79,
+        "of": 107
+      },
+      "outputs": {
+        "hit": 38,
+        "of": 53
+      },
+      "rejected": {
+        "hit": 8,
+        "of": 16
+      },
+      "wronglyRejected": {
+        "hit": 4,
+        "of": 52
+      },
+      "shortlist": 2.94,
+      "bytes": {
+        "contracts": 2155,
+        "onDemand": 822
+      },
+      "ms": {
+        "median": 0.015,
+        "p95": 0.023
+      },
+      "missed": [
+        {
+          "query": "save text to disk",
+          "tool": "filesystem/write_file"
+        },
+        {
+          "query": "how big is this file",
+          "tool": "filesystem/get_file_info"
+        },
+        {
+          "query": "read the latest messages in #general",
+          "tool": "slack/get_channel_history"
+        },
+        {
+          "query": "schedule a sync with bob on friday",
+          "tool": "calendar/create_event"
+        },
+        {
+          "query": "look up rows in the users table",
+          "tool": "postgres/query"
+        },
+        {
+          "query": "uncommitted changes",
+          "tool": "git/git_status"
+        },
+        {
+          "query": "remember a fact about a person",
+          "tool": "memory/create_entities"
+        },
+        {
+          "query": "email address of a teammate",
+          "tool": "slack/get_users"
+        },
+        {
+          "query": "star count of an open source project",
+          "tool": "github/search_repositories"
+        },
+        {
+          "query": "utc offset in Sydney right now",
+          "tool": "time/get_current_time"
+        },
+        {
+          "query": "column names a select statement returns",
+          "tool": "postgres/query"
+        },
+        {
+          "query": "who is invited to my next appointment",
+          "tool": "calendar/list_events"
+        },
+        {
+          "query": "http status code of a link",
+          "tool": "fetch/fetch"
+        },
+        {
+          "query": "untracked files in my checkout",
+          "tool": "git/git_status"
+        },
+        {
+          "query": "find a slot that suits everyone and book it",
+          "tool": "calendar/create_event"
+        },
+        {
+          "query": "read the config file and change the port in it",
+          "tool": "filesystem/edit_file"
+        },
+        {
+          "query": "commit my work and tell the channel the hash",
+          "tool": "slack/post_message"
+        },
+        {
+          "query": "see which tables there are and total the orders one",
+          "tool": "postgres/query"
+        },
+        {
+          "query": "find the deploy message and answer it in its thread",
+          "tool": "slack/get_channel_history"
+        }
+      ],
+      "notRejected": [
+        "text my sister that I am late",
+        "transcribe this audio recording",
+        "delete a GitHub repository",
+        "drop a database table",
+        "archive a Slack channel",
+        "permanently delete a file",
+        "restore a cancelled calendar event",
+        "reset a workspace member password"
+      ],
+      "first": {
+        "hit": 21,
+        "of": 44
+      }
+    },
+    {
+      "mode": "BM25 with result fields (default)",
+      "tools": {
+        "hit": 50,
+        "of": 60
+      },
+      "inputs": {
+        "hit": 88,
+        "of": 107
+      },
+      "outputs": {
+        "hit": 47,
+        "of": 53
+      },
+      "rejected": {
+        "hit": 8,
+        "of": 16
+      },
+      "wronglyRejected": {
+        "hit": 1,
+        "of": 52
+      },
+      "shortlist": 3.57,
+      "bytes": {
+        "contracts": 2732,
+        "onDemand": 995
+      },
+      "ms": {
+        "median": 0.017,
+        "p95": 0.043
+      },
+      "missed": [
+        {
+          "query": "save text to disk",
+          "tool": "filesystem/write_file"
+        },
+        {
+          "query": "how big is this file",
+          "tool": "filesystem/get_file_info"
+        },
+        {
+          "query": "schedule a sync with bob on friday",
+          "tool": "calendar/create_event"
+        },
+        {
+          "query": "uncommitted changes",
+          "tool": "git/git_status"
+        },
+        {
+          "query": "remember a fact about a person",
+          "tool": "memory/create_entities"
+        },
+        {
+          "query": "find a slot that suits everyone and book it",
+          "tool": "calendar/create_event"
+        },
+        {
+          "query": "download an article and keep it in a file",
+          "tool": "filesystem/write_file"
+        },
+        {
+          "query": "commit my work and tell the channel the hash",
+          "tool": "slack/post_message"
+        },
+        {
+          "query": "see which tables there are and total the orders one",
+          "tool": "postgres/query"
+        },
+        {
+          "query": "find the deploy message and answer it in its thread",
+          "tool": "slack/get_channel_history"
+        }
+      ],
+      "notRejected": [
+        "text my sister that I am late",
+        "transcribe this audio recording",
+        "delete a GitHub repository",
+        "drop a database table",
+        "archive a Slack channel",
+        "permanently delete a file",
+        "restore a cancelled calendar event",
+        "reset a workspace member password"
+      ],
+      "first": {
+        "hit": 31,
+        "of": 44
+      }
+    }
+  ]
+}

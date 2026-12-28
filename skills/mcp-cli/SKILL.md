@@ -17,17 +17,23 @@ checks the setup.
 
 ```bash
 mcp-cli search "what you want to do"        # ranked, best first
-mcp-cli info <server>/<tool>                # description and input schema
+mcp-cli info <server>/<tool>                # description and schemas
 mcp-cli call <server>/<tool> '<json args>'  # run it
 ```
 
-- Search by what you want done, in plain words; exact tool names rank first.
-  `--limit N` shows more results.
+- Search by what you want done or want to know, in plain words; exact tool
+  names rank first. `--limit N` shows more results. Being listed does not mean
+  a tool can do it: `info` says what it does.
 - Always run `info` before the first call to a tool, and build arguments from
-  its `inputSchema`. Respect `required` and types.
+  its `inputSchema`. Respect `required` and types. An `outputSchema`, which
+  only some servers give, names the fields to use in `--want`.
 - For awkward quoting, pipe the arguments: `echo '{"path":"/tmp/a"}' | mcp-cli call fs/read_file`.
 - A tool whose `annotations.readOnlyHint` is false or absent may change
   things. Treat it like any other write: be sure it is what the user asked for.
+- A slow tool gets 300 seconds between signs of life unless the user configured
+  otherwise. Give one call longer with `--timeout SECONDS` (`0`: no limit).
+- Images and other binary results are saved to a file and printed as
+  `[image: image/png, N bytes, saved to <path>]`. Open the path to see them.
 - Not sure which tool fits? `mcp-cli suggest "<request>"` returns candidates
   with schemas, and a proposed call when a local model is configured. A
   proposal is a draft to check, never a decision.
@@ -47,7 +53,8 @@ mcp-cli call github/list_issues '{"owner":"o","repo":"r"}' \
   one of those values, `?` for optional. JSON output is projected exactly;
   missing fields come back `null` and are listed in `meta.missing`.
 - `--where` keeps the list items relevant to a topic; it may return none.
-- The full output is saved; `source.id` is its payload ID.
+- The full output is saved; `source.id` is its payload ID. What the tool said
+  beside its data is in `text`, or in the payload `textPayload.id`.
 
 Outputs over the size threshold come back as a payload ID instead of text:
 
@@ -67,12 +74,14 @@ mcp-cli script '[{"id":"s","server":"docs","tool":"search","arguments":{"q":"x"}
 ```
 
 Steps run in order; `{"$ref":"step#/json/pointer"}` passes a value from an
-earlier step. Steps accept `want`/`where` too.
+earlier step. Steps accept `want`/`where` too. `--timeout` applies to each step.
 
 ## When something fails
 
 - `excluded by the excludeTools configuration`: the user has blocked that
   tool on purpose. Do not look for a way around it; tell the user.
+- `sent no result or progress for Ns and was cancelled`: the tool may still have
+  taken effect. Check before repeating a write; if it is only slow, use `--timeout`.
 - A backend error: `mcp-cli doctor`, then `mcp-cli daemon logs -n 50`.
 
 ## Compressing or rewriting tool descriptions

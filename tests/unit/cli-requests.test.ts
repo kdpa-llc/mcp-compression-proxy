@@ -42,6 +42,19 @@ describe('CliRequests', () => {
     ...extra,
   });
 
+  it('finds a tool by a field of its results, and says what they hold', async () => {
+    const env = { MOCK_TOOL_COUNT: '3', MOCK_OUTPUT_SCHEMA: '1' };
+    const { ask } = setup({
+      mcpServers: [{ name: 'mock', command: process.execPath, args: [MOCK_SERVER], env }],
+    });
+
+    const found = (await ask('search', { query: 'email' })).result as { tools: Array<{ tool: string }> };
+    expect(found.tools.map(({ tool }) => tool)).toEqual(['tool_002']);
+    expect((await ask('info', { server: 'mock', tool: 'tool_002' })).result).toMatchObject({
+      outputSchema: { type: 'object', properties: { email: { type: 'string' } } },
+    });
+  });
+
   it("lists, searches, describes and calls the tools of the shell's own project", async () => {
     const { ask } = setup(mockConfig({ cli: { payloadThreshold: 20 } }));
 
@@ -54,6 +67,7 @@ describe('CliRequests', () => {
 
     const info = (await ask('info', { server: 'mock', tool: 'tool_001' })).result;
     expect(info).toMatchObject({ name: 'tool_001', title: 'Tool One', annotations: { readOnlyHint: true } });
+    expect(info).not.toHaveProperty('outputSchema');
     expect((await ask('info', { server: 'mock', tool: 'nope' })).error?.message).toContain('not found');
 
     const called = (await ask('call', { server: 'mock', tool: 'tool_000', arguments: { input: 'a long input value' } }))
@@ -65,6 +79,59 @@ describe('CliRequests', () => {
       matches: unknown[];
     };
     expect(matches.matches.length).toBe(1);
+  }, 20000);
+
+  it.each([
+    ['a scalar', 'not an object'],
+    ['an array', ['not', 'an object']],
+    ['invalid JSON', '{'],
+  ])('refuses %s as tool arguments', async (_label, argumentsValue) => {
+    const { ask } = setup();
+    const response = await ask('call', {
+      server: 'mock',
+      tool: 'tool_000',
+      arguments: argumentsValue,
+    });
+    expect(response.error?.message).toContain('arguments must be a JSON object');
+  }, 20000);
+
+  it('reports a servers.json it cannot use, and follows the fix on the next command', async () => {
+    const { ask, fixture: current } = setup({ mcpServers: [{ name: 'mock', comand: 'node' }] });
+    const response = await ask('tools');
+    expect(response.error?.message).toContain('servers.json cannot be used');
+    expect(response.error?.message).toContain("must have required property 'command'");
+    // What was saved earlier can still be read, and status still answers.
+    expect((await ask('payload-read', { id: 'x' })).error?.message).toContain('not found or expired');
+    expect((await ask('daemon-status')).error).toBeUndefined();
+
+    current.writeConfig(mockConfig());
+    expect((await ask('tools')).result).toMatchObject({ count: 3 });
+
+    // Broken again: the last good configuration stays in force.
+    current.writeConfig({ mcpServers: 'none' });
+    expect((await ask('tools')).result).toMatchObject({ count: 3 });
+  }, 20000);
+
+  it('names the servers whose tools a listing is missing', async () => {
+    const { ask } = setup({
+      mcpServers: [...mockConfig().mcpServers, { name: 'broken', command: '/nonexistent/command' }],
+    });
+    const unavailable = [{ server: 'broken', error: expect.stringContaining('ENOENT') }];
+    expect((await ask('tools')).result).toMatchObject({ count: 3, unavailable });
+    expect((await ask('search', { query: 'tool' })).result).toMatchObject({ unavailable });
+  }, 20000);
+
+  it('passes on a hang-up and the limit a command gives', async () => {
+    const { cli, ask, fixture: current } = setup();
+    const context = { cwd: current.project, env: current.env };
+    const params = { server: 'mock', tool: 'tool_000', arguments: { input: '@wait:400' } };
+    const response = await cli.handle({ id: '1', method: 'call', params, context }, { signal: AbortSignal.abort() });
+    expect(response).toEqual({ id: '1', error: { code: -1, message: 'The call was cancelled' } });
+    expect(current.logger.error).not.toHaveBeenCalled();
+
+    expect((await ask('call', { ...params, timeout: 0.05 })).error?.message).toContain('sent no result');
+    // A limit that is not a number of seconds leaves the configured one.
+    expect((await ask('call', { ...params, timeout: 'soon' })).error).toBeUndefined();
   }, 20000);
 
   it('shapes a call, reshapes its saved source, and refuses to shape without want or where', async () => {
@@ -148,7 +215,7 @@ describe('CliRequests', () => {
     expect(tools.tools).toContainEqual(expect.objectContaining({ tool: 'bare', description: '' }));
     expect((await ask('info', { server: 'mock', tool: 'bare' })).result).toMatchObject({ description: '' });
     const called = (await ask('call', { server: 'mock', tool: 'bare', arguments: {} })).result as { output: string };
-    expect(called.output).toBe('bare done');
+    expect(called.output).toMatch(/^\[image: image\/png, 3 bytes, saved to .*mcp_media_.*\.png\]\nbare done$/);
   }, 20000);
 
   it('runs the describe workflow: next, review, apply and revert', async () => {
@@ -293,14 +360,17 @@ describe('CliViews', () => {
   function fakeView() {
     return { close: jest.fn() } as unknown as CliView;
   }
+  /** The view a request from there is answered with. */
+  const viewOf = (views: CliViews, cwd: string, env: Record<string, string> = {}) =>
+    views.use({ cwd, env }, async (view) => view);
 
-  it('reuses a view per directory and environment, ignoring shell bookkeeping', () => {
+  it('reuses a view per directory and environment, ignoring shell bookkeeping', async () => {
     const create = jest.fn((_context: ClientContext) => fakeView());
     const views = new CliViews(create);
-    const a = views.get({ cwd: '/p', env: { TOKEN: 'a', PWD: '/p', SHLVL: '1' } });
-    expect(views.get({ cwd: '/p', env: { TOKEN: 'a', PWD: '/elsewhere', SHLVL: '3' } })).toBe(a);
-    expect(views.get({ cwd: '/p', env: { TOKEN: 'b' } })).not.toBe(a);
-    expect(views.get({ cwd: '/q', env: { TOKEN: 'a' } })).not.toBe(a);
+    const a = await viewOf(views, '/p', { TOKEN: 'a', PWD: '/p', SHLVL: '1' });
+    expect(await viewOf(views, '/p', { TOKEN: 'a', PWD: '/elsewhere', SHLVL: '3' })).toBe(a);
+    expect(await viewOf(views, '/p', { TOKEN: 'b' })).not.toBe(a);
+    expect(await viewOf(views, '/q', { TOKEN: 'a' })).not.toBe(a);
     expect(views.size).toBe(3);
     expect(create.mock.calls[0][0]).toMatchObject({ id: expect.stringMatching(/^cli-/), cwd: '/p' });
     views.closeAll();
@@ -308,12 +378,37 @@ describe('CliViews', () => {
     expect(views.size).toBe(0);
   });
 
-  it('closes views nobody used for a while', () => {
+  it('keeps a view open while a call runs, however long, and for a while after', async () => {
     let now = 0;
     const views = new CliViews(() => fakeView(), { idleMs: 1000, now: () => now });
-    const old = views.get({ cwd: '/old', env: {} });
+    let finish!: () => void;
+    let used!: CliView;
+    const call = views.use({ cwd: '/p', env: {} }, (view) => {
+      used = view;
+      return new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+    });
+    now = 5000;
+    views.sweep();
+    expect(views.busy).toBe(true);
+    expect(used.close).not.toHaveBeenCalled();
+    finish();
+    await call;
+    views.sweep();
+    expect(views.busy).toBe(false);
+    expect(used.close).not.toHaveBeenCalled();
+    now = 6000;
+    views.sweep();
+    expect(used.close).toHaveBeenCalled();
+  });
+
+  it('closes views nobody used for a while', async () => {
+    let now = 0;
+    const views = new CliViews(() => fakeView(), { idleMs: 1000, now: () => now });
+    const old = await viewOf(views, '/old');
     now = 600;
-    const fresh = views.get({ cwd: '/fresh', env: {} });
+    const fresh = await viewOf(views, '/fresh');
     now = 1000;
     views.sweep();
     expect(old.close).toHaveBeenCalled();
@@ -328,7 +423,7 @@ describe('CliViews', () => {
     jest.useFakeTimers();
     try {
       const views = new CliViews(() => fakeView());
-      const view = views.get({ cwd: '/p', env: {} });
+      const view = await viewOf(views, '/p');
       await jest.advanceTimersByTimeAsync(CLI_VIEW_IDLE_MS + CLI_VIEW_IDLE_MS / 2);
       expect(view.close).toHaveBeenCalled();
       expect(jest.getTimerCount()).toBe(0);
@@ -347,7 +442,7 @@ it('builds the default CLI view with the daemon settings', async () => {
       cwd: fixture.project,
       env: fixture.env,
     });
-    await view.view.ready;
+    await view.view.connected();
     expect(view.threshold()).toBe(10_000);
     expect(view.policy()).toEqual({ noCompressPatterns: [], fallbackBehavior: 'original' });
     expect(view.view.backends.getAuthFailureConfirmer()).toBeUndefined();
@@ -358,7 +453,7 @@ it('builds the default CLI view with the daemon settings', async () => {
       cwd: fixture.home,
       env: fixture.env,
     });
-    await empty.view.ready;
+    await empty.view.connected();
     expect(empty.view.config()).toBeNull();
     expect(empty.policy()).toEqual({ noCompressPatterns: [], fallbackBehavior: 'original' });
     empty.close();

@@ -1,7 +1,12 @@
 import { describe, it, expect, jest, afterEach } from '@jest/globals';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { CreateMessageRequestSchema, type CallToolResult, type Tool } from '@modelcontextprotocol/sdk/types.js';
+import {
+  CreateMessageRequestSchema,
+  ToolListChangedNotificationSchema,
+  type CallToolResult,
+  type Tool,
+} from '@modelcontextprotocol/sdk/types.js';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -79,8 +84,9 @@ describe('ProxySession', () => {
           noCompressPatterns: [],
           ...options.config,
         };
+    const catalog = new ToolCatalog(backends, logger, { ttlMs: 0 });
     const session = new ProxySession(
-      { config: () => config, backends, catalog: new ToolCatalog(backends, logger, 0), cwd: dir },
+      { config: () => config, backends, catalog, cwd: dir },
       {
         logger,
         payloadStore: payloads,
@@ -122,8 +128,128 @@ describe('ProxySession', () => {
     const setConfig = (next: Partial<NonNullable<ConfigResult>>) => {
       config = { ...(config as NonNullable<ConfigResult>), ...next };
     };
-    return { client, session, cache, payloads, backends, dir, persistence, logger, call, setConfig };
+    return { client, session, cache, payloads, backends, dir, persistence, logger, call, setConfig, catalog };
   }
+
+  describe('announcing changed tools', () => {
+    async function watching(options: StartOptions = {}) {
+      const servers: Record<string, Tool[]> = {
+        docs: [tool('read', 'Read.')],
+        web: [tool('open', 'Open.')],
+      };
+      const started = await start({ servers, ...options });
+      let look: (() => void) | undefined;
+      let revision = 0;
+      Object.assign(started.backends, {
+        getToolsRevision: () => revision,
+        onToolsChanged: (listener: () => void) => {
+          look = listener;
+          return () => {
+            look = undefined;
+          };
+        },
+      });
+      const down = new Set<string>();
+      const { withClient } = started.backends;
+      started.backends.withClient = (server, operation) =>
+        down.has(server) ? Promise.reject(new Error('down')) : withClient(server, operation);
+      let announced = 0;
+      started.client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+        announced += 1;
+      });
+      /** Signal a change, let the session look, and count what it announced. */
+      const signal = async () => {
+        const before = announced;
+        const looked = new Promise<void>((resolve) => {
+          const stop = started.catalog.onChange(() => {
+            stop();
+            resolve();
+            return true; // keeps the next look as quick as this one
+          });
+        });
+        revision += 1;
+        look?.();
+        await looked;
+        await started.client.ping();
+        return announced - before;
+      };
+      return { ...started, servers, down, signal, watched: () => look !== undefined };
+    }
+
+    it('asks for a new listing when the tools differ from what the client was shown', async () => {
+      const { client, servers, signal, watched } = await watching();
+      expect(watched()).toBe(false);
+      await client.listTools();
+      expect(watched()).toBe(true);
+      expect(await signal()).toBe(0);
+
+      servers.docs = [tool('read', 'Read a file.')];
+      expect(await signal()).toBe(1);
+      // Announced once; whether to list again is the client's business.
+      expect(await signal()).toBe(0);
+      servers.extra = [tool('new', 'New.')];
+      expect(await signal()).toBe(1);
+      delete servers.extra;
+      expect(await signal()).toBe(1);
+      // The shape of results is not part of the listing.
+      servers.docs = [tool('read', 'Read a file.', { outputSchema: { type: 'object' } })];
+      expect(await signal()).toBe(0);
+    });
+
+    it('does not take the tools of a server out of reach for gone', async () => {
+      const { client, down, servers, signal } = await watching();
+      await client.listTools();
+      down.add('web');
+      expect(await signal()).toBe(0);
+      down.delete('web');
+      expect(await signal()).toBe(0);
+
+      // Missing from what the client was shown: news once it is back.
+      down.add('web');
+      await client.listTools();
+      expect(await signal()).toBe(0);
+      down.delete('web');
+      expect(await signal()).toBe(1);
+      delete servers.web;
+      expect(await signal()).toBe(1);
+    });
+
+    it('goes by what this client lists: its exposure, pinned tools and display settings', async () => {
+      const { client, servers, setConfig, signal } = await watching({
+        config: { toolExposure: 'lazy', pinnedTools: ['docs__*'] },
+      });
+      await client.listTools();
+      servers.web = [tool('open', 'Open a page.')];
+      expect(await signal()).toBe(0);
+      servers.docs = [tool('read', 'Read a file.')];
+      expect(await signal()).toBe(1);
+      setConfig({ pinnedTools: undefined });
+      expect(await signal()).toBe(1);
+      setConfig({ toolExposure: 'full' });
+      expect(await signal()).toBe(1);
+    });
+
+    it('does not start watching for a client that left while its first listing was made', async () => {
+      const { client, session, backends, watched } = await watching();
+      const { withClient } = backends;
+      backends.withClient = async (server, operation) => {
+        await session.close();
+        return withClient(server, operation);
+      };
+      await expect(client.listTools()).rejects.toThrow();
+      await session.answered(1000);
+      expect(watched()).toBe(false);
+    });
+
+    it('survives a client that has gone', async () => {
+      const { client, session, servers, signal, logger } = await watching();
+      await client.listTools();
+      jest.spyOn(session.server, 'sendToolListChanged').mockRejectedValueOnce(new Error('Not connected'));
+      servers.docs = [];
+      expect(await signal()).toBe(0);
+      expect(logger.debug).toHaveBeenCalledWith(expect.anything(), 'Could not announce changed tools');
+    });
+  });
 
   describe('native search limits', () => {
     const searchServers = {
@@ -159,6 +285,17 @@ describe('ProxySession', () => {
       expect(await search(second.call)).toMatchObject({ shown: 18, total: 20 });
       first.setConfig({ search: undefined });
       expect(await search(first.call)).toMatchObject({ shown: 15, total: 20 });
+    });
+
+    it('names servers it could not search', async () => {
+      const { call, backends } = await start({ servers: { ...searchServers, github: [] } });
+      const { withClient } = backends;
+      backends.withClient = (server, operation) =>
+        server === 'github'
+          ? Promise.reject(new Error('connect ECONNREFUSED'))
+          : withClient(server, operation);
+      const found = JSON.parse(textOf(await call(`${P}search_tools`, { query: 'match' })));
+      expect(found.unavailable).toEqual([{ server: 'github', error: 'connect ECONNREFUSED' }]);
     });
 
     it('keeps the default of 15 when the client has no configuration', async () => {
@@ -583,7 +720,7 @@ describe('ProxySession', () => {
       expect(textOf(await call(`${P}get_uncompressed_tools`))).toContain('"description": ""');
     });
 
-    it('joins only the text parts of a result', async () => {
+    it('keeps every part of a result a script step can report', async () => {
       const { call } = await start({
         respond: () => ({
           content: [
@@ -596,7 +733,121 @@ describe('ProxySession', () => {
       const result = JSON.parse(
         textOf(await call(`${P}run_script`, { steps: [{ id: 'a', server: 'web', tool: 'fetch' }] }))
       );
-      expect(result.steps[0].output).toBe('hello');
+      expect(result.steps[0].output).toMatch(/^\[image: image\/png, 3 bytes, saved to .*\.png\]\nhello$/);
+    });
+
+    it('stores a large embedded file and keeps the parts that are not text', async () => {
+      const body = 'x'.repeat(200);
+      const image = { type: 'image' as const, data: 'AAAA', mimeType: 'image/png' };
+      const { call, payloads } = await start({
+        config: { cli: { payloadThreshold: 100 } },
+        respond: () => ({
+          content: [
+            { type: 'text', text: 'downloaded' },
+            { type: 'resource', resource: { uri: 'repo://a.txt', text: body } },
+            image,
+          ],
+          isError: true,
+        }),
+      });
+      const result = await call('web__fetch');
+      expect(result.content).toHaveLength(2);
+      expect(result.content[1]).toEqual(image);
+      expect(result.isError).toBe(true);
+      const { payload } = result.structuredContent as { payload: { id: string } };
+      expect(payloads.read(payload.id, { all: true }).content).toBe(`downloaded\n${body}`);
+    });
+
+    it('stores large structured content and leaves small structured content alone', async () => {
+      let rows = 1;
+      const { call, payloads } = await start({
+        config: { cli: { payloadThreshold: 100 } },
+        respond: () => ({
+          content: [{ type: 'text', text: 'Found rows' }],
+          structuredContent: { rows: Array.from({ length: rows }, (_, id) => ({ id })) },
+        }),
+      });
+      expect((await call('web__fetch')).structuredContent).toEqual({ rows: [{ id: 0 }] });
+
+      rows = 50;
+      const large = await call('web__fetch');
+      expect(large.content[0]).toEqual({ type: 'text', text: 'Found rows' });
+      expect(large.content).toHaveLength(2);
+      const { payload } = large.structuredContent as { payload: { id: string } };
+      expect(JSON.parse(payloads.read(payload.id, { all: true }).content).rows).toHaveLength(50);
+    });
+
+    it.each([
+      ['small', 1],
+      ['large', 50],
+    ])('keeps %s structured data beside a text that is stored', async (_label, rows) => {
+      const structuredContent = { rows: Array.from({ length: rows }, (_, id) => ({ id })) };
+      const { call, payloads } = await start({
+        config: { cli: { payloadThreshold: 100 } },
+        respond: () => ({ content: [{ type: 'text', text: 'word '.repeat(100) }], structuredContent }),
+      });
+      const result = await call('web__fetch');
+      const { payload, structured } = result.structuredContent as {
+        payload: { id: string };
+        structured: { payload?: { id: string } };
+      };
+      expect(payloads.read(payload.id, { all: true }).content).toBe('word '.repeat(100));
+      const kept = structured.payload
+        ? JSON.parse(payloads.read(structured.payload.id, { all: true }).content)
+        : structured;
+      expect(kept).toEqual(structuredContent);
+      expect(result.content).toHaveLength(2);
+      expect(textOf(result)).toContain(structured.payload?.id ?? JSON.stringify(structuredContent));
+    });
+
+    it('does not repeat a stored text that the structured content only wraps', async () => {
+      const body = 'line\n'.repeat(100);
+      const items = Array.from({ length: 40 }, (_, id) => `item ${id}`);
+      let answer: CallToolResult = {
+        content: [{ type: 'text', text: body }],
+        structuredContent: { content: body },
+      };
+      const { call, payloads } = await start({
+        config: { cli: { payloadThreshold: 100 } },
+        respond: () => answer,
+      });
+      const stored = async () => {
+        const { payload } = (await call('web__fetch')).structuredContent as { payload: { id: string } };
+        return payloads.read(payload.id, { all: true }).content;
+      };
+      expect((await call('web__fetch')).content).toHaveLength(1);
+      expect(await stored()).toBe(body);
+      answer = {
+        content: items.map((text) => ({ type: 'text', text })),
+        structuredContent: { result: items },
+      };
+      const listed = await call('web__fetch');
+      expect(listed.content).toHaveLength(1);
+      expect(listed.structuredContent).not.toHaveProperty('structured');
+      // Kept as the JSON it is, so that shape_output can work on it...
+      expect(JSON.parse(await stored())).toEqual({ result: items });
+      // ...unless that would lose a file.
+      answer.content.push({ type: 'resource', resource: { uri: 'repo://a', text: 'the file' } });
+      expect(await stored()).toMatch(/^item 0\nitem 1\n[^]*the file$/);
+      // ...or anything else the tool printed.
+      const printed = JSON.stringify(items.map((id) => ({ id, body: 'more' })));
+      answer = { content: [{ type: 'text', text: printed }], structuredContent: { result: items.map((id) => ({ id })) } };
+      expect(await stored()).toBe(printed);
+    });
+
+    it('shapes the structured data behind a summary', async () => {
+      const { call } = await start({
+        respond: () => ({
+          content: [{ type: 'text', text: 'Found 1 issue' }],
+          structuredContent: { issues: [{ id: 7, body: 'long' }] },
+        }),
+      });
+      const shaped = JSON.parse(
+        textOf(await call(`${P}call_tool`, { server: 'web', tool: 'fetch', want: { issues: [{ id: 'integer' }] } }))
+      );
+      expect(shaped.data).toEqual({ issues: [{ id: 7 }] });
+      expect(shaped.meta.method).toBe('projection');
+      expect(shaped.text).toBe('Found 1 issue');
     });
 
     it('logs a failure to persist sampled compressions', async () => {
@@ -626,7 +877,7 @@ describe('ProxySession', () => {
         {
           config: () => null,
           backends,
-          catalog: new ToolCatalog(backends, logger, 0),
+          catalog: new ToolCatalog(backends, logger, { ttlMs: 0 }),
           cwd: tmpdir(),
         },
         {
@@ -695,5 +946,22 @@ describe('lastGoodConfig', () => {
     }, logger);
     expect(config()).toBeNull();
     expect(logger.warn).toHaveBeenCalledWith({ error: 'nope' }, expect.any(String));
+  });
+
+  it('tells its owner why the files cannot be used, and when they can again', () => {
+    const results: Array<ConfigResult | Error> = [new Error('Invalid JSON'), null];
+    const onError = jest.fn();
+    const config = lastGoodConfig(
+      () => {
+        const next = results.shift() as ConfigResult | Error;
+        if (next instanceof Error) throw next;
+        return next;
+      },
+      makeLogger(),
+      onError
+    );
+    config();
+    config();
+    expect(onError.mock.calls).toEqual([['Invalid JSON'], [undefined]]);
   });
 });

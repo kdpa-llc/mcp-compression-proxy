@@ -1,6 +1,7 @@
 import { readFileSync, existsSync, statSync, realpathSync } from 'fs';
 import { join, resolve } from 'path';
 import { configHomeDirectory } from './home-directory.js';
+import { describeJsonError } from './json-error.js';
 import type { MCPServerConfig } from '../types/index.js';
 import {
   serverConfigSchema,
@@ -15,7 +16,8 @@ import {
 } from './schema.js';
 import Ajv from 'ajv';
 
-const ajv = new Ajv({ allErrors: true });
+// verbose: errors carry the value they are about; see describeInvalid.
+const ajv = new Ajv({ allErrors: true, verbose: true });
 const validate = ajv.compile(serverConfigSchema);
 
 /**
@@ -95,19 +97,35 @@ function expandEnvVarsInObject<T>(obj: T, unresolved: Set<string>, env: NodeJS.P
 /** Fields that only configure a process we spawn ourselves. */
 const STDIO_ONLY_FIELDS = ['args', 'env', 'inheritEnv', 'cwd'] as const;
 
+type Log = (line: string) => void;
+
+/**
+ * What an invalid value looks like, without its secrets: these messages reach
+ * the terminal, the daemon log and agents, and a server entry may hold tokens.
+ * An object is described by its keys, which is also what shows a misspelling.
+ */
+function describeInvalid(path: string, data: unknown): string {
+  if (Array.isArray(data)) return `a list of ${data.length}`;
+  if (typeof data === 'object' && data !== null) {
+    const { name } = data as { name?: unknown };
+    const keys = Object.keys(data).join(', ') || 'no fields';
+    return typeof name === 'string' ? `"${name}" with ${keys}` : `an object with ${keys}`;
+  }
+  return /\/(env|headers|args|url|apiKey)(\/|$)/.test(path) ? `a ${typeof data}` : JSON.stringify(data);
+}
+
 /**
  * Validates JSON config against schema
  */
-function validateConfig(config: unknown): ServerConfigJSON {
+function validateConfig(config: unknown, log: Log): ServerConfigJSON {
   if (!validate(config)) {
     const errors = validate.errors
-      ?.map((err) => {
-        const path = err.instancePath || 'root';
-        const data = err.data ? JSON.stringify(err.data, null, 2) : 'undefined';
-        return `  - ${path}: ${err.message}\n    Data: ${data}`;
-      })
+      ?.map(
+        (err) =>
+          `  - ${err.instancePath || 'root'}: ${err.message}\n    Found: ${describeInvalid(err.instancePath, err.data)}`
+      )
       .join('\n');
-    console.error(`[Config] Validation failed:\n${errors}`);
+    log(`[Config] Validation failed:\n${errors}`);
     throw new Error(`Invalid server configuration:\n${errors}`);
   }
 
@@ -126,7 +144,7 @@ function validateConfig(config: unknown): ServerConfigJSON {
       // A warning, not a throw. These are usually keys carried over from
       // another MCP client's config format, and failing here would take every
       // server down over a field this proxy simply does not read.
-      console.error(
+      log(
         `[Config] WARNING: server "${server.name}" has unrecognized field(s): ${unknown.join(', ')}. ` +
           `They are ignored. Check the spelling if you expected them to take effect.`
       );
@@ -146,7 +164,7 @@ function validateConfig(config: unknown): ServerConfigJSON {
           `Invalid server configuration: "${server.name}" sets ${offending.join(', ')} ` +
           `alongside "url". Those fields configure a locally spawned process and have no ` +
           `effect on a remote server; use "headers" to send credentials instead.`;
-        console.error(`[Config] Validation failed:\n  - ${message}`);
+        log(`[Config] Validation failed:\n  - ${message}`);
         throw new Error(message);
       }
       continue;
@@ -159,7 +177,7 @@ function validateConfig(config: unknown): ServerConfigJSON {
       const message =
         `Invalid server configuration: "${server.name}" sets headers alongside "command". ` +
         `Headers are only sent to a remote server; use "env" to pass values to a spawned one.`;
-      console.error(`[Config] Validation failed:\n  - ${message}`);
+      log(`[Config] Validation failed:\n  - ${message}`);
       throw new Error(message);
     }
   }
@@ -170,22 +188,23 @@ function validateConfig(config: unknown): ServerConfigJSON {
 /**
  * Load and parse JSON config from a file
  */
-function loadJSONConfig(filePath: string, env: NodeJS.ProcessEnv): ServerConfigJSON | null {
+function loadJSONConfig(filePath: string, env: NodeJS.ProcessEnv, log: Log): ServerConfigJSON | null {
   if (!existsSync(filePath)) {
     return null;
   }
 
+  let content = '';
   try {
-    const content = readFileSync(filePath, 'utf-8');
+    content = readFileSync(filePath, 'utf-8');
     const parsed = JSON.parse(content);
-    const validated = validateConfig(parsed);
+    const validated = validateConfig(parsed, log);
 
     // Expand environment variables
     const unresolved = new Set<string>();
     const expanded = expandEnvVarsInObject(validated, unresolved, env);
 
     if (unresolved.size > 0) {
-      console.error(
+      log(
         `[Config] WARNING: ${filePath} references environment variable(s) that are not set: ` +
           `${[...unresolved].join(', ')}. They were replaced with an empty string, which usually ` +
           `surfaces later as an authentication failure in the downstream server. Export them before ` +
@@ -196,9 +215,8 @@ function loadJSONConfig(filePath: string, env: NodeJS.ProcessEnv): ServerConfigJ
     return expanded;
   } catch (error) {
     if (error instanceof SyntaxError) {
-      // Keep the parser's own error as `cause`: it carries the offset of the
-      // offending token, which is what actually locates the typo.
-      throw new Error(`Invalid JSON in ${filePath}: ${error.message}`, { cause: error });
+      // eslint-disable-next-line preserve-caught-error -- its message may quote a token
+      throw new Error(`Invalid JSON in ${filePath}: ${describeJsonError(error, content)}`);
     }
     throw error;
   }
@@ -218,6 +236,8 @@ export interface ConfigContext {
   env?: NodeJS.ProcessEnv;
   /** Explicit user-level servers.json path (overrides MCP_PROXY_CONFIG and default). */
   configPath?: string;
+  /** Receives what loading has to report; stderr by default. */
+  log?: (line: string) => void;
 }
 
 function resolveUserConfigPath(context: ConfigContext): string {
@@ -281,11 +301,18 @@ export function matchesIgnorePattern(toolName: string, patterns: string[]): bool
   });
 }
 
+/** A server as a client's config gives it: what to run, and how this client treats it. */
+export interface ConfiguredServer extends MCPServerConfig {
+  /** Seconds a tool call may go without a result or progress. 0 disables. */
+  callTimeout?: number;
+}
+
 export type ConfigResult = {
-  servers: MCPServerConfig[];
+  servers: ConfiguredServer[];
   excludePatterns: string[];
   noCompressPatterns: string[];
   defaultTimeout?: number;
+  callTimeout?: number;
   softMaxConnectionAgeSeconds?: number;
   hardMaxConnectionAgeSeconds?: number;
   authErrorPatterns?: string[];
@@ -316,10 +343,12 @@ export type ConfigResult = {
 export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
   const paths = getConfigPaths(context);
   const env = context.env ?? process.env;
-  let aggregatedServers: MCPServerConfig[] = [];
+  const log: Log = context.log ?? ((line) => console.error(line));
+  let aggregatedServers: ConfiguredServer[] = [];
   let aggregatedExcludePatterns: string[] = [];
   let aggregatedNoCompressPatterns: string[] = [];
   let defaultTimeout: number | undefined;
+  let callTimeout: number | undefined;
   let softMaxConnectionAgeSeconds: number | undefined;
   let hardMaxConnectionAgeSeconds: number | undefined;
   let authErrorPatterns: string[] | undefined;
@@ -337,11 +366,11 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
   let hasAnyConfig = false;
 
   // Step 1: Load user-level config
-  const userConfig = loadJSONConfig(paths.user, env);
+  const userConfig = loadJSONConfig(paths.user, env, log);
   if (userConfig) {
     hasAnyConfig = true;
-    console.error(`[Config] Loaded user-level configuration from: ${paths.user}`);
-    console.error(`[Config] User config contains ${userConfig.mcpServers.length} servers`);
+    log(`[Config] Loaded user-level configuration from: ${paths.user}`);
+    log(`[Config] User config contains ${userConfig.mcpServers.length} servers`);
 
     aggregatedServers = [...userConfig.mcpServers];
     if (userConfig.excludeTools) {
@@ -353,6 +382,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     if (userConfig.defaultTimeout) {
       defaultTimeout = userConfig.defaultTimeout;
     }
+    callTimeout = userConfig.callTimeout;
     const userSoftMaxAge =
       userConfig.softMaxConnectionAgeSeconds ??
       userConfig.maxConnectionAgeSeconds;
@@ -385,17 +415,17 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     model = userConfig.model ? { ...userConfig.model } : model;
     compressor = userConfig.compressor ? { ...userConfig.compressor } : compressor;
   } else {
-    console.error(`[Config] No user-level config found at: ${paths.user}`);
+    log(`[Config] No user-level config found at: ${paths.user}`);
   }
 
   // Step 2: Load project-level config and append (unless it points to the same file as user config)
   const projectConfig = isSameConfigFile(paths.user, paths.project)
     ? null
-    : loadJSONConfig(paths.project, env);
+    : loadJSONConfig(paths.project, env, log);
   if (projectConfig) {
     hasAnyConfig = true;
-    console.error(`[Config] Loaded project-level configuration from: ${paths.project}`);
-    console.error(`[Config] Project config contains ${projectConfig.mcpServers.length} servers`);
+    log(`[Config] Loaded project-level configuration from: ${paths.project}`);
+    log(`[Config] Project config contains ${projectConfig.mcpServers.length} servers`);
 
     // Append project servers
     aggregatedServers = [...aggregatedServers, ...projectConfig.mcpServers];
@@ -414,6 +444,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     if (projectConfig.defaultTimeout) {
       defaultTimeout = projectConfig.defaultTimeout;
     }
+    callTimeout = projectConfig.callTimeout ?? callTimeout;
 
     const projectSoftMaxAge =
       projectConfig.softMaxConnectionAgeSeconds ??
@@ -461,7 +492,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
           : { ...projectConfig.compressor };
     }
   } else {
-    console.error(`[Config] No project-level config found at: ${paths.project}`);
+    log(`[Config] No project-level config found at: ${paths.project}`);
   }
 
   if (!hasAnyConfig) {
@@ -471,43 +502,43 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
   // Log disabled servers
   const disabled = aggregatedServers.filter(s => s.enabled === false);
   if (disabled.length > 0) {
-    console.error(`[Config] Found ${disabled.length} disabled server(s): ${disabled.map(s => s.name).join(', ')}`);
+    log(`[Config] Found ${disabled.length} disabled server(s): ${disabled.map(s => s.name).join(', ')}`);
   }
 
   // Log exclude patterns
   if (aggregatedExcludePatterns.length > 0) {
-    console.error(`[Config] Tool exclude patterns: ${aggregatedExcludePatterns.join(', ')}`);
+    log(`[Config] Tool exclude patterns: ${aggregatedExcludePatterns.join(', ')}`);
   }
 
   // Log noCompress patterns
   if (aggregatedNoCompressPatterns.length > 0) {
-    console.error(`[Config] Tool noCompress patterns: ${aggregatedNoCompressPatterns.join(', ')}`);
+    log(`[Config] Tool noCompress patterns: ${aggregatedNoCompressPatterns.join(', ')}`);
   }
 
   // Log default timeout
   if (defaultTimeout) {
-    console.error(`[Config] Default timeout: ${defaultTimeout} seconds`);
+    log(`[Config] Default timeout: ${defaultTimeout} seconds`);
   }
 
   if (softMaxConnectionAgeSeconds !== undefined) {
-    console.error(`[Config] Soft max connection age: ${softMaxConnectionAgeSeconds} seconds`);
+    log(`[Config] Soft max connection age: ${softMaxConnectionAgeSeconds} seconds`);
   }
 
   if (hardMaxConnectionAgeSeconds !== undefined) {
-    console.error(`[Config] Hard max connection age: ${hardMaxConnectionAgeSeconds} seconds`);
+    log(`[Config] Hard max connection age: ${hardMaxConnectionAgeSeconds} seconds`);
   }
 
   if (authErrorPatterns && authErrorPatterns.length > 0) {
-    console.error(`[Config] Authentication error patterns configured: ${authErrorPatterns.length}`);
+    log(`[Config] Authentication error patterns configured: ${authErrorPatterns.length}`);
   }
 
   if (authRetryTools && authRetryTools.length > 0) {
-    console.error(`[Config] Authentication retry-safe tools configured: ${authRetryTools.length}`);
+    log(`[Config] Authentication retry-safe tools configured: ${authRetryTools.length}`);
   }
 
   // Log environment inheritance policy when it deviates from the default
   if (inheritEnv !== undefined && inheritEnv !== true) {
-    console.error(
+    log(
       `[Config] Environment inheritance: ${
         inheritEnv === false ? 'safe defaults only' : `allowlist (${inheritEnv.join(', ')})`
       }`
@@ -516,28 +547,29 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
 
   // Log fallback behavior when it deviates from the default
   if (compressionFallbackBehavior !== 'original') {
-    console.error(`[Config] Compression fallback behavior: ${compressionFallbackBehavior}`);
+    log(`[Config] Compression fallback behavior: ${compressionFallbackBehavior}`);
   }
 
   if (toolExposure === 'lazy') {
-    console.error(`[Config] Tool exposure: lazy (${pinnedTools.length} pinned pattern(s))`);
+    log(`[Config] Tool exposure: lazy (${pinnedTools.length} pinned pattern(s))`);
   }
 
   if (model) {
-    console.error(`[Config] Local model: ${model.provider}`);
+    log(`[Config] Local model: ${model.provider}`);
   }
 
   if (compressor) {
-    console.error(`[Config] Compressor endpoint: ${compressor.url} (${compressor.model})`);
+    log(`[Config] Compressor endpoint: ${compressor.url} (${compressor.model})`);
   }
 
-  console.error(`[Config] Total servers after aggregation: ${aggregatedServers.length}`);
+  log(`[Config] Total servers after aggregation: ${aggregatedServers.length}`);
 
   return {
     servers: aggregatedServers,
     excludePatterns: aggregatedExcludePatterns,
     noCompressPatterns: aggregatedNoCompressPatterns,
     defaultTimeout,
+    callTimeout,
     softMaxConnectionAgeSeconds,
     hardMaxConnectionAgeSeconds,
     authErrorPatterns,

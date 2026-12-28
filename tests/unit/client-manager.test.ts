@@ -767,6 +767,7 @@ describe('MCPClientManager', () => {
       expect(statuses[0].name).toBe('broken');
       expect(statuses[0].connected).toBe(false);
       expect(statuses[0].lastError).toContain('Invalid URL');
+      (StreamableHTTPClientTransport as unknown as jest.Mock).mockReset();
     });
   });
 
@@ -804,6 +805,132 @@ describe('MCPClientManager', () => {
         }),
         'Failed to connect to MCP server'
       );
+    });
+
+    it('should give the SDK the same limit, which is 60 seconds otherwise', async () => {
+      const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+      (Client as unknown as jest.Mock).mockImplementation(() => mockClient);
+      await clientManager.initializeServers([{ name: 'slow', command: 'cmd', timeout: 120 }]);
+      expect(mockClient.connect).toHaveBeenCalledWith(expect.anything(), { timeout: 120_000 });
+    });
+
+    it('should not exit while a server that timed out is still being stopped', async () => {
+      const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+      const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+      (Client as unknown as jest.Mock).mockImplementation(() => ({
+        ...mockClient,
+        connect: jest.fn(() => delayedConnect(5000)),
+      }));
+      // As the SDK's: only the first close waits for the process to end.
+      let stopped: (() => void) | undefined;
+      const close = jest.fn(() =>
+        stopped ? Promise.resolve() : new Promise<void>((resolve) => { stopped = resolve; })
+      );
+      (StdioClientTransport as unknown as jest.Mock).mockImplementation(() => ({ close }));
+
+      await clientManager.install([{ name: 'hung', command: 'cmd', timeout: 0.01 }]);
+      while (!stopped) await new Promise((resolve) => setTimeout(resolve, 5));
+      let down = false;
+      const disconnected = clientManager.disconnectAll().then(() => { down = true; });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(down).toBe(false);
+      stopped();
+      await disconnected;
+      expect(close).toHaveBeenCalledTimes(1);
+      (StdioClientTransport as unknown as jest.Mock).mockReset();
+    });
+
+    it('should stop backends at once when there is no time to wait for them', async () => {
+      const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+      const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+      let last: { close: () => Promise<void> } | undefined;
+      (Client as unknown as jest.Mock).mockImplementation(() => {
+        const client = { ...mockClient, close: () => last?.close() };
+        return client;
+      });
+      const ends = new Map<number, () => void>();
+      const pids = [101, 102];
+      const transports: Array<{ close: () => Promise<void> }> = [];
+      (StdioClientTransport as unknown as jest.Mock).mockImplementation(() => {
+        const pid = pids[transports.length];
+        const transport = {
+          pid,
+          close: () => new Promise<void>((resolve) => ends.set(pid, resolve)),
+        };
+        transports.push(transport);
+        last = transport;
+        return transport;
+      });
+      const signals: Array<[number, unknown]> = [];
+      const kill = jest.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+        signals.push([pid, signal]);
+        if (pid === 102) throw new Error('ESRCH');
+        return true;
+      });
+      try {
+        await clientManager.initializeServers([{ name: 'one', command: 'cmd' }]);
+        jest.useFakeTimers();
+        const removed = clientManager.install([]);
+        await jest.advanceTimersByTimeAsync(1500);
+        expect(signals).toEqual([]);
+        clientManager.hurry();
+        expect(signals).toEqual([[101, 'SIGTERM']]);
+        await jest.advanceTimersByTimeAsync(1000);
+        expect(signals).toEqual([[101, 'SIGTERM'], [101, 'SIGKILL']]);
+        ends.get(101)?.();
+        await removed;
+
+        // From here on without waiting first; this one stops when told to.
+        await clientManager.install([{ name: 'two', command: 'cmd' }]);
+        await clientManager.connected();
+        const disconnected = clientManager.disconnectAll();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(signals.slice(2)).toEqual([[102, 'SIGTERM']]);
+        ends.get(102)?.();
+        await disconnected;
+        await jest.advanceTimersByTimeAsync(2000);
+        expect(signals).toHaveLength(3);
+      } finally {
+        kill.mockRestore();
+        (StdioClientTransport as unknown as jest.Mock).mockReset();
+      }
+    });
+
+    it('should not repeat the credentials of a server that cannot be reached', async () => {
+      const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+      const client = {
+        ...mockClient,
+        onerror: undefined as ((error: Error) => void) | undefined,
+        connect: jest.fn<() => Promise<void>>().mockRejectedValueOnce(new Error('No https://me:hunter2@host/ for Bearer tok-123')),
+      };
+      (Client as unknown as jest.Mock).mockImplementation(() => client);
+      const server = {
+        name: 'remote',
+        url: 'https://me:hunter2@host/',
+        headers: { Authorization: 'Bearer tok-123' },
+      };
+      await clientManager.initializeServers([server]);
+      const [status] = clientManager.getServerStatuses();
+      expect(status.lastError).toBe('No https://me:[hidden]@host/ for [hidden]');
+
+      client.connect.mockResolvedValue(undefined);
+      await clientManager.withClient('remote', async () => undefined);
+      client.onerror?.(new Error('refused tok-123'));
+      expect(clientManager.getServerStatuses()[0].lastError).toBe('refused [hidden]');
+
+      // Nor once it is connected, and as an error of the same class.
+      const failed = clientManager.withClient('remote', async () => {
+        throw new RangeError('404 for /?key=tok-123');
+      });
+      await expect(failed).rejects.toThrow(new RangeError('404 for /?key=[hidden]'));
+      await expect(failed).rejects.toBeInstanceOf(RangeError);
+      expect(clientManager.getServerStatuses()[0].lastError).toBe('404 for /?key=[hidden]');
+      const logged = (['info', 'warn', 'error', 'debug'] as const)
+        .flatMap((level) => (mockLogger[level] as jest.Mock).mock.calls)
+        .map(([fields]) => (fields as { error?: Error }).error?.message ?? '')
+        .join('\n');
+      expect(logged).toContain('[hidden]');
+      expect(logged).not.toMatch(/hunter2|tok-123/);
     });
 
     it('should successfully connect when server responds within timeout', async () => {
@@ -1449,6 +1576,67 @@ describe('MCPClientManager', () => {
       );
       expect(clientManager.getClient('a')).toBeDefined();
       expect(clientManager.getClient('b')).toBeUndefined();
+    });
+
+    it('should be in place while an added server is still connecting, and drop it if removed', async () => {
+      const constructor = await clientConstructor();
+      const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+      let fail!: (error: Error) => void;
+      constructor.mockImplementation(() => ({
+        ...freshClient(),
+        connect: jest.fn(
+          () =>
+            new Promise<void>((_resolve, reject) => {
+              fail = reject;
+            })
+        ),
+      }));
+      const close = jest.fn(async () => fail(new Error('Connection closed')));
+      (StdioClientTransport as unknown as jest.Mock).mockImplementation(() => ({ close }));
+
+      await clientManager.install([serverA]);
+      expect(clientManager.getServerStatuses()).toMatchObject([{ name: 'a', state: 'starting' }]);
+      await clientManager.install([]);
+      expect(close).toHaveBeenCalled();
+      await clientManager.connected();
+      expect(clientManager.getServerStatuses()).toEqual([]);
+      expect(mockLogger.error).not.toHaveBeenCalled();
+
+      // The same on the way out, even if the server resists.
+      close.mockImplementationOnce(async () => {
+        fail(new Error('Connection closed'));
+        throw new Error('kill failed');
+      });
+      await clientManager.install([serverA]);
+      await clientManager.disconnectAll();
+      expect(mockLogger.debug).toHaveBeenCalledWith(
+        expect.objectContaining({ server: 'a' }),
+        'Error abandoning a connection'
+      );
+      (StdioClientTransport as unknown as jest.Mock).mockReset();
+    });
+
+    it("should tell listeners when a server's tools may have changed", async () => {
+      const constructor = await clientConstructor();
+      const client = freshClient();
+      constructor.mockImplementation(() => client);
+      const changed: string[] = [];
+      const stop = clientManager.onToolsChanged((name) => changed.push(name));
+
+      await clientManager.initializeServers([serverA]);
+      expect(changed).toEqual(['a']);
+      const connected = clientManager.getToolsRevision('a');
+
+      await client.fallbackNotificationHandler?.({ method: 'notifications/resources/list_changed' });
+      expect(clientManager.getToolsRevision('a')).toBe(connected);
+      await client.fallbackNotificationHandler?.({ method: 'notifications/tools/list_changed' });
+      expect(clientManager.getToolsRevision('a')).not.toBe(connected);
+      expect(changed).toEqual(['a', 'a']);
+
+      stop();
+      await client.fallbackNotificationHandler?.({ method: 'notifications/tools/list_changed' });
+      expect(changed).toHaveLength(2);
+      expect(clientManager.getToolsRevision('nope')).toBeUndefined();
     });
 
     it('should drop a removed server even when its close fails', async () => {

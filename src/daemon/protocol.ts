@@ -1,4 +1,5 @@
 import type { Duplex } from 'stream';
+import { LineSplitter } from '../utils/line-splitter.js';
 
 /**
  * Attaching an MCP session to the daemon.
@@ -64,7 +65,7 @@ export function readLine(
 ): Promise<{ line: string; rest: Buffer }> {
   const maxBytes = options.maxBytes ?? 4 * 1024 * 1024;
   return new Promise((resolve, reject) => {
-    let buffered = Buffer.alloc(0);
+    const splitter = new LineSplitter();
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const finish = (error?: Error, result?: { line: string; rest: Buffer }) => {
@@ -77,14 +78,10 @@ export function readLine(
       else resolve(result as { line: string; rest: Buffer });
     };
     const onData = (chunk: Buffer | string) => {
-      buffered = Buffer.concat([buffered, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
-      const newline = buffered.indexOf(0x0a);
-      if (newline !== -1) {
-        finish(undefined, {
-          line: buffered.subarray(0, newline).toString('utf-8'),
-          rest: buffered.subarray(newline + 1),
-        });
-      } else if (buffered.length > maxBytes) {
+      const found = splitter.take(chunk);
+      if (found) {
+        finish(undefined, found);
+      } else if (splitter.buffered > maxBytes) {
         finish(new Error(`First line exceeds ${maxBytes} bytes`));
       }
     };

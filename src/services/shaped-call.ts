@@ -1,6 +1,7 @@
-import type { PayloadReference, PayloadStore } from '../cli/payload-interceptor.js';
+import type { CapturedPayload, PayloadReference, PayloadStore } from '../cli/payload-interceptor.js';
 import type { ModelBackend } from '../models/types.js';
-import { shapeOutput, validateShapeSpec, type ShapeMeta, type ShapeSpec } from './output-shaper.js';
+import type { TextResult } from './result-content.js';
+import { fit, shapeOutput, validateShapeSpec, type ShapeMeta, type ShapeSpec } from './output-shaper.js';
 
 /** A payload as reported to the agent: enough to read or search it. */
 export interface PayloadHandle {
@@ -83,6 +84,59 @@ export interface CompletedShapedOutput extends ShapedOutput {
   warning?: string;
   /** Lossless fallback when the original could not be retained as a payload. */
   originalOutput?: string;
+  /** What came beside the data that was shaped, or where to read it. */
+  text?: string;
+  textPayload?: PayloadHandle;
+}
+
+/** What came beside the data is repeated in a shaped answer up to this length. */
+const MAX_BESIDE_CHARS = 500;
+
+/**
+ * Shape what a finished call returned: the data in it, or else all its text.
+ * Where it comes in two forms, that is the one with more of what is asked for.
+ * The source is then that data, so it can be shaped again; what came beside
+ * it may be a warning or a file the data lacks, so it is handed on too.
+ */
+export async function shapeCallResult(
+  { output, data: found, alternative }: TextResult,
+  spec: ShapeSpec,
+  payloadStore: PayloadStore,
+  shape: (source: string) => Promise<ShapedOutput>
+): Promise<CompletedShapedOutput> {
+  const data = alternative && fit(alternative.value, spec) > fit(found?.value, spec) ? alternative : found;
+  const source = data?.json ?? output;
+  const shaped = await shapeCompletedCall(source, payloadStore, () => shape(source));
+  const text = data?.beside;
+  if (!text) return shaped;
+  if (text.length > MAX_BESIDE_CHARS) {
+    try {
+      return { ...shaped, textPayload: handle(payloadStore.capture(text, 0).reference) };
+    } catch {
+      // Not stored: better long than lost.
+    }
+  }
+  return { ...shaped, text };
+}
+
+/**
+ * What a finished call returned, stored where it is over the threshold. Data
+ * is stored apart from what came beside it, so that it can still be shaped.
+ */
+export function captureCallResult(
+  { output, data }: TextResult,
+  payloadStore: PayloadStore,
+  threshold: number
+): CapturedPayload {
+  if (!data || output.length <= threshold) return payloadStore.capture(output, threshold);
+  const beside = payloadStore.capture(data.beside, threshold);
+  // Whatever the first part leaves of the threshold: both end up in one answer.
+  const left = Math.max(0, threshold - beside.output.length);
+  const value = payloadStore.capture(data.json, left);
+  return {
+    output: [beside.output, value.output].filter((part) => part !== '').join('\n'),
+    reference: value.reference ?? beside.reference,
+  };
 }
 
 /**

@@ -1,7 +1,8 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'fs';
 import { dirname, join, relative } from 'path';
-import { sendRequest, isDaemonRunning } from './ipc-client.js';
+import { NO_TIMEOUT, sendRequest, isDaemonRunning } from './ipc-client.js';
 import { loadJSONServers } from '../config/loader.js';
+import type { UnavailableServer } from '../mcp/tool-catalog.js';
 import type { ServerStatus, ToolEntry, ToolInfoResult } from '../types/index.js';
 import type { SearchQuality } from '../search/usage-log.js';
 
@@ -56,6 +57,41 @@ export function takeLimit(args: string[]): { rest: string[]; limit?: number } {
 }
 
 /**
+ * `--timeout N` in seconds, 0 for no limit. A value that is not a number is
+ * an error: ignoring it would run the call with a limit nobody asked for.
+ */
+export function takeTimeout(args: string[]): { rest: string[]; timeout?: number } {
+  const { rest, value } = takeOption(args, 'timeout');
+  if (value === undefined && rest.length === args.length) return { rest };
+  const timeout = Number(value);
+  if (!value?.trim() || !Number.isFinite(timeout) || timeout < 0) {
+    console.error('Error: --timeout must be a number of seconds, 0 for no limit');
+    process.exit(1);
+  }
+  return { rest, timeout };
+}
+
+/**
+ * Say on stderr which servers' tools are missing from a listing: on stdout it
+ * would end up in whatever parses the list.
+ */
+function warnUnavailable(unavailable: UnavailableServer[] | undefined): void {
+  for (const { server, error } of unavailable ?? []) {
+    console.error(`Warning: ${server} is unavailable, so its tools are not listed: ${error}`);
+  }
+}
+
+/** Whether a command may start the daemon, as cli.autoStartDaemon says. */
+export function mayStartDaemon(): boolean {
+  try {
+    return loadJSONServers({ log: () => undefined })?.cli?.autoStartDaemon !== false;
+  } catch {
+    // The daemon starts regardless of a broken config and reports it better.
+    return true;
+  }
+}
+
+/**
  * mcp-cli tools — list all available tools with compressed descriptions
  */
 export async function handleTools(socketPath: string): Promise<void> {
@@ -66,7 +102,12 @@ export async function handleTools(socketPath: string): Promise<void> {
     process.exit(1);
   }
 
-  const result = response.result as { tools: ToolEntry[]; count: number };
+  const result = response.result as {
+    tools: ToolEntry[];
+    count: number;
+    unavailable?: UnavailableServer[];
+  };
+  warnUnavailable(result.unavailable);
   console.log(formatToolList(result.tools));
 
   // Summary line
@@ -102,7 +143,9 @@ export async function handleSearch(
     count: number;
     total?: number;
     signals?: string[];
+    unavailable?: UnavailableServer[];
   };
+  warnUnavailable(result.unavailable);
 
   if (result.count === 0) {
     console.log(`No tools matching "${query}".`);
@@ -218,7 +261,7 @@ export async function handleCall(
   socketPath: string,
   serverTool: string,
   jsonPayload: string,
-  shape: ShapeOptions = {}
+  options: ShapeOptions & { timeout?: number } = {}
 ): Promise<void> {
   const slashIndex = serverTool.indexOf('/');
   if (slashIndex === -1) {
@@ -228,8 +271,12 @@ export async function handleCall(
 
   const server = serverTool.slice(0, slashIndex);
   const tool = serverTool.slice(slashIndex + 1);
+  if (!server || !tool) {
+    console.error("Usage: mcp-cli call <server>/<tool> '<json_payload>'");
+    process.exit(1);
+  }
 
-  let args: Record<string, unknown> = {};
+  let args: unknown = {};
   if (jsonPayload) {
     try {
       args = JSON.parse(jsonPayload);
@@ -238,13 +285,24 @@ export async function handleCall(
       process.exit(1);
     }
   }
+  args ??= {}; // null means no arguments, as everywhere else
+  if (typeof args !== 'object' || Array.isArray(args)) {
+    console.error('Error: JSON payload must be an object');
+    process.exit(1);
+  }
 
-  const response = await sendRequest(socketPath, 'call', {
-    server,
-    tool,
-    arguments: args,
-    ...shapeParams(shape),
-  });
+  const response = await sendRequest(
+    socketPath,
+    'call',
+    {
+      server,
+      tool,
+      arguments: args as Record<string, unknown>,
+      ...shapeParams(options),
+      ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+    },
+    NO_TIMEOUT
+  );
 
   if (response.error) {
     console.error(`Error: ${response.error.message}`);
@@ -301,11 +359,14 @@ export async function handleSuggest(
     process.exit(1);
   }
 
-  const response = await sendRequest(socketPath, 'suggest', {
+  const params = {
     request,
     ...(options.run ? { run: true } : {}),
     ...(options.candidates !== undefined ? { candidates: options.candidates } : {}),
-  });
+  };
+  const response = options.run
+    ? await sendRequest(socketPath, 'suggest', params, NO_TIMEOUT)
+    : await sendRequest(socketPath, 'suggest', params);
 
   if (response.error) {
     console.error(`Error: ${response.error.message}`);
@@ -460,7 +521,11 @@ export async function handlePayloadFind(
   console.log(JSON.stringify(response.result, null, 2));
 }
 
-export async function handleScript(socketPath: string, jsonPayload: string): Promise<void> {
+export async function handleScript(
+  socketPath: string,
+  jsonPayload: string,
+  options: { timeout?: number } = {}
+): Promise<void> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonPayload);
@@ -475,7 +540,12 @@ export async function handleScript(socketPath: string, jsonPayload: string): Pro
     process.exit(1);
   }
 
-  const response = await sendRequest(socketPath, 'script', { steps });
+  const response = await sendRequest(
+    socketPath,
+    'script',
+    { steps, ...(options.timeout !== undefined ? { timeout: options.timeout } : {}) },
+    NO_TIMEOUT
+  );
   if (response.error) {
     console.error(`Error: ${response.error.message}`);
     process.exit(1);
@@ -567,14 +637,15 @@ export async function handleDoctor(socketPath: string): Promise<void> {
 
   const status = response.result as {
     pid: number;
-    servers: Array<{ name: string; connected: boolean; lastError?: string }>;
+    servers: Array<Pick<ServerStatus, 'name' | 'connected' | 'state' | 'lastError'>>;
   };
 
   for (const server of status.servers) {
     if (server.connected) {
       console.log(`  ✓ ${server.name}`);
     } else {
-      console.log(`  ✗ ${server.name}: ${server.lastError || 'not connected'}`);
+      const waiting = server.state === 'starting' ? 'still starting' : 'not connected';
+      console.log(`  ✗ ${server.name}: ${server.lastError || waiting}`);
       healthy = false;
     }
   }

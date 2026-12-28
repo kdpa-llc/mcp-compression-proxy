@@ -33,11 +33,14 @@ tests/
 ├── __mocks__/              # Mock implementations and test helpers
 │   ├── mcp-mocks.ts        # Mock MCP clients and utilities
 │   ├── single-tool-server.js  # Minimal real MCP server for subprocess tests
-│   ├── multi-tool-server.js   # N tools; paginates, carries annotations, echoes JSON
+│   ├── growing-server.js      # Gains a tool per call, and announces it
+│   ├── stubborn-server.js     # Does not stop when its input ends
+│   ├── multi-tool-server.js   # N tools; paginates, carries annotations, echoes JSON, answers late
+│   ├── fake-router.js         # A tool router for benchmarks/discovery
 │   └── fake-model-bridge.js   # Stand-in for python/needle_bridge.py
 ├── fixtures/
-│   └── search-catalog.ts   # 43 tools and 30 labelled queries for search quality
-├── unit/                   # Unit tests for individual modules (35 files)
+│   └── search-catalog.ts   # benchmarks/discovery/catalog.json, for the search tests
+├── unit/                   # Unit tests for individual modules (54 files)
 │   ├── auth-confirmer.test.ts             # Model second opinion on auth errors
 │   ├── call-script.test.ts
 │   ├── call-suggester.test.ts             # Proposals and the --run gates
@@ -53,26 +56,35 @@ tests/
 │   ├── config-loader.test.ts
 │   ├── config-schema.test.ts              # Validates servers.json.example too
 │   ├── description-rewrite.test.ts        # describe next/review/apply, parameter rewrites
+│   ├── discovery-benchmark.test.ts        # The frozen catalog, its measures, outside routers
 │   ├── env-expansion.test.ts              # ${VAR}, ${VAR:-default}, $${VAR}
 │   ├── env-inheritance.test.ts            # What backend servers inherit
 │   ├── file-exchange.test.ts
 │   ├── ignore-patterns.test.ts
 │   ├── live-coverage.test.ts              # Coverage stats and formatting
+│   ├── logger.test.ts                     # Errors that say something in the log
 │   ├── local-model.test.ts                # Needle bridge client, embedding index
 │   ├── meta-tools.test.ts                 # search/get/call/suggest/shape/audit tools
 │   ├── openai-compressor.test.ts          # Compressor endpoint
 │   ├── output-shaper.test.ts              # --want / --where
+│   ├── line-splitter.test.ts              # Lines from sockets, characters kept whole
+│   ├── live-calls.test.ts                 # Time limits, cancellation, progress over real MCP
+│   ├── result-content.test.ts             # Every kind of tool result as text
+│   ├── serve-requests.test.ts             # The daemon's side of an mcp-cli connection
 │   ├── session-manager.test.ts
+│   ├── settled-within.test.ts             # Waiting with a limit
 │   ├── shaped-call.test.ts
 │   ├── stats-service.test.ts
 │   ├── tool-call-executor.test.ts         # Auth recovery, exclusion
-│   ├── tool-catalog.test.ts               # Paging, caching, exclusion
+│   ├── tool-catalog.test.ts               # Paging, caching, exclusion, slow and changing servers
 │   ├── tool-search.test.ts                # BM25, fusion, usage learning
 │   └── version.test.ts                    # Fails if version drifts
-├── integration/            # Integration tests for module interactions (11 files)
+├── integration/            # Integration tests for module interactions (14 files)
+│   ├── client-gone.test.ts                   # The proxy exits when its client just disappears
 │   ├── cli-daemon-lifecycle.test.ts          # ⭐ Drives the built mcp-cli binary
 │   ├── cli-search.test.ts                    # Search, exclusion, shaping, suggest, describe, install-skill
 │   ├── lazy-mode.test.ts                     # Native proxy with toolExposure: lazy
+│   ├── live-tools.test.ts                    # tools/list_changed, from a server and from servers.json
 │   ├── compression-session-integration.test.ts
 │   ├── comprehensive-nocompress.test.ts      # ⭐ Complete noCompress workflow
 │   ├── nocompress-pattern-matching.test.ts  # Pattern matching validation

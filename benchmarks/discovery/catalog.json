@@ -1,0 +1,376 @@
+{
+  "version": 1,
+  "tools": [
+    {
+      "server": "filesystem",
+      "name": "read_file",
+      "description": "Read the complete contents of a file from the file system. Handles various text encodings.",
+      "inputSchema": {"type":"object","properties":{"path":{"type":"string","description":"Path to the file or directory"},"head":{"type":"integer","description":"Only the first N lines"},"tail":{"type":"integer","description":"Only the last N lines"}},"required":["path"]},
+      "outputSchema": {"type":"object","properties":{"content":{"type":"string","description":"Text of the file"}},"required":["content"]}
+    },
+    {
+      "server": "filesystem",
+      "name": "read_multiple_files",
+      "description": "Read the contents of multiple files simultaneously. More efficient than reading files one by one.",
+      "inputSchema": {"type":"object","properties":{"paths":{"type":"array","description":"Paths to read","items":{"type":"string"}}},"required":["paths"]},
+      "outputSchema": {"type":"object","properties":{"files":{"type":"array","description":"One entry per path","items":{"type":"object","properties":{"path":{"type":"string","description":"Path to the file or directory"},"content":{"type":"string","description":"Text of the file"},"error":{"type":"string","description":"Why it could not be read"}},"required":["path"]}}},"required":["files"]}
+    },
+    {
+      "server": "filesystem",
+      "name": "write_file",
+      "description": "Create a new file or completely overwrite an existing file with new content.",
+      "inputSchema": {"type":"object","properties":{"path":{"type":"string","description":"Path to the file or directory"},"content":{"type":"string","description":"Text to write"}},"required":["path","content"]},
+      "outputSchema": {"type":"object","properties":{"bytes_written":{"type":"integer","description":"Bytes written"}},"required":["bytes_written"]}
+    },
+    {
+      "server": "filesystem",
+      "name": "edit_file",
+      "description": "Make line-based edits to a text file. Each edit replaces exact line sequences with new content.",
+      "inputSchema": {"type":"object","properties":{"path":{"type":"string","description":"Path to the file or directory"},"edits":{"type":"array","description":"Edits to apply in order","items":{"type":"object","properties":{"oldText":{"type":"string","description":"Text to look for"},"newText":{"type":"string","description":"Text to put in its place"}},"required":["oldText","newText"]}},"dryRun":{"type":"boolean","description":"Preview the change as a diff"}},"required":["path","edits"]},
+      "outputSchema": {"type":"object","properties":{"diff":{"type":"string","description":"Unified diff of the change"}},"required":["diff"]}
+    },
+    {
+      "server": "filesystem",
+      "name": "create_directory",
+      "description": "Create a new directory or ensure a directory exists. Can create multiple nested directories in one operation.",
+      "inputSchema": {"type":"object","properties":{"path":{"type":"string","description":"Path to the file or directory"}},"required":["path"]},
+      "outputSchema": {"type":"object","properties":{"created":{"type":"boolean","description":"False when it already existed"}},"required":["created"]}
+    },
+    {
+      "server": "filesystem",
+      "name": "list_directory",
+      "description": "Get a detailed listing of all files and directories in a specified path.",
+      "inputSchema": {"type":"object","properties":{"path":{"type":"string","description":"Path to the file or directory"}},"required":["path"]},
+      "outputSchema": {"type":"object","properties":{"entries":{"type":"array","description":"What the directory holds","items":{"type":"object","properties":{"name":{"type":"string","description":"Entry name"},"type":{"type":"string","description":"file or directory"}},"required":["name","type"]}}},"required":["entries"]}
+    },
+    {
+      "server": "filesystem",
+      "name": "directory_tree",
+      "description": "Get a recursive tree view of files and directories as a JSON structure.",
+      "inputSchema": {"type":"object","properties":{"path":{"type":"string","description":"Path to the file or directory"},"excludePatterns":{"type":"array","description":"Glob patterns to leave out","items":{"type":"string"}}},"required":["path"]},
+      "outputSchema": {"type":"object","properties":{"tree":{"type":"array","description":"Nested entries","items":{"type":"object","properties":{"name":{"type":"string","description":"Entry name"},"type":{"type":"string","description":"file or directory"},"children":{"type":"array","description":"Entries below a directory","items":{"type":"object"}}},"required":["name","type"]}}},"required":["tree"]}
+    },
+    {
+      "server": "filesystem",
+      "name": "move_file",
+      "description": "Move or rename files and directories.",
+      "inputSchema": {"type":"object","properties":{"source":{"type":"string","description":"Current path"},"destination":{"type":"string","description":"New path"}},"required":["source","destination"]},
+      "outputSchema": {"type":"object","properties":{"destination":{"type":"string","description":"Path it now has"}},"required":["destination"]}
+    },
+    {
+      "server": "filesystem",
+      "name": "search_files",
+      "description": "Recursively search for files and directories matching a pattern.",
+      "inputSchema": {"type":"object","properties":{"path":{"type":"string","description":"Path to the file or directory"},"pattern":{"type":"string","description":"Glob pattern to match"},"excludePatterns":{"type":"array","description":"Glob patterns to leave out","items":{"type":"string"}}},"required":["path","pattern"]},
+      "outputSchema": {"type":"object","properties":{"matches":{"type":"array","description":"Matching paths","items":{"type":"string"}}},"required":["matches"]}
+    },
+    {
+      "server": "filesystem",
+      "name": "get_file_info",
+      "description": "Retrieve detailed metadata about a file or directory: size, creation time, last modified time, permissions.",
+      "inputSchema": {"type":"object","properties":{"path":{"type":"string","description":"Path to the file or directory"}},"required":["path"]},
+      "outputSchema": {"type":"object","properties":{"size":{"type":"integer","description":"Size in bytes"},"created":{"type":"string","description":"Creation time"},"modified":{"type":"string","description":"Last modified time"},"permissions":{"type":"string","description":"Permission bits, octal"},"is_directory":{"type":"boolean","description":"Whether it is a directory"}},"required":["size","created","modified","permissions","is_directory"]}
+    },
+    {
+      "server": "github",
+      "name": "create_issue",
+      "description": "Create a new issue in a GitHub repository.",
+      "inputSchema": {"type":"object","properties":{"owner":{"type":"string","description":"Repository owner"},"repo":{"type":"string","description":"Repository name"},"title":{"type":"string","description":"Issue title"},"body":{"type":"string","description":"Issue text, Markdown"},"labels":{"type":"array","description":"Label names","items":{"type":"string"}},"assignees":{"type":"array","description":"Logins to assign","items":{"type":"string"}}},"required":["owner","repo","title"]},
+      "outputSchema": {"type":"object","properties":{"number":{"type":"integer","description":"Issue number"},"url":{"type":"string","description":"Web address of the issue"}},"required":["number","url"]}
+    },
+    {
+      "server": "github",
+      "name": "list_issues",
+      "description": "List issues in a GitHub repository with filtering options by state, labels and assignee.",
+      "inputSchema": {"type":"object","properties":{"owner":{"type":"string","description":"Repository owner"},"repo":{"type":"string","description":"Repository name"},"state":{"type":"string","description":"Which issues to return","enum":["open","closed","all"]},"labels":{"type":"array","description":"Only issues with these labels","items":{"type":"string"}},"assignee":{"type":"string","description":"Only issues assigned to this login"},"page":{"type":"integer","description":"Page number"},"per_page":{"type":"integer","description":"Results per page"}},"required":["owner","repo"]},
+      "outputSchema": {"type":"object","properties":{"issues":{"type":"array","description":"Matching issues","items":{"type":"object","properties":{"number":{"type":"integer","description":"Issue number"},"title":{"type":"string","description":"Issue title"},"state":{"type":"string","description":"open or closed"},"assignee":{"type":"string","description":"Login of the person assigned"},"labels":{"type":"array","description":"Label names","items":{"type":"string"}},"url":{"type":"string","description":"Web address of the issue"}},"required":["number","title","state","labels","url"]}}},"required":["issues"]}
+    },
+    {
+      "server": "github",
+      "name": "update_issue",
+      "description": "Update an existing issue in a GitHub repository: title, body, state, labels.",
+      "inputSchema": {"type":"object","properties":{"owner":{"type":"string","description":"Repository owner"},"repo":{"type":"string","description":"Repository name"},"issue_number":{"type":"integer","description":"Issue number"},"title":{"type":"string","description":"New title"},"body":{"type":"string","description":"New text"},"state":{"type":"string","description":"New state","enum":["open","closed"]},"labels":{"type":"array","description":"New label names","items":{"type":"string"}}},"required":["owner","repo","issue_number"]},
+      "outputSchema": {"type":"object","properties":{"number":{"type":"integer","description":"Issue number"},"title":{"type":"string","description":"Issue title"},"state":{"type":"string","description":"open or closed"},"assignee":{"type":"string","description":"Login of the person assigned"},"labels":{"type":"array","description":"Label names","items":{"type":"string"}},"url":{"type":"string","description":"Web address of the issue"}},"required":["number","title","state","labels","url"]}
+    },
+    {
+      "server": "github",
+      "name": "add_issue_comment",
+      "description": "Add a comment to an existing issue.",
+      "inputSchema": {"type":"object","properties":{"owner":{"type":"string","description":"Repository owner"},"repo":{"type":"string","description":"Repository name"},"issue_number":{"type":"integer","description":"Issue number"},"body":{"type":"string","description":"Comment text, Markdown"}},"required":["owner","repo","issue_number","body"]},
+      "outputSchema": {"type":"object","properties":{"comment_id":{"type":"integer","description":"Comment ID"},"url":{"type":"string","description":"Web address of the comment"}},"required":["comment_id","url"]}
+    },
+    {
+      "server": "github",
+      "name": "create_pull_request",
+      "description": "Create a new pull request in a GitHub repository.",
+      "inputSchema": {"type":"object","properties":{"owner":{"type":"string","description":"Repository owner"},"repo":{"type":"string","description":"Repository name"},"title":{"type":"string","description":"Pull request title"},"head":{"type":"string","description":"Branch with the changes"},"base":{"type":"string","description":"Branch to merge into"},"body":{"type":"string","description":"Description, Markdown"},"draft":{"type":"boolean","description":"Open as a draft"}},"required":["owner","repo","title","head","base"]},
+      "outputSchema": {"type":"object","properties":{"number":{"type":"integer","description":"Pull request number"},"url":{"type":"string","description":"Web address of the pull request"}},"required":["number","url"]}
+    },
+    {
+      "server": "github",
+      "name": "list_pull_requests",
+      "description": "List and filter repository pull requests.",
+      "inputSchema": {"type":"object","properties":{"owner":{"type":"string","description":"Repository owner"},"repo":{"type":"string","description":"Repository name"},"state":{"type":"string","description":"Which pull requests to return","enum":["open","closed","all"]},"base":{"type":"string","description":"Only those into this branch"},"page":{"type":"integer","description":"Page number"},"per_page":{"type":"integer","description":"Results per page"}},"required":["owner","repo"]},
+      "outputSchema": {"type":"object","properties":{"pull_requests":{"type":"array","description":"Matching pull requests","items":{"type":"object","properties":{"number":{"type":"integer","description":"Pull request number"},"title":{"type":"string","description":"Pull request title"},"state":{"type":"string","description":"open, closed or merged"},"head":{"type":"string","description":"Source branch"},"base":{"type":"string","description":"Target branch"},"draft":{"type":"boolean","description":"Whether it is a draft"},"url":{"type":"string","description":"Web address of the pull request"}},"required":["number","title","state","head","base","draft","url"]}}},"required":["pull_requests"]}
+    },
+    {
+      "server": "github",
+      "name": "merge_pull_request",
+      "description": "Merge a pull request.",
+      "inputSchema": {"type":"object","properties":{"owner":{"type":"string","description":"Repository owner"},"repo":{"type":"string","description":"Repository name"},"pull_number":{"type":"integer","description":"Pull request number"},"merge_method":{"type":"string","description":"How to merge","enum":["merge","squash","rebase"]}},"required":["owner","repo","pull_number"]},
+      "outputSchema": {"type":"object","properties":{"merged":{"type":"boolean","description":"Whether it was merged"},"sha":{"type":"string","description":"Hash of the merge commit"}},"required":["merged","sha"]}
+    },
+    {
+      "server": "github",
+      "name": "search_code",
+      "description": "Search for code across GitHub repositories.",
+      "inputSchema": {"type":"object","properties":{"q":{"type":"string","description":"GitHub code search query"},"page":{"type":"integer","description":"Page number"},"per_page":{"type":"integer","description":"Results per page"}},"required":["q"]},
+      "outputSchema": {"type":"object","properties":{"items":{"type":"array","description":"Matching files","items":{"type":"object","properties":{"path":{"type":"string","description":"File path"},"repository":{"type":"string","description":"owner/name"},"fragment":{"type":"string","description":"Matching lines"}},"required":["path","repository","fragment"]}},"total_count":{"type":"integer","description":"Number of matches"}},"required":["items","total_count"]}
+    },
+    {
+      "server": "github",
+      "name": "search_repositories",
+      "description": "Search for GitHub repositories by name, topic or description.",
+      "inputSchema": {"type":"object","properties":{"query":{"type":"string","description":"GitHub repository search query"},"page":{"type":"integer","description":"Page number"},"per_page":{"type":"integer","description":"Results per page"}},"required":["query"]},
+      "outputSchema": {"type":"object","properties":{"repositories":{"type":"array","description":"Matching repositories","items":{"type":"object","properties":{"full_name":{"type":"string","description":"owner/name"},"description":{"type":"string","description":"What it is"},"stars":{"type":"integer","description":"Number of stars"},"language":{"type":"string","description":"Main programming language"},"url":{"type":"string","description":"Web address"}},"required":["full_name","description","stars","language","url"]}}},"required":["repositories"]}
+    },
+    {
+      "server": "github",
+      "name": "get_file_contents",
+      "description": "Get the contents of a file or directory from a GitHub repository.",
+      "inputSchema": {"type":"object","properties":{"owner":{"type":"string","description":"Repository owner"},"repo":{"type":"string","description":"Repository name"},"path":{"type":"string","description":"Path to the file or directory"},"branch":{"type":"string","description":"Branch to read from"}},"required":["owner","repo","path"]},
+      "outputSchema": {"type":"object","properties":{"content":{"type":"string","description":"Text of the file"},"sha":{"type":"string","description":"Blob hash"},"encoding":{"type":"string","description":"How the content is encoded"}},"required":["content","sha","encoding"]}
+    },
+    {
+      "server": "github",
+      "name": "create_branch",
+      "description": "Create a new branch in a GitHub repository.",
+      "inputSchema": {"type":"object","properties":{"owner":{"type":"string","description":"Repository owner"},"repo":{"type":"string","description":"Repository name"},"branch":{"type":"string","description":"Name of the new branch"},"from_branch":{"type":"string","description":"Branch to start from"}},"required":["owner","repo","branch"]},
+      "outputSchema": {"type":"object","properties":{"ref":{"type":"string","description":"Full reference name"},"sha":{"type":"string","description":"Commit the branch points at"}},"required":["ref","sha"]}
+    },
+    {
+      "server": "github",
+      "name": "list_commits",
+      "description": "Get a list of commits of a branch in a GitHub repository.",
+      "inputSchema": {"type":"object","properties":{"owner":{"type":"string","description":"Repository owner"},"repo":{"type":"string","description":"Repository name"},"sha":{"type":"string","description":"Branch name or commit to start from"},"page":{"type":"integer","description":"Page number"},"per_page":{"type":"integer","description":"Results per page"}},"required":["owner","repo"]},
+      "outputSchema": {"type":"object","properties":{"commits":{"type":"array","description":"Commits, newest first","items":{"type":"object","properties":{"sha":{"type":"string","description":"Commit hash"},"message":{"type":"string","description":"Commit message"},"author":{"type":"string","description":"Author name"},"date":{"type":"string","description":"Commit date"}},"required":["sha","message","author","date"]}}},"required":["commits"]}
+    },
+    {
+      "server": "slack",
+      "name": "post_message",
+      "description": "Post a new message to a Slack channel.",
+      "inputSchema": {"type":"object","properties":{"channel_id":{"type":"string","description":"Channel to post to"},"text":{"type":"string","description":"Message text"}},"required":["channel_id","text"]},
+      "outputSchema": {"type":"object","properties":{"ok":{"type":"boolean","description":"Whether Slack accepted it"},"channel":{"type":"string","description":"Channel ID"},"ts":{"type":"string","description":"Timestamp that identifies the message"}},"required":["ok","channel","ts"]}
+    },
+    {
+      "server": "slack",
+      "name": "reply_to_thread",
+      "description": "Reply to a specific message thread in Slack.",
+      "inputSchema": {"type":"object","properties":{"channel_id":{"type":"string","description":"Channel of the thread"},"thread_ts":{"type":"string","description":"Timestamp of the parent message"},"text":{"type":"string","description":"Reply text"}},"required":["channel_id","thread_ts","text"]},
+      "outputSchema": {"type":"object","properties":{"ok":{"type":"boolean","description":"Whether Slack accepted it"},"channel":{"type":"string","description":"Channel ID"},"ts":{"type":"string","description":"Timestamp that identifies the message"}},"required":["ok","channel","ts"]}
+    },
+    {
+      "server": "slack",
+      "name": "get_channel_history",
+      "description": "Get recent messages from a channel.",
+      "inputSchema": {"type":"object","properties":{"channel_id":{"type":"string","description":"Channel to read"},"limit":{"type":"integer","description":"Number of messages"}},"required":["channel_id"]},
+      "outputSchema": {"type":"object","properties":{"messages":{"type":"array","description":"Messages, newest first","items":{"type":"object","properties":{"user":{"type":"string","description":"ID of the author"},"text":{"type":"string","description":"Message text"},"ts":{"type":"string","description":"Timestamp that identifies the message"},"reactions":{"type":"array","description":"Emoji reactions","items":{"type":"object","properties":{"name":{"type":"string","description":"Emoji name"},"count":{"type":"integer","description":"How many people used it"}},"required":["name","count"]}}},"required":["user","text","ts"]}}},"required":["messages"]}
+    },
+    {
+      "server": "slack",
+      "name": "list_channels",
+      "description": "List public channels in the workspace.",
+      "inputSchema": {"type":"object","properties":{"limit":{"type":"integer","description":"Number of channels"},"cursor":{"type":"string","description":"Where the next page starts"}}},
+      "outputSchema": {"type":"object","properties":{"channels":{"type":"array","description":"Public channels","items":{"type":"object","properties":{"id":{"type":"string","description":"Channel ID"},"name":{"type":"string","description":"Channel name"},"topic":{"type":"string","description":"Channel topic"},"member_count":{"type":"integer","description":"Number of members"}},"required":["id","name","topic","member_count"]}}},"required":["channels"]}
+    },
+    {
+      "server": "slack",
+      "name": "add_reaction",
+      "description": "Add an emoji reaction to a message.",
+      "inputSchema": {"type":"object","properties":{"channel_id":{"type":"string","description":"Channel of the message"},"timestamp":{"type":"string","description":"Timestamp of the message"},"reaction":{"type":"string","description":"Emoji name without colons"}},"required":["channel_id","timestamp","reaction"]},
+      "outputSchema": {"type":"object","properties":{"ok":{"type":"boolean","description":"Whether Slack accepted it"}},"required":["ok"]}
+    },
+    {
+      "server": "slack",
+      "name": "get_users",
+      "description": "Get a list of all users in the workspace with their basic profile information.",
+      "inputSchema": {"type":"object","properties":{"limit":{"type":"integer","description":"Number of users"},"cursor":{"type":"string","description":"Where the next page starts"}}},
+      "outputSchema": {"type":"object","properties":{"users":{"type":"array","description":"People in the workspace","items":{"type":"object","properties":{"id":{"type":"string","description":"User ID"},"name":{"type":"string","description":"Handle"},"real_name":{"type":"string","description":"Full name"},"email":{"type":"string","description":"Email address"},"timezone":{"type":"string","description":"IANA timezone name"}},"required":["id","name","real_name","email","timezone"]}}},"required":["users"]}
+    },
+    {
+      "server": "calendar",
+      "name": "create_event",
+      "description": "Create a calendar event with a title, start and end time, and attendees.",
+      "inputSchema": {"type":"object","properties":{"title":{"type":"string","description":"Event title"},"start":{"type":"string","description":"Start time, ISO 8601"},"end":{"type":"string","description":"End time, ISO 8601"},"attendees":{"type":"array","description":"Email addresses to invite","items":{"type":"string"}},"location":{"type":"string","description":"Where it takes place"}},"required":["title","start","end"]},
+      "outputSchema": {"type":"object","properties":{"event_id":{"type":"string","description":"Calendar event ID"},"url":{"type":"string","description":"Web address of the event"}},"required":["event_id","url"]}
+    },
+    {
+      "server": "calendar",
+      "name": "list_events",
+      "description": "List upcoming events on the calendar within a time range.",
+      "inputSchema": {"type":"object","properties":{"time_min":{"type":"string","description":"Start of the range, ISO 8601"},"time_max":{"type":"string","description":"End of the range, ISO 8601"}},"required":["time_min","time_max"]},
+      "outputSchema": {"type":"object","properties":{"events":{"type":"array","description":"Events in the range","items":{"type":"object","properties":{"event_id":{"type":"string","description":"Calendar event ID"},"title":{"type":"string","description":"Event title"},"start":{"type":"string","description":"Start time, ISO 8601"},"end":{"type":"string","description":"End time, ISO 8601"},"attendees":{"type":"array","description":"Email addresses of the people invited","items":{"type":"string"}},"location":{"type":"string","description":"Where it takes place"}},"required":["event_id","title","start","end","attendees"]}}},"required":["events"]}
+    },
+    {
+      "server": "calendar",
+      "name": "delete_event",
+      "description": "Delete an event from the calendar.",
+      "inputSchema": {"type":"object","properties":{"event_id":{"type":"string","description":"Calendar event ID"},"notify_attendees":{"type":"boolean","description":"Send cancellations"}},"required":["event_id"]},
+      "outputSchema": {"type":"object","properties":{"deleted":{"type":"boolean","description":"Whether it was deleted"}},"required":["deleted"]}
+    },
+    {
+      "server": "calendar",
+      "name": "find_free_time",
+      "description": "Find open time slots when all attendees are available.",
+      "inputSchema": {"type":"object","properties":{"attendees":{"type":"array","description":"Email addresses to check","items":{"type":"string"}},"duration_minutes":{"type":"integer","description":"Length of the slot in minutes"},"time_min":{"type":"string","description":"Start of the range, ISO 8601"},"time_max":{"type":"string","description":"End of the range, ISO 8601"}},"required":["attendees","duration_minutes","time_min","time_max"]},
+      "outputSchema": {"type":"object","properties":{"slots":{"type":"array","description":"Times when everyone is free","items":{"type":"object","properties":{"start":{"type":"string","description":"Start time, ISO 8601"},"end":{"type":"string","description":"End time, ISO 8601"}},"required":["start","end"]}}},"required":["slots"]}
+    },
+    {
+      "server": "fetch",
+      "name": "fetch",
+      "description": "Fetches a URL from the internet and extracts its contents as markdown.",
+      "inputSchema": {"type":"object","properties":{"url":{"type":"string","description":"Address to fetch"},"max_length":{"type":"integer","description":"Most characters to return"},"start_index":{"type":"integer","description":"Character to start from"},"raw":{"type":"boolean","description":"Return the HTML unchanged"}},"required":["url"]},
+      "outputSchema": {"type":"object","properties":{"content":{"type":"string","description":"Page as Markdown"},"status":{"type":"integer","description":"HTTP status code"},"content_type":{"type":"string","description":"Media type of the response"}},"required":["content","status","content_type"]}
+    },
+    {
+      "server": "postgres",
+      "name": "query",
+      "description": "Run a read-only SQL query against the connected database.",
+      "inputSchema": {"type":"object","properties":{"sql":{"type":"string","description":"SELECT statement to run"}},"required":["sql"]},
+      "outputSchema": {"type":"object","properties":{"rows":{"type":"array","description":"Result rows","items":{"type":"object"}},"columns":{"type":"array","description":"Column names","items":{"type":"string"}},"row_count":{"type":"integer","description":"Number of rows"}},"required":["rows","columns","row_count"]}
+    },
+    {
+      "server": "postgres",
+      "name": "list_tables",
+      "description": "List the tables in the connected database schema.",
+      "inputSchema": {"type":"object","properties":{"schema":{"type":"string","description":"Schema to list, public by default"}}},
+      "outputSchema": {"type":"object","properties":{"tables":{"type":"array","description":"Tables in the schema","items":{"type":"object","properties":{"name":{"type":"string","description":"Table name"},"schema":{"type":"string","description":"Schema name"},"estimated_rows":{"type":"integer","description":"Approximate number of rows"}},"required":["name","schema","estimated_rows"]}}},"required":["tables"]}
+    },
+    {
+      "server": "git",
+      "name": "git_status",
+      "description": "Shows the working tree status.",
+      "inputSchema": {"type":"object","properties":{"repo_path":{"type":"string","description":"Path to the Git repository"}},"required":["repo_path"]},
+      "outputSchema": {"type":"object","properties":{"branch":{"type":"string","description":"Current branch"},"staged":{"type":"array","description":"Files staged for commit","items":{"type":"string"}},"modified":{"type":"array","description":"Files changed but not staged","items":{"type":"string"}},"untracked":{"type":"array","description":"Files Git does not track","items":{"type":"string"}}},"required":["branch","staged","modified","untracked"]}
+    },
+    {
+      "server": "git",
+      "name": "git_diff",
+      "description": "Shows differences between branches or commits.",
+      "inputSchema": {"type":"object","properties":{"repo_path":{"type":"string","description":"Path to the Git repository"},"target":{"type":"string","description":"Branch or commit to compare with"},"context_lines":{"type":"integer","description":"Lines of context"}},"required":["repo_path","target"]},
+      "outputSchema": {"type":"object","properties":{"diff":{"type":"string","description":"Unified diff"}},"required":["diff"]}
+    },
+    {
+      "server": "git",
+      "name": "git_commit",
+      "description": "Records changes to the repository.",
+      "inputSchema": {"type":"object","properties":{"repo_path":{"type":"string","description":"Path to the Git repository"},"message":{"type":"string","description":"Commit message"}},"required":["repo_path","message"]},
+      "outputSchema": {"type":"object","properties":{"sha":{"type":"string","description":"Commit hash"}},"required":["sha"]}
+    },
+    {
+      "server": "git",
+      "name": "git_log",
+      "description": "Shows the commit logs.",
+      "inputSchema": {"type":"object","properties":{"repo_path":{"type":"string","description":"Path to the Git repository"},"max_count":{"type":"integer","description":"Number of commits"}},"required":["repo_path"]},
+      "outputSchema": {"type":"object","properties":{"commits":{"type":"array","description":"Commits, newest first","items":{"type":"object","properties":{"sha":{"type":"string","description":"Commit hash"},"message":{"type":"string","description":"Commit message"},"author":{"type":"string","description":"Author name"},"date":{"type":"string","description":"Commit date"}},"required":["sha","message","author","date"]}}},"required":["commits"]}
+    },
+    {
+      "server": "memory",
+      "name": "create_entities",
+      "description": "Create multiple new entities in the knowledge graph.",
+      "inputSchema": {"type":"object","properties":{"entities":{"type":"array","description":"Entities to create","items":{"type":"object","properties":{"name":{"type":"string","description":"Entity name"},"entityType":{"type":"string","description":"Kind of entity"},"observations":{"type":"array","description":"Facts about it","items":{"type":"string"}}},"required":["name","entityType","observations"]}}},"required":["entities"]},
+      "outputSchema": {"type":"object","properties":{"created":{"type":"array","description":"Names of the entities created","items":{"type":"string"}}},"required":["created"]}
+    },
+    {
+      "server": "memory",
+      "name": "search_nodes",
+      "description": "Search for nodes in the knowledge graph based on a query.",
+      "inputSchema": {"type":"object","properties":{"query":{"type":"string","description":"Text to look for in names, types and facts"}},"required":["query"]},
+      "outputSchema": {"type":"object","properties":{"entities":{"type":"array","description":"Matching entities","items":{"type":"object","properties":{"name":{"type":"string","description":"Entity name"},"entityType":{"type":"string","description":"Kind of entity"},"observations":{"type":"array","description":"Facts about it","items":{"type":"string"}}},"required":["name","entityType","observations"]}},"relations":{"type":"array","description":"Relations between them","items":{"type":"object","properties":{"from":{"type":"string","description":"Entity it starts at"},"to":{"type":"string","description":"Entity it ends at"},"relationType":{"type":"string","description":"Kind of relation"}},"required":["from","to","relationType"]}}},"required":["entities","relations"]}
+    },
+    {
+      "server": "time",
+      "name": "get_current_time",
+      "description": "Get the current time in a specific timezone.",
+      "inputSchema": {"type":"object","properties":{"timezone":{"type":"string","description":"IANA timezone name"}},"required":["timezone"]},
+      "outputSchema": {"type":"object","properties":{"timezone":{"type":"string","description":"IANA timezone name"},"datetime":{"type":"string","description":"Local time, ISO 8601"},"utc_offset":{"type":"string","description":"Difference from UTC"},"is_dst":{"type":"boolean","description":"Whether daylight saving time applies"}},"required":["timezone","datetime","utc_offset","is_dst"]}
+    },
+    {
+      "server": "time",
+      "name": "convert_time",
+      "description": "Convert time between timezones.",
+      "inputSchema": {"type":"object","properties":{"source_timezone":{"type":"string","description":"IANA timezone to convert from"},"time":{"type":"string","description":"Time to convert, 24-hour HH:MM"},"target_timezone":{"type":"string","description":"IANA timezone to convert to"}},"required":["source_timezone","time","target_timezone"]},
+      "outputSchema": {"type":"object","properties":{"source":{"type":"object","properties":{"timezone":{"type":"string","description":"IANA timezone name"},"datetime":{"type":"string","description":"Local time, ISO 8601"},"is_dst":{"type":"boolean","description":"Whether daylight saving time applies"}},"required":["timezone","datetime","is_dst"]},"target":{"type":"object","properties":{"timezone":{"type":"string","description":"IANA timezone name"},"datetime":{"type":"string","description":"Local time, ISO 8601"},"is_dst":{"type":"boolean","description":"Whether daylight saving time applies"}},"required":["timezone","datetime","is_dst"]},"time_difference":{"type":"string","description":"Hours between the two"}},"required":["source","target","time_difference"]}
+    }
+  ],
+  "requests": [
+    {"kind":"task","query":"show folder contents","needs":[{"tool":"filesystem/list_directory","inputs":["path"],"outputs":["entries"]}]},
+    {"kind":"task","query":"rename a file","needs":[{"tool":"filesystem/move_file","inputs":["source","destination"],"outputs":[]}]},
+    {"kind":"task","query":"save text to disk","needs":[{"tool":"filesystem/write_file","inputs":["path","content"],"outputs":[]}]},
+    {"kind":"task","query":"make a new folder","needs":[{"tool":"filesystem/create_directory","inputs":["path"],"outputs":[]}]},
+    {"kind":"task","query":"how big is this file","needs":[{"tool":"filesystem/get_file_info","inputs":["path"],"outputs":["size"]}]},
+    {"kind":"task","query":"change a few lines in a config file","needs":[{"tool":"filesystem/edit_file","inputs":["path","edits"],"outputs":[]}]},
+    {"kind":"task","query":"open a bug report","needs":[{"tool":"github/create_issue","inputs":["owner","repo","title","body"],"outputs":["url"]}]},
+    {"kind":"task","query":"which PRs are open","needs":[{"tool":"github/list_pull_requests","inputs":["owner","repo","state"],"outputs":["pull_requests[].title","pull_requests[].number"]}]},
+    {"kind":"task","query":"find where a function is defined in the repo","needs":[{"tool":"github/search_code","inputs":["q"],"outputs":["items[].path"]}]},
+    {"kind":"task","query":"comment on an issue","needs":[{"tool":"github/add_issue_comment","inputs":["owner","repo","issue_number","body"],"outputs":[]}]},
+    {"kind":"task","query":"merge the PR","needs":[{"tool":"github/merge_pull_request","inputs":["owner","repo","pull_number"],"outputs":["merged"]}]},
+    {"kind":"task","query":"recent commits on main","needs":[{"tool":"github/list_commits","inputs":["owner","repo","sha"],"outputs":["commits[].message"]}]},
+    {"kind":"task","query":"post a note to the team chat","needs":[{"tool":"slack/post_message","inputs":["channel_id","text"],"outputs":[]}]},
+    {"kind":"task","query":"read the latest messages in #general","needs":[{"tool":"slack/get_channel_history","inputs":["channel_id"],"outputs":["messages[].text"]}]},
+    {"kind":"task","query":"react with a thumbs up","needs":[{"tool":"slack/add_reaction","inputs":["channel_id","timestamp","reaction"],"outputs":[]}]},
+    {"kind":"task","query":"who is in the workspace","needs":[{"tool":"slack/get_users","inputs":[],"outputs":["users[].real_name"]}]},
+    {"kind":"task","query":"what meetings do I have tomorrow","needs":[{"tool":"calendar/list_events","inputs":["time_min","time_max"],"outputs":["events[].title","events[].start"]}]},
+    {"kind":"task","query":"schedule a sync with bob on friday","needs":[{"tool":"calendar/create_event","inputs":["title","start","end","attendees"],"outputs":[]}]},
+    {"kind":"task","query":"cancel my 3pm meeting","needs":[{"tool":"calendar/delete_event","inputs":["event_id"],"outputs":["deleted"]}]},
+    {"kind":"task","query":"when is everyone available","needs":[{"tool":"calendar/find_free_time","inputs":["attendees","duration_minutes"],"outputs":["slots[].start"]}]},
+    {"kind":"task","query":"download a web page","needs":[{"tool":"fetch/fetch","inputs":["url"],"outputs":["content"]}]},
+    {"kind":"task","query":"look up rows in the users table","needs":[{"tool":"postgres/query","inputs":["sql"],"outputs":["rows"]}]},
+    {"kind":"task","query":"what tables exist","needs":[{"tool":"postgres/list_tables","inputs":[],"outputs":["tables[].name"]}]},
+    {"kind":"task","query":"uncommitted changes","needs":[{"tool":"git/git_status","inputs":["repo_path"],"outputs":["staged","modified"]}]},
+    {"kind":"task","query":"what time is it in Tokyo","needs":[{"tool":"time/get_current_time","inputs":["timezone"],"outputs":["datetime"]}]},
+    {"kind":"task","query":"convert 9am PST to CET","needs":[{"tool":"time/convert_time","inputs":["source_timezone","time","target_timezone"],"outputs":["target.datetime"]}]},
+    {"kind":"task","query":"remember a fact about a person","needs":[{"tool":"memory/create_entities","inputs":["entities"],"outputs":[]}]},
+    {"kind":"task","query":"read_file","needs":[{"tool":"filesystem/read_file","inputs":["path"],"outputs":["content"]}]},
+    {"kind":"task","query":"list_issues","needs":[{"tool":"github/list_issues","inputs":["owner","repo"],"outputs":["issues[].title"]}]},
+    {"kind":"task","query":"search code","needs":[{"tool":"github/search_code","inputs":["q"],"outputs":["items[].path"]}]},
+    {"kind":"field","query":"email address of a teammate","needs":[{"tool":"slack/get_users","inputs":[],"outputs":["users[].email"]}]},
+    {"kind":"field","query":"last modified time and permissions of a path","needs":[{"tool":"filesystem/get_file_info","inputs":["path"],"outputs":["modified","permissions"]}]},
+    {"kind":"field","query":"who is each open ticket assigned to","needs":[{"tool":"github/list_issues","inputs":["owner","repo","state"],"outputs":["issues[].assignee"]}]},
+    {"kind":"field","query":"hash of the newest commit on the remote branch","needs":[{"tool":"github/list_commits","inputs":["owner","repo","sha"],"outputs":["commits[].sha"]}]},
+    {"kind":"field","query":"star count of an open source project","needs":[{"tool":"github/search_repositories","inputs":["query"],"outputs":["repositories[].stars"]}]},
+    {"kind":"field","query":"utc offset in Sydney right now","needs":[{"tool":"time/get_current_time","inputs":["timezone"],"outputs":["utc_offset"]}]},
+    {"kind":"field","query":"column names a select statement returns","needs":[{"tool":"postgres/query","inputs":["sql"],"outputs":["columns"]}]},
+    {"kind":"field","query":"who is invited to my next appointment","needs":[{"tool":"calendar/list_events","inputs":["time_min","time_max"],"outputs":["events[].attendees"]}]},
+    {"kind":"field","query":"number of members in each channel","needs":[{"tool":"slack/list_channels","inputs":[],"outputs":["channels[].name","channels[].member_count"]}]},
+    {"kind":"field","query":"http status code of a link","needs":[{"tool":"fetch/fetch","inputs":["url"],"outputs":["status"]}]},
+    {"kind":"field","query":"untracked files in my checkout","needs":[{"tool":"git/git_status","inputs":["repo_path"],"outputs":["untracked"]}]},
+    {"kind":"field","query":"approximate row count of every table","needs":[{"tool":"postgres/list_tables","inputs":[],"outputs":["tables[].name","tables[].estimated_rows"]}]},
+    {"kind":"field","query":"hours of difference between two cities","needs":[{"tool":"time/convert_time","inputs":["source_timezone","target_timezone"],"outputs":["time_difference"]}]},
+    {"kind":"field","query":"which emoji people used on recent messages","needs":[{"tool":"slack/get_channel_history","inputs":["channel_id"],"outputs":["messages[].reactions"]}]},
+    {"kind":"several-tools","query":"find a slot that suits everyone and book it","needs":[{"tool":"calendar/find_free_time","inputs":["attendees","duration_minutes"],"outputs":["slots[].start","slots[].end"]},{"tool":"calendar/create_event","inputs":["title","start","end","attendees"],"outputs":[]}]},
+    {"kind":"several-tools","query":"read the config file and change the port in it","needs":[{"tool":"filesystem/read_file","inputs":["path"],"outputs":["content"]},{"tool":"filesystem/edit_file","inputs":["path","edits"],"outputs":[]}]},
+    {"kind":"several-tools","query":"make a branch and open a PR from it","needs":[{"tool":"github/create_branch","inputs":["owner","repo","branch"],"outputs":["ref"]},{"tool":"github/create_pull_request","inputs":["owner","repo","title","head","base"],"outputs":["url"]}]},
+    {"kind":"several-tools","query":"download an article and keep it in a file","needs":[{"tool":"fetch/fetch","inputs":["url"],"outputs":["content"]},{"tool":"filesystem/write_file","inputs":["path","content"],"outputs":[]}]},
+    {"kind":"several-tools","query":"commit my work and tell the channel the hash","needs":[{"tool":"git/git_commit","inputs":["repo_path","message"],"outputs":["sha"]},{"tool":"slack/post_message","inputs":["channel_id","text"],"outputs":[]}]},
+    {"kind":"several-tools","query":"find the oldest open issue and comment on it","needs":[{"tool":"github/list_issues","inputs":["owner","repo","state"],"outputs":["issues[].number"]},{"tool":"github/add_issue_comment","inputs":["owner","repo","issue_number","body"],"outputs":[]}]},
+    {"kind":"several-tools","query":"see which tables there are and total the orders one","needs":[{"tool":"postgres/list_tables","inputs":[],"outputs":["tables[].name"]},{"tool":"postgres/query","inputs":["sql"],"outputs":["rows"]}]},
+    {"kind":"several-tools","query":"find the deploy message and answer it in its thread","needs":[{"tool":"slack/get_channel_history","inputs":["channel_id"],"outputs":["messages[].ts","messages[].text"]},{"tool":"slack/reply_to_thread","inputs":["channel_id","thread_ts","text"],"outputs":[]}]},
+    {"kind":"unsupported","query":"book a flight to Lisbon","needs":[]},
+    {"kind":"unsupported","query":"play some jazz","needs":[]},
+    {"kind":"unsupported","query":"translate this paragraph into French","needs":[]},
+    {"kind":"unsupported","query":"text my sister that I am late","needs":[]},
+    {"kind":"unsupported","query":"order a pizza","needs":[]},
+    {"kind":"unsupported","query":"turn off the living room lights","needs":[]},
+    {"kind":"unsupported","query":"transcribe this audio recording","needs":[]},
+    {"kind":"unsupported","query":"will it rain tomorrow","needs":[]},
+    {"kind":"unsupported","query":"resize an image to 200 pixels","needs":[]},
+    {"kind":"unsupported","query":"charge the customer a refund fee","needs":[]},
+    {"kind":"unsupported-near-miss","query":"delete a GitHub repository","needs":[]},
+    {"kind":"unsupported-near-miss","query":"drop a database table","needs":[]},
+    {"kind":"unsupported-near-miss","query":"archive a Slack channel","needs":[]},
+    {"kind":"unsupported-near-miss","query":"permanently delete a file","needs":[]},
+    {"kind":"unsupported-near-miss","query":"restore a cancelled calendar event","needs":[]},
+    {"kind":"unsupported-near-miss","query":"reset a workspace member password","needs":[]}
+  ]
+}

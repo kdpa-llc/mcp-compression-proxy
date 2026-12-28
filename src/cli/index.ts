@@ -35,6 +35,8 @@ import {
   takeOption,
   handlePayloadShape,
   takeShapeOptions,
+  takeTimeout,
+  mayStartDaemon,
   handlePayloadRead,
   handlePayloadFind,
   handleScript,
@@ -53,6 +55,7 @@ Usage:
   mcp-cli search-quality               How often search ranked the used tool first
   mcp-cli info <server>/<tool>         Get full schema for a tool
   mcp-cli call <server>/<tool> <json> [--want <shape>] [--where <text>] [--limit N]
+                                      [--timeout SECONDS]
                                         Execute a tool; optionally return only
                                         the fields/items asked for
   mcp-cli suggest <request> [--run] [--limit N]
@@ -63,7 +66,8 @@ Usage:
   mcp-cli output find <id> <query>      Find text in cached large output
   mcp-cli output shape <id> [--want <shape>] [--where <text>]
                                         Shape a cached output
-  mcp-cli script <json>                 Run a declarative MCP call chain
+  mcp-cli script <json> [--timeout SECONDS]
+                                        Run a declarative MCP call chain
   mcp-cli stats                        Show compression statistics
   mcp-cli compress [--limit N]         Compress descriptions with the configured compressor
   mcp-cli audit [--requeue]            Check compressions; list duplicate tools
@@ -295,7 +299,7 @@ async function ensureDaemon(runtimePaths: DaemonRuntimePaths, noAutoStart: boole
     process.exit(1);
   }
 
-  if (noAutoStart) {
+  if (noAutoStart || !mayStartDaemon()) {
     console.error('Error: Daemon is not running. Start it with: mcp-cli daemon start');
     process.exit(1);
   }
@@ -469,7 +473,8 @@ async function main(): Promise<void> {
       break;
 
     case 'call': {
-      const { rest, shape } = takeShapeOptions(filteredArgs.slice(1));
+      const { rest: callArgs, timeout } = takeTimeout(filteredArgs.slice(1));
+      const { rest, shape } = takeShapeOptions(callArgs);
       if (!rest[0]) {
         console.error("Usage: mcp-cli call <server>/<tool> '<json_payload>'");
         process.exit(1);
@@ -481,7 +486,7 @@ async function main(): Promise<void> {
         if (stdinData) payload = stdinData;
       }
       if (!payload) payload = '{}';
-      await handleCall(socketPath, rest[0], payload, shape);
+      await handleCall(socketPath, rest[0], payload, { ...shape, timeout });
       break;
     }
 
@@ -576,16 +581,17 @@ async function main(): Promise<void> {
     }
 
     case 'script': {
-      let payload = filteredArgs[1] || '';
+      const { rest, timeout } = takeTimeout(filteredArgs.slice(1));
+      let payload = rest[0] || '';
       if (!payload) {
         const stdinData = await readStdin();
         if (stdinData) payload = stdinData;
       }
       if (!payload) {
-        console.error('Usage: mcp-cli script <json>');
+        console.error('Usage: mcp-cli script <json> [--timeout SECONDS]');
         process.exit(1);
       }
-      await handleScript(socketPath, payload);
+      await handleScript(socketPath, payload, { timeout });
       break;
     }
 

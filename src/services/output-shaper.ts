@@ -123,6 +123,7 @@ function normaliseKey(key: string): string {
   return key.toLowerCase().replace(/[_\-\s]/g, '');
 }
 
+/** A value by key: as written, ignoring case and `_`/`-`, or as a dotted path. */
 function lookup(source: Record<string, unknown>, key: string): { found: boolean; value?: unknown } {
   if (Object.prototype.hasOwnProperty.call(source, key)) {
     return { found: true, value: source[key] };
@@ -445,6 +446,33 @@ function itemShapeFor(
     }
   }
   return undefined;
+}
+
+/**
+ * How much of a request some data has, to choose between two forms of a
+ * result: the fields found, going by the first item of a list, or the items
+ * when it only filters.
+ */
+export function fit(value: unknown, spec: ShapeSpec): number {
+  const want = parseWant(spec.want);
+  const list = findList(value);
+  if (!list) return spec.where ? 0 : fieldsFound(value, want);
+  if (want === undefined) return list.items.length;
+  const item = itemShapeFor(want, list.path || '/');
+  const byItem = !item?.wrapKey && (item || spec.where);
+  return byItem ? fieldsFound(list.items[0], item?.shape ?? want) : fieldsFound(value, want);
+}
+
+function fieldsFound(value: unknown, shape: unknown): number {
+  if (value === undefined || value === null) return 0;
+  if (typeof shape === 'string') return 1;
+  if (Array.isArray(value)) return fieldsFound(value[0], shape);
+  if (Array.isArray(shape)) return fieldsFound(value, shape[0]);
+  if (typeof value !== 'object') return 0;
+  return Object.entries(shape as object).reduce(
+    (found, [key, part]) => found + fieldsFound(lookup(value as Record<string, unknown>, key).value, part),
+    0
+  );
 }
 
 async function shapeJson(

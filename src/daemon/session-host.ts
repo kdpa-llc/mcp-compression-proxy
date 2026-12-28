@@ -98,9 +98,9 @@ export class SessionHost {
       logger,
       { id, cwd: request.cwd, env: request.env }
     );
-    await view.ready;
+    await view.current();
     if (gone) {
-      // The client gave up while its backends were connecting.
+      // The client gave up while its backends were being set up.
       view.close();
       return;
     }

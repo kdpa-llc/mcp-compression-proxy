@@ -2,13 +2,15 @@ import { createHash } from 'crypto';
 import { DEFAULT_PAYLOAD_THRESHOLD } from '../cli/payload-interceptor.js';
 import { matchesIgnorePattern } from '../config/loader.js';
 import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
+import { CallCancelledError } from '../mcp/client-manager.js';
+import type { UnavailableServer } from '../mcp/tool-catalog.js';
 import { VOLATILE_ENV, type BackendPool, type ClientContext } from '../mcp/backend-pool.js';
-import { callToolWithAuthRecovery } from '../mcp/tool-call-executor.js';
+import { callToolWithAuthRecovery, type CallOptions } from '../mcp/tool-call-executor.js';
 import type { LocalModel } from '../models/local-model.js';
 import type { ModelRegistry } from '../models/model-registry.js';
 import { ClientView } from '../proxy/client-view.js';
 import type { ProxyServices } from '../proxy/view.js';
-import { ToolSearch } from '../search/tool-search.js';
+import { shortDescription, ToolSearch } from '../search/tool-search.js';
 import { UsageLog } from '../search/usage-log.js';
 import { CallSuggester } from '../services/call-suggester.js';
 import { auditCompression } from '../services/compression-audit.js';
@@ -21,11 +23,18 @@ import {
   type DescribeMode,
 } from '../services/description-rewrite.js';
 import { openAiSamplingHost } from '../services/openai-compressor.js';
+import { textResult, type TextResult } from '../services/result-content.js';
 import { SessionManager } from '../services/session-manager.js';
-import { readShapeSpec, shapeAndStore, shapeCompletedCall } from '../services/shaped-call.js';
+import {
+  captureCallResult,
+  readShapeSpec,
+  shapeAndStore,
+  shapeCallResult,
+} from '../services/shaped-call.js';
 import { StatsService } from '../services/stats-service.js';
 import type { IPCRequest, IPCResponse, RequestContext } from '../types/index.js';
 import { stableJson } from '../utils/stable-json.js';
+import { toolArguments } from '../utils/tool-arguments.js';
 
 /** A CLI view no command has used for this long is closed. */
 export const CLI_VIEW_IDLE_MS = 10 * 60_000;
@@ -96,7 +105,7 @@ export class CliView {
  * backends stop once nothing else holds them.
  */
 export class CliViews {
-  private readonly views = new Map<string, { view: CliView; lastUsed: number }>();
+  private readonly views = new Map<string, { view: CliView; lastUsed: number; requests: number }>();
   private sweeper: ReturnType<typeof setInterval> | undefined;
 
   constructor(
@@ -108,8 +117,27 @@ export class CliViews {
     return this.views.size;
   }
 
-  /** The view for this directory and environment, created on first use. */
-  get(context: RequestContext): CliView {
+  /** Whether a command is being answered right now. */
+  get busy(): boolean {
+    return [...this.views.values()].some((entry) => entry.requests > 0);
+  }
+
+  /**
+   * Answer a request from the view for its directory and environment, created
+   * on first use. The view stays open until then, however long it takes.
+   */
+  async use<T>(context: RequestContext, answer: (view: CliView) => Promise<T>): Promise<T> {
+    const entry = this.entry(context);
+    entry.requests++;
+    try {
+      return await answer(entry.view);
+    } finally {
+      entry.requests--;
+      entry.lastUsed = this.now();
+    }
+  }
+
+  private entry(context: RequestContext) {
     const env = Object.fromEntries(
       Object.entries(context.env).filter(([name]) => !matchesIgnorePattern(name, VOLATILE_ENV))
     );
@@ -120,19 +148,19 @@ export class CliViews {
       entry = {
         view: this.create({ id: `cli-${key.slice(0, 12)}`, cwd: context.cwd, env: context.env }),
         lastUsed: now,
+        requests: 0,
       };
       this.views.set(key, entry);
       this.startSweeping();
     }
-    entry.lastUsed = now;
-    return entry.view;
+    return entry;
   }
 
   /** Close views idle for longer than the limit. */
   sweep(): void {
     const limit = this.options.idleMs ?? CLI_VIEW_IDLE_MS;
     for (const [key, entry] of this.views) {
-      if (this.now() - entry.lastUsed >= limit) {
+      if (entry.requests === 0 && this.now() - entry.lastUsed >= limit) {
         this.views.delete(key);
         entry.view.close();
       }
@@ -163,6 +191,9 @@ export class CliViews {
   }
 }
 
+/** mcp-cli itself gives up on an answer after 30 seconds. */
+const MAX_LIST_WAIT_MS = 20_000;
+
 /** Build a CLI view over a pool: config from the context, a 15 s tool snapshot. */
 export function cliViewFactory(
   pool: BackendPool,
@@ -173,7 +204,10 @@ export function cliViewFactory(
     new CliView(
       // CLI commands arrive seconds apart; each would otherwise list every
       // backend again.
-      new ClientView(pool, models, services.logger, context, { catalogTtlMs: 15_000 }),
+      new ClientView(pool, models, services.logger, context, {
+        catalogTtlMs: 15_000,
+        catalogMaxWaitMs: MAX_LIST_WAIT_MS,
+      }),
       services,
       models
     );
@@ -181,6 +215,11 @@ export function cliViewFactory(
 
 function failure(id: string, error: unknown): IPCResponse {
   return { id, error: { code: -1, message: error instanceof Error ? error.message : 'Unknown error' } };
+}
+
+/** The `--timeout` a command gave, in seconds; anything unusable leaves the configured limit. */
+function timeoutSeconds(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
 /**
@@ -200,7 +239,8 @@ export class CliRequests {
     }
   ) {}
 
-  async handle(request: IPCRequest): Promise<IPCResponse> {
+  /** `signal` aborts when the command that sent the request has gone away. */
+  async handle(request: IPCRequest, options: { signal?: AbortSignal } = {}): Promise<IPCResponse> {
     const { id, method, params } = request;
     const status = method === 'daemon-status' ? this.options.status() : undefined;
     // A liveness ping must stay cheap: no view, no backends started for it.
@@ -208,8 +248,18 @@ export class CliRequests {
       return { id, result: status };
     }
 
-    const cli = this.options.views.get(request.context ?? this.options.fallbackContext);
-    await cli.view.ready;
+    return this.options.views.use(request.context ?? this.options.fallbackContext, (cli) =>
+      this.answer(cli, request, status, options)
+    );
+  }
+
+  private async answer(
+    cli: CliView,
+    { id, method, params }: IPCRequest,
+    status: Record<string, unknown> | undefined,
+    options: { signal?: AbortSignal }
+  ): Promise<IPCResponse> {
+    await (status ? cli.view.connected() : cli.view.current());
     if (status) {
       // The servers of the shell that asked; the whole pool is in `backends`.
       const servers = cli.view.backends.getServerStatuses();
@@ -223,10 +273,23 @@ export class CliRequests {
         },
       };
     }
+    // Without this a servers.json with a typo answers "no tools found", which
+    // reads as if the tools did not exist.
+    const unusable = method.startsWith('payload-') ? undefined : cli.view.unusableConfig();
+    if (unusable) {
+      return failure(id, new Error(`servers.json cannot be used, so no servers are running.\n${unusable}`));
+    }
     try {
-      const result = await this.dispatch(cli, method, params ?? {});
+      const result = await this.dispatch(cli, method, params ?? {}, {
+        signal: options.signal,
+        timeoutSeconds: timeoutSeconds(params?.timeout),
+      });
       return 'error' in result ? { id, error: result.error } : { id, result: result.result };
     } catch (error) {
+      if (error instanceof CallCancelledError) {
+        this.options.services.logger.info({ method }, 'Request cancelled: mcp-cli disconnected');
+        return failure(id, error);
+      }
       this.options.services.logger.error(
         { method, error: error instanceof Error ? error.message : 'Unknown error' },
         'Request handler error'
@@ -238,7 +301,8 @@ export class CliRequests {
   private async dispatch(
     cli: CliView,
     method: IPCRequest['method'],
-    params: Record<string, unknown>
+    params: Record<string, unknown>,
+    options: CallOptions
   ): Promise<{ result: unknown } | { error: { code: number; message: string } }> {
     const { compressionCache, payloadStore } = this.options.services;
     const { view } = cli;
@@ -254,7 +318,7 @@ export class CliRequests {
               ''
           ),
         }));
-        return { result: { tools, count: tools.length } };
+        return { result: { tools, count: tools.length, ...this.unavailable(cli) } };
       }
 
       case 'search': {
@@ -268,6 +332,7 @@ export class CliRequests {
             count: found.hits.length,
             total: found.total,
             signals: found.signals,
+            ...this.unavailable(cli),
           },
         };
       }
@@ -297,6 +362,7 @@ export class CliRequests {
               tool.description,
               cli.policy()
             ),
+            ...(tool.outputSchema !== undefined ? { outputSchema: tool.outputSchema } : {}),
             ...(tool.title !== undefined ? { title: tool.title } : {}),
             ...(tool.annotations !== undefined ? { annotations: tool.annotations } : {}),
           },
@@ -306,19 +372,20 @@ export class CliRequests {
       case 'call': {
         const serverName = String(params.server || '');
         const toolName = String(params.tool || '');
-        const args = (params.arguments || {}) as Record<string, unknown>;
+        const args = toolArguments(params.arguments);
         const spec = readShapeSpec(params);
         if (!view.backends.isToolExcluded(serverName, toolName)) {
           cli.usage.recordSelection(serverName, toolName);
         }
-        const { output, isError } = await this.executeText(cli, serverName, toolName, args);
+        const executed = await this.executeText(cli, serverName, toolName, args, options);
+        const { isError } = executed;
         if (spec && !isError) {
-          const shaped = await shapeCompletedCall(output, payloadStore, () =>
-            shapeAndStore(output, spec, payloadStore, cli.threshold(), cli.model()?.backend)
+          const shaped = await shapeCallResult(executed, spec, payloadStore, (source) =>
+            shapeAndStore(source, spec, payloadStore, cli.threshold(), cli.model()?.backend)
           );
           return { result: { output: '', isError, payload: shaped.source, shaped } };
         }
-        const captured = payloadStore.capture(output, cli.threshold());
+        const captured = captureCallResult(executed, payloadStore, cli.threshold());
         return { result: { output: captured.output, isError, payload: captured.reference } };
       }
 
@@ -343,10 +410,17 @@ export class CliRequests {
         }
         const { server, tool, arguments: args } = suggestion.proposal;
         cli.usage.recordSelection(server, tool);
-        const { output, isError } = await this.executeText(cli, server, tool, args);
-        const captured = payloadStore.capture(output, cli.threshold());
+        const executed = await this.executeText(cli, server, tool, args, options);
+        const captured = captureCallResult(executed, payloadStore, cli.threshold());
         return {
-          result: { suggestion, ran: { output: captured.output, isError, payload: captured.reference } },
+          result: {
+            suggestion,
+            ran: {
+              output: captured.output,
+              isError: executed.isError,
+              payload: captured.reference,
+            },
+          },
         };
       }
 
@@ -404,10 +478,11 @@ export class CliRequests {
         return {
           result: await runCallScript(
             params.steps as CallScriptStep[],
-            (server, tool, args) => this.executeText(cli, server, tool, args),
+            (server, tool, args) => this.executeText(cli, server, tool, args, options),
             payloadStore,
             threshold,
-            (output, spec) => shapeAndStore(output, spec, payloadStore, threshold, cli.model()?.backend)
+            (output, spec) => shapeAndStore(output, spec, payloadStore, threshold, cli.model()?.backend),
+            { signal: options.signal }
           ),
         };
       }
@@ -425,24 +500,28 @@ export class CliRequests {
     }
   }
 
-  /** Run a backend tool and join its text content. */
+  private unavailable(cli: CliView): { unavailable?: UnavailableServer[] } {
+    const unavailable = cli.view.catalog.unavailable();
+    return unavailable.length > 0 ? { unavailable } : {};
+  }
+
+  /** Run a backend tool and reduce its result to what a terminal can show. */
   private async executeText(
     cli: CliView,
     serverName: string,
     toolName: string,
-    args: Record<string, unknown>
-  ): Promise<{ output: string; isError?: boolean }> {
+    args: Record<string, unknown>,
+    options: CallOptions
+  ): Promise<TextResult> {
     const result = await callToolWithAuthRecovery(
       cli.view.backends,
       this.options.services.logger,
       serverName,
       toolName,
-      args
+      args,
+      options
     );
-    const output = (result.content as Array<{ type: string; text?: string }>)
-      .flatMap((item) => (item.type === 'text' && item.text ? [item.text] : []))
-      .join('\n');
-    return { output, isError: result.isError };
+    return textResult(result, this.options.services.payloadStore);
   }
 
   private async describe(
@@ -538,9 +617,4 @@ export class CliRequests {
       },
     };
   }
-}
-
-/** A compressed or original description cut to ~60 chars for listings. */
-function shortDescription(description: string): string {
-  return description.length > 60 ? description.slice(0, 57) + '...' : description;
 }
