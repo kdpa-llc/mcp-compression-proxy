@@ -231,6 +231,12 @@ async function startDaemon(): Promise<void> {
 
   server.listen(SOCKET_PATH, () => {
     logger.info({ socketPath: SOCKET_PATH }, 'Daemon listening');
+    try {
+      // It may have been given a place that others can reach.
+      fs.chmodSync(SOCKET_PATH, 0o600);
+    } catch (error) {
+      logger.warn({ error }, 'Could not keep the socket to its owner');
+    }
     // Signal readiness by writing a ready marker
     fs.writeFileSync(READY_FILE, String(Date.now()), 'utf-8');
   });
@@ -244,8 +250,7 @@ async function startDaemon(): Promise<void> {
     try {
       await host.closeAll();
       views.closeAll();
-      await pool.close();
-      await models.closeAll();
+      await Promise.all([pool.close(), models.closeAll()]);
       payloadStore.destroy();
     } catch (error) {
       logger.error({ error }, 'Error while shutting down');

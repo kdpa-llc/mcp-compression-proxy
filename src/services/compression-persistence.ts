@@ -61,7 +61,7 @@ export class CompressionPersistence {
    */
   async load(): Promise<Map<string, CachedDescription>> {
     const cache = this.read() ?? new Map<string, CachedDescription>();
-    this.logger.info({ count: cache.size, file: this.cacheFile }, 'Loaded compression cache from disk');
+    this.logger.debug({ count: cache.size, file: this.cacheFile }, 'Loaded compression cache from disk');
     return cache;
   }
 
