@@ -181,7 +181,7 @@ export interface IPCResponse {
 }
 
 export interface CLIConfig {
-  payloadThreshold?: number;   // chars, default 15,000
+  payloadThreshold?: number;   // chars, default 10,000
   autoStartDaemon?: boolean;   // default true
   daemonLogLevel?: string;     // default 'info'
 }
