@@ -235,7 +235,7 @@ flowchart TD
 | `mcp-cli daemon restart`                             | Restart the local daemon                           |
 | `mcp-cli help [command]`                             | All commands, or one of them                       |
 
-Pass call JSON on stdin when shell quoting becomes awkward. `-` stands for it, and waits for however long the JSON takes to arrive:
+Pass call JSON on stdin when shell quoting becomes awkward. `-` stands for it, and waits for however long the JSON takes to arrive. Without it, a tool that takes arguments is not called while the command before it in the pipeline has yet to write any:
 
 ```bash
 echo '{"path":"/tmp/notes.md"}' | mcp-cli call filesystem/read_file -
@@ -323,7 +323,7 @@ Servers and tool patterns from both files are combined. Project-level scalar set
 
 ### Local and remote servers
 
-Each server must define exactly one transport: `command` for local stdio or `url` for Streamable HTTP. `mcpServers` is a list, or an object with each server under its name, as other MCP clients write it; their `disabled` and `httpUrl` are understood too, and their `timeout` in milliseconds limits a call. An entry that starts this proxy itself is refused, since it would start every server again without end.
+Each server must define exactly one transport: `command` for local stdio or `url` for Streamable HTTP. `mcpServers` is a list, or an object with each server under its name, as other MCP clients write it; their `disabled` and `httpUrl` are understood too, and a `timeout` of 1000 or more limits a call, in seconds up to 3600 and in milliseconds above that. An entry that starts this proxy itself is refused, since it would start every server again without end.
 
 ```json
 {

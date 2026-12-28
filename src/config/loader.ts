@@ -189,31 +189,46 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Nobody waits this many seconds for a server to start; other clients write milliseconds. */
-const LEAST_MILLISECONDS = 1000;
+/** Nobody waits this many seconds for a server to start, so it limits calls. */
+const LEAST_CALL_LIMIT = 1000;
+/** Clients that count such a limit in seconds allow an hour; the others mean milliseconds. */
+const MOST_SECONDS = 3600;
+
+function withoutEmpty(entry: Record<string, unknown>, fields: string[]): Record<string, unknown> {
+  const isEmpty = (value: unknown) =>
+    value === '' || (typeof value === 'object' && value !== null && Object.keys(value).length === 0);
+  return Object.fromEntries(
+    Object.entries(entry).filter(([field, value]) => !fields.includes(field) || !isEmpty(value))
+  );
+}
 
 /**
  * Other MCP clients write `mcpServers` as an object, with each server under
- * its name. Some of them turn one off with `disabled`, give calls a `timeout`
- * in milliseconds, or call the address `httpUrl`. Such a file can be used as
- * it is.
+ * its name. Some of them turn one off with `disabled`, call the address
+ * `httpUrl`, fill in fields that do not apply, or give calls a `timeout`, in
+ * seconds or milliseconds. Such a file can be used as it is.
  */
 function withServerList(config: unknown): unknown {
   if (!isRecord(config) || !isRecord(config.mcpServers)) return config;
-  const mcpServers = Object.entries(config.mcpServers).map(([name, server]) => {
-    if (!isRecord(server)) return server;
-    const { disabled, httpUrl, timeout, ...rest } = server;
+  const mcpServers = Object.entries(config.mcpServers).flatMap(([name, server]) => {
+    if (!isRecord(server)) return [server];
+    const { disabled, httpUrl, timeout, ...others } = server;
+    const rest = withoutEmpty(httpUrl === undefined ? others : { ...others, url: httpUrl }, ['command', 'url']);
+    // Turned off before it was complete; it must not stop the others.
+    if (disabled === true && rest.command === undefined && rest.url === undefined) return [];
     const limit =
-      typeof timeout === 'number' && timeout >= LEAST_MILLISECONDS
-        ? { callTimeout: timeout / 1000 }
+      typeof timeout === 'number' && timeout >= LEAST_CALL_LIMIT
+        ? { callTimeout: timeout > MOST_SECONDS ? timeout / 1000 : timeout }
         : timeout !== undefined && { timeout };
-    return {
-      ...(typeof disabled === 'boolean' && { enabled: !disabled }),
-      ...limit,
-      ...rest,
-      ...(httpUrl !== undefined && { url: httpUrl }),
-      name,
-    };
+    return [
+      {
+        // Anything else is left for the warning about fields that do nothing.
+        ...(typeof disabled === 'boolean' ? { enabled: !disabled } : disabled !== undefined && { disabled }),
+        ...limit,
+        ...withoutEmpty(rest, rest.url === undefined ? ['headers'] : ['args', 'env']),
+        name,
+      },
+    ];
   });
   return { ...config, mcpServers };
 }

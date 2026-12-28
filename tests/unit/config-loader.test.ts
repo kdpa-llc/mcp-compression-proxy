@@ -378,18 +378,43 @@ describe('Config Loader', () => {
       expect(() => loadJSONServers({ log })).toThrow('"files" with comand, name');
     });
 
-    it("takes other clients' timeout for what it is: milliseconds a call may take", async () => {
+    it('is not stopped by what other clients leave in such an object', async () => {
+      const mcpServers = {
+        remote: { command: '', url: 'https://docs.example/mcp', args: [], env: {}, autoApprove: true },
+        local: { command: 'x', args: [], headers: {}, url: '' },
+        draft: { disabled: true },
+        blank: { disabled: true, command: '', url: '' },
+        odd: { command: 'x', disabled: 'true' },
+      };
+      writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers }));
+      const { loadJSONServers } = await importLoader();
+      const log = jest.fn();
+      expect(loadJSONServers({ log })?.servers).toEqual([
+        { name: 'remote', url: 'https://docs.example/mcp', autoApprove: true },
+        { name: 'local', command: 'x', args: [] },
+        { name: 'odd', command: 'x', disabled: 'true' },
+      ]);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('"odd" has unrecognized field(s): disabled'));
+
+      // What would be lost still counts as a mistake.
+      const lost = { remote: { url: 'https://docs.example/mcp', env: { TOKEN: 'x' } } };
+      writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers: lost }));
+      expect(() => loadJSONServers({ log })).toThrow('"remote" sets env');
+    });
+
+    it("takes other clients' timeout for what it is: a limit on calls, in seconds or milliseconds", async () => {
       const servers = async (mcpServers: unknown) => {
         writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers }));
         const { loadJSONServers } = await importLoader();
         return loadJSONServers({ log: jest.fn() })?.servers;
       };
-      const copied = { ms: { timeout: 30000 }, own: { timeout: 5000, callTimeout: 7 }, seconds: { timeout: 60 } };
+      const copied = { ms: { timeout: 30000 }, own: { timeout: 5000, callTimeout: 7 }, seconds: { timeout: 60 }, hour: { timeout: 3600 } };
       const commands = Object.entries(copied).map(([name, server]) => [name, { command: 'x', ...server }] as const);
       expect(await servers(Object.fromEntries(commands))).toEqual([
         { name: 'ms', command: 'x', callTimeout: 30 },
         { name: 'own', command: 'x', callTimeout: 7 },
         { name: 'seconds', command: 'x', timeout: 60 },
+        { name: 'hour', command: 'x', callTimeout: 3600 },
       ]);
       // The list is our own form: seconds to start.
       expect(await servers([{ name: 'a', command: 'x', timeout: 1200 }])).toEqual([
