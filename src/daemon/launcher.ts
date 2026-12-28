@@ -172,18 +172,12 @@ async function startOrphan(
   options: { env: NodeJS.ProcessEnv; spawnFn: SpawnFn; platform: NodeJS.Platform; waitMs: number }
 ): Promise<void> {
   // spawn, not fork: fork opens an IPC channel that keeps this process alive.
-  const run = (command: string, args: string[], env = options.env) => {
-    const child = options.spawnFn(command, args, { detached: true, stdio: 'ignore', env });
-    child.unref();
-    return child;
-  };
+  const apart = { detached: true, stdio: 'ignore' } as const;
   // Windows has no such shell, and no init to take the daemon over.
   if (options.platform !== 'win32') {
-    const shell = run('/bin/sh', ['-c', LEAVE_BEHIND], {
-      ...options.env,
-      MCP_DAEMON_NODE: process.execPath,
-      MCP_DAEMON_SCRIPT: script,
-    });
+    const paths = { MCP_DAEMON_NODE: process.execPath, MCP_DAEMON_SCRIPT: script };
+    const shell = options.spawnFn('/bin/sh', ['-c', LEAVE_BEHIND], { ...apart, env: { ...options.env, ...paths } });
+    shell.unref();
     let failed = false;
     const over = new Promise<void>((resolve) => {
       shell.once('exit', () => resolve());
@@ -195,8 +189,10 @@ async function startOrphan(
     await settledWithin(over, options.waitMs);
     if (!failed) return;
   }
+  const daemon = options.spawnFn(process.execPath, [script], { ...apart, env: options.env });
+  daemon.unref();
   // Not found is reported as an event, which would end this process unheard.
-  run(process.execPath, [script]).once('error', () => undefined);
+  daemon.once('error', () => undefined);
 }
 
 /**
