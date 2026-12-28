@@ -293,6 +293,22 @@ describe('CompressionCache', () => {
       expect(cache.invalidate('fs', 'never_seen')).toBe(false);
     });
 
+    it('drops what the same tool shows under other server names, when told its description', () => {
+      cache.saveCompressed('github', 'search', 'Read files.', 'Search code.');
+      cache.saveCompressed('github', 'read', 'Read files.', 'Search code.');
+      cache.saveCompressed('github-old', 'search', 'Search.', 'Search code, slowly.');
+      cache.saveCompressed('hub', 'search', 'No idea of what.');
+
+      expect(cache.invalidate('gh', 'search')).toBe(false);
+      expect(cache.invalidate('gh', 'search', 'Search code.')).toBe(true);
+      expect(cache.getCompressedDescription('gh', 'search', 'Search code.')).toBeUndefined();
+      expect(cache.getAllCached().map(({ serverName, toolName }) => `${serverName}/${toolName}`)).toEqual([
+        'github/read',
+        'github-old/search',
+        'hub/search',
+      ]);
+    });
+
     it('is idempotent', () => {
       cache.saveCompressed('fs', 'read', 'Read a file', 'Original');
 

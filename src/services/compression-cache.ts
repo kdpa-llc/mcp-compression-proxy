@@ -257,18 +257,27 @@ export class CompressionCache {
   /**
    * Drop one tool's cached compression. Returns whether there was one.
    *
+   * With the description its backend serves now, also those that `entryFor`
+   * would show in its place: the same tool under other server names.
+   *
    * Persisting is left to the caller so a batch of invalidations costs a single
    * disk write.
    */
-  invalidate(serverName: string, toolName: string): boolean {
-    const key = cacheKey(serverName, toolName);
+  invalidate(serverName: string, toolName: string, liveOriginal?: string): boolean {
+    const own = cacheKey(serverName, toolName);
+    const dropped = Object.entries(this.cache).filter(
+      ([key, entry]) =>
+        key === own ||
+        (liveOriginal && entry.original === liveOriginal && splitCacheKey(key).toolName === toolName)
+    );
+    if (dropped.length === 0) return false;
 
-    if (!this.cache[key]) return false;
-
-    delete this.cache[key];
-    this.unsaved.set(key, undefined);
+    for (const [key] of dropped) {
+      delete this.cache[key];
+      this.unsaved.set(key, undefined);
+    }
     this.byContent = undefined;
-    this.logger.debug({ serverName, toolName }, 'Invalidated compressed description');
+    this.logger.debug({ serverName, toolName, entries: dropped.length }, 'Invalidated compressed description');
 
     return true;
   }

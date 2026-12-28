@@ -561,10 +561,13 @@ export class CliRequests {
     }
 
     if (action === 'revert') {
-      const reverted = compressionCache
-        .getCacheEntries()
-        .filter(({ serverName, toolName }) => params.all === true || toolKey(serverName, toolName) === params.tool)
-        .filter(({ serverName, toolName }) => compressionCache.invalidate(serverName, toolName))
+      const all = params.all === true;
+      const isWanted = ({ serverName, toolName }: { serverName: string; toolName: string }) =>
+        all || toolKey(serverName, toolName) === params.tool;
+      // One tool may show what was written for it under another server name, with no entry of its own.
+      const live = all ? undefined : tools.find(isWanted);
+      const reverted = [...compressionCache.getCacheEntries().filter(isWanted), ...(live ? [live] : [])]
+        .filter(({ serverName, toolName }) => compressionCache.invalidate(serverName, toolName, live?.description))
         .map(({ serverName, toolName }) => toolKey(serverName, toolName));
       if (reverted.length > 0) await compressionCache.saveToDisk();
       return { result: { reverted } };

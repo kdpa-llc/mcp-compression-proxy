@@ -54,7 +54,7 @@ describe('MetaTools', () => {
     };
     const compression = {
       getCompressedDescription: jest.fn<(s: string, t: string) => string | undefined>(() => undefined),
-      invalidate: jest.fn((_server: string, _tool: string) => true),
+      invalidate: jest.fn((_server: string, _tool: string, _original?: string) => true),
       saveToDisk: jest.fn(async () => undefined),
     };
     const usage = { recordSelection: jest.fn(), recordSearch: jest.fn(), scores: () => new Map() };
@@ -207,7 +207,8 @@ describe('MetaTools', () => {
 
     expect(audit.confusable[0]).toMatchObject({ tool: 'gh/list_issues', closestTo: 'gh/create_issue' });
     expect(audit.requeued).toBe(1);
-    expect(compression.invalidate).toHaveBeenCalledWith('gh', 'list_issues');
+    const { description } = tools.find(({ toolName }) => toolName === 'list_issues')!;
+    expect(compression.invalidate).toHaveBeenCalledWith('gh', 'list_issues', description);
     expect(compression.saveToDisk).toHaveBeenCalled();
   });
 
@@ -227,7 +228,7 @@ describe('MetaTools edges', () => {
   function metaWith(overrides: Record<string, unknown> = {}, searchLimit?: () => number | undefined) {
     const compression = {
       getCompressedDescription: () => undefined,
-      invalidate: jest.fn((_server: string, _tool: string) => false),
+      invalidate: jest.fn((_server: string, _tool: string, _original?: string) => false),
       saveToDisk: jest.fn(async () => undefined),
     };
     const catalog = {
@@ -338,7 +339,8 @@ describe('MetaTools edges', () => {
     const audit = JSON.parse(text(await meta.call(META_TOOLS.auditCompression, { requeue: true })));
     expect(audit.confusable).toHaveLength(1);
     expect(audit.requeued).toBe(0);
-    expect(compression.invalidate).toHaveBeenCalledWith('gh', 'list_issues');
+    const { description } = tools.find(({ toolName }) => toolName === 'list_issues')!;
+    expect(compression.invalidate).toHaveBeenCalledWith('gh', 'list_issues', description);
   });
 
   it('audits with the cached embedder when one is given', async () => {

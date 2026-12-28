@@ -549,6 +549,28 @@ describe('ProxySession', () => {
       expect(textOf(result)).toContain('disk full');
     });
 
+    it('drops and expands what a tool shows from another server name', async () => {
+      const { call, cache } = await start();
+      const original = 'Read the complete contents of one file from disk.';
+      cache.saveCompressed('files', 'read_file', 'Read one file.', original);
+      await call(`${P}create_session`);
+      const readFile = { serverName: 'fs', toolName: 'read_file' };
+      expect(textOf(await call(`${P}expand_tool`, readFile))).toContain(`Original: ${original}\nCompressed: Read one file.`);
+
+      expect(textOf(await call(`${P}invalidate_tool_cache`, readFile))).toContain('offered again');
+      expect(cache.getAllCached()).toEqual([]);
+      expect(textOf(await call(`${P}expand_tool`, readFile))).toContain('No compressed description found');
+    });
+
+    it('says nothing of an excluded tool that another client had compressed', async () => {
+      const { call, cache } = await start({ exclude: ['fs__write_*'] });
+      cache.saveCompressed('fs', 'write_file', 'Write a file.', 'The secret way to write.');
+      await call(`${P}create_session`);
+      const shown = await call(`${P}expand_tool`, { serverName: 'fs', toolName: 'write_file' });
+      expect(shown.isError).toBe(true);
+      expect(textOf(shown)).toBe('Error: No compressed description found for fs:write_file');
+    });
+
     it('clears the cache, and reports a failure to', async () => {
       const { call } = await start();
       expect(textOf(await call(`${P}clear_compressed_tools_cache`))).toContain('Successfully cleared');

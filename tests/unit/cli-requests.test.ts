@@ -277,19 +277,20 @@ describe('CliRequests', () => {
     expect(requeued.requeued).toBe(requeued.confusable.length);
   }, 20000);
 
-  it('counts only the re-queues that dropped a stored compression', async () => {
+  it('re-queues a confusable compression that was made under another server name', async () => {
     const { ask, fixture } = setup(mockConfig({ mcpServers: [
       { name: 'mock', command: process.execPath, args: [MOCK_SERVER], env: { MOCK_TOOL_COUNT: '2' } },
     ] }));
-    // Stored under another server's name, so the audit matches it by content
-    // but there is nothing under mock/tool_000 to drop.
+    // Nothing is stored under mock/tool_000: this one is shown there because
+    // the same tool, by its description, goes by another server name elsewhere.
     const original =
       'Original verbose description for tool_000, long enough that compressing it would visibly change the character count reported by the coverage numbers.';
     fixture.compressionCache.saveCompressed('other', 'tool_000', 'Tool 001 thing.', original);
 
     const audit = (await ask('audit', { requeue: true })).result as { requeued: number; confusable: unknown[] };
     expect(audit.confusable.length).toBeGreaterThan(0);
-    expect(audit.requeued).toBe(0);
+    expect(audit.requeued).toBe(audit.confusable.length);
+    expect(fixture.compressionCache.getCompressedDescription('mock', 'tool_000', original)).toBeUndefined();
   }, 20000);
 
   it('lists, describes and calls a tool that says little', async () => {
@@ -322,8 +323,19 @@ describe('CliRequests', () => {
     expect((await ask('describe', { action: 'revert', tool: 'mock/tool_000' })).result).toEqual({
       reverted: ['mock/tool_000'],
     });
+    // One that is shown under this name, and stored under another.
+    const { description } = (await ask('info', { server: 'mock', tool: 'tool_001' })).result as { description: string };
+    fixture.compressionCache.saveCompressed('other', 'tool_001', 'x', description);
+    expect((await ask('describe', { action: 'revert', tool: 'mock/tool_001' })).result).toEqual({
+      reverted: ['mock/tool_001'],
+    });
+    expect(fixture.compressionCache.getAllCached()).toEqual([]);
+
     fixture.compressionCache.saveCompressed('mock', 'tool_001', 'x', 'y');
-    expect((await ask('describe', { action: 'revert', all: true })).result).toEqual({ reverted: ['mock/tool_001'] });
+    fixture.compressionCache.saveCompressed('other', 'tool_001', 'x', 'y');
+    expect((await ask('describe', { action: 'revert', all: true })).result).toEqual({
+      reverted: ['mock/tool_001', 'other/tool_001'],
+    });
     expect((await ask('describe', { action: 'revert', tool: 'nope' })).result).toEqual({ reverted: [] });
     expect((await ask('describe', { action: 'dance' })).error?.message).toContain('Unknown describe action');
   }, 20000);

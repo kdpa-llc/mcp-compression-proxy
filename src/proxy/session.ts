@@ -178,7 +178,7 @@ export class ProxySession {
           compressionCache.getCompressedDescription(server, tool, original),
         applySchemaDescriptions: <T>(server: string, tool: string, schema: T, original?: string) =>
           compressionCache.applySchemaDescriptions(server, tool, schema, original, this.displayPolicy()),
-        invalidate: (server, tool) => compressionCache.invalidate(server, tool),
+        invalidate: (server, tool, original) => compressionCache.invalidate(server, tool, original),
         saveToDisk: () => compressionCache.saveToDisk(),
       },
       payloadStore,
@@ -771,11 +771,17 @@ export class ProxySession {
     );
   }
 
+  /** A tool's description as its server gives it now; undefined for one it hides or cannot be asked for. */
+  private async liveDescription(serverName: string, toolName: string): Promise<string | undefined> {
+    const tool = await this.view.catalog.find(serverName, toolName).catch(() => undefined);
+    return tool?.description;
+  }
+
   private async invalidateToolCache(args: ToolArgs): Promise<CallToolResult> {
     const { serverName, toolName } = args as { serverName: string; toolName: string };
     const cache = this.services.compressionCache;
 
-    if (!cache.invalidate(serverName, toolName)) {
+    if (!cache.invalidate(serverName, toolName, await this.liveDescription(serverName, toolName))) {
       return text(`No cached compression found for ${serverName}:${toolName}. Nothing to invalidate.`);
     }
 
@@ -797,25 +803,31 @@ export class ProxySession {
     );
   }
 
-  private expandTool(args: ToolArgs): CallToolResult {
+  private async expandTool(args: ToolArgs): Promise<CallToolResult> {
     const { serverName, toolName } = args as { serverName: string; toolName: string };
     const cache = this.services.compressionCache;
+    const sessionId = this.currentSessionId;
 
-    if (!this.currentSessionId) {
+    if (!sessionId) {
       return text(
         'Error: No active session. Create a session first with mcp-compression-proxy__create_session.',
         true
       );
     }
-    if (!cache.hasCompressed(serverName, toolName)) {
+    const live = await this.liveDescription(serverName, toolName);
+    // The cache is shared: what is excluded here may have been compressed for another client.
+    if (
+      this.view.backends.isToolExcluded(serverName, toolName) ||
+      !cache.hasCompressed(serverName, toolName, live)
+    ) {
       return text(`Error: No compressed description found for ${serverName}:${toolName}`, true);
     }
 
-    this.sessions.expandTool(this.currentSessionId, serverName, toolName);
-    const original = cache.getOriginalDescription(serverName, toolName);
-    const compressed = cache.getCompressedDescription(serverName, toolName);
+    this.sessions.expandTool(sessionId, serverName, toolName);
+    const original = cache.getOriginalDescription(serverName, toolName, live);
+    const compressed = cache.getCompressedDescription(serverName, toolName, live);
     return text(
-      `Tool ${serverName}:${toolName} expanded in session ${this.currentSessionId}.\n\nOriginal: ${original}\nCompressed: ${compressed}`
+      `Tool ${serverName}:${toolName} expanded in session ${sessionId}.\n\nOriginal: ${original}\nCompressed: ${compressed}`
     );
   }
 
