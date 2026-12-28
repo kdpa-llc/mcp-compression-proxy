@@ -5,6 +5,8 @@ import type {
 } from '../types/compression.js';
 import type { CacheMetrics } from '../types/compression.js';
 import type { Logger } from 'pino';
+import type { SampledDescription } from './compression-sampler.js';
+import type { ObservedTool } from './stats-service.js';
 import { CompressionPersistence, cacheKey, splitCacheKey } from './compression-persistence.js';
 import { matchesIgnorePattern } from '../config/loader.js';
 import type { CompressionFallbackBehavior } from '../config/schema.js';
@@ -24,6 +26,8 @@ export class CompressionCache {
   private cache: CompressedToolCache = {};
   /** Entries by tool name and original description; rebuilt after any change. */
   private byContent: Map<string, CachedDescription> | undefined;
+  /** What changed here since the last save; the file has other writers. */
+  private unsaved = new Map<string, CachedDescription | undefined>();
   private logger: Logger;
   private persistence: CompressionPersistence;
   private noCompressPatterns: string[] = [];
@@ -127,9 +131,7 @@ export class CompressionCache {
     options: { kind?: CachedDescription['kind']; parameters?: Record<string, string> } = {}
   ): void {
     const key = cacheKey(serverName, toolName);
-    this.byContent = undefined;
-
-    this.cache[key] = {
+    const entry: CachedDescription = {
       original: originalDescription,
       compressed: compressedDescription,
       compressedAt: new Date().toISOString(),
@@ -138,6 +140,9 @@ export class CompressionCache {
         ? { parameters: { ...options.parameters } }
         : {}),
     };
+    this.cache[key] = entry;
+    this.unsaved.set(key, entry);
+    this.byContent = undefined;
 
     this.logger.debug(
       { serverName, toolName },
@@ -145,10 +150,20 @@ export class CompressionCache {
     );
   }
 
+  /** Save what was written for some of these tools, each next to the description its server gives now. */
+  saveDescriptions(written: SampledDescription[], tools: ObservedTool[]): void {
+    const originals = new Map(
+      tools.map((tool) => [cacheKey(tool.serverName, tool.toolName), tool.description])
+    );
+    for (const { serverName, toolName, description } of written) {
+      this.saveCompressed(serverName, toolName, description, originals.get(cacheKey(serverName, toolName)));
+    }
+  }
+
   /**
    * Get description for a tool (session-aware)
    * - If tool matches noCompress pattern: always use original (display-only bypass)
-   * - If tool is expanded in session: use original
+   * - If tool is expanded in session: use original, as its server gives it now
    * - If compressed exists: use compressed
    * - Otherwise: apply the configured fallback behavior
    */
@@ -169,7 +184,7 @@ export class CompressionCache {
 
     // If tool is expanded in session, use original description
     if (isExpandedInSession) {
-      return entry?.original || originalDescription;
+      return originalDescription ?? entry?.original;
     }
 
     const compressed = entry?.compressed;
@@ -254,17 +269,27 @@ export class CompressionCache {
   /**
    * Drop one tool's cached compression. Returns whether there was one.
    *
+   * With the description its backend serves now, also those that `entryFor`
+   * would show in its place: the same tool under other server names.
+   *
    * Persisting is left to the caller so a batch of invalidations costs a single
    * disk write.
    */
-  invalidate(serverName: string, toolName: string): boolean {
-    const key = cacheKey(serverName, toolName);
+  invalidate(serverName: string, toolName: string, liveOriginal?: string): boolean {
+    const own = cacheKey(serverName, toolName);
+    const dropped = Object.entries(this.cache).filter(
+      ([key, entry]) =>
+        key === own ||
+        (liveOriginal && entry.original === liveOriginal && splitCacheKey(key).toolName === toolName)
+    );
+    if (dropped.length === 0) return false;
 
-    if (!this.cache[key]) return false;
-
-    delete this.cache[key];
+    for (const [key] of dropped) {
+      delete this.cache[key];
+      this.unsaved.set(key, undefined);
+    }
     this.byContent = undefined;
-    this.logger.debug({ serverName, toolName }, 'Invalidated compressed description');
+    this.logger.debug({ serverName, toolName, entries: dropped.length }, 'Invalidated compressed description');
 
     return true;
   }
@@ -363,6 +388,7 @@ export class CompressionCache {
    * Clear all compressed descriptions
    */
   clear(): void {
+    for (const key of Object.keys(this.cache)) this.unsaved.set(key, undefined);
     this.cache = {};
     this.byContent = undefined;
     this.logger.info('Cleared compression cache');
@@ -394,12 +420,14 @@ export class CompressionCache {
   }
 
   /**
-   * Save cache to disk
+   * Save what changed to disk, and take over what other proxies saved there.
+   * What could not be saved stays for the next time.
    */
   async saveToDisk(): Promise<void> {
-    // Convert cache object to Map
-    const cacheMap = new Map(Object.entries(this.cache));
-    await this.persistence.save(cacheMap);
+    const saved = this.persistence.save(new Map(Object.entries(this.cache)), this.unsaved);
+    this.cache = Object.fromEntries(saved);
+    this.unsaved.clear();
+    this.byContent = undefined;
   }
 
   /**
@@ -408,6 +436,7 @@ export class CompressionCache {
   async clearAll(): Promise<void> {
     this.clear();
     await this.persistence.clear();
+    this.unsaved.clear();
   }
 
   /**

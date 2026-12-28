@@ -46,8 +46,27 @@ describe('shaped calls', () => {
     const shaped = await shapeAndStore(big, { want: [{ name: 'string' }] }, payloads, 100);
 
     expect(shaped.data).toBeUndefined();
-    expect(shaped.shapedPayload?.id).toBeDefined();
-    expect(shaped.meta.notes.join(' ')).toContain('stored as a payload');
+    // Not a bare id: where the answer begins, and the command for the rest of it.
+    const { id, chars } = shaped.shapedPayload!;
+    const answer = payloads.read(id, { all: true }).content;
+    expect(JSON.parse(answer)).toHaveLength(50);
+    expect(shaped.shapedPayload).toEqual({
+      id,
+      chars,
+      shown: 20,
+      start: answer.slice(0, 20),
+      next: `mcp-cli output read ${id} 20`,
+    });
+    expect(shaped.meta.notes.join(' ')).toContain('shapedPayload has its beginning and the call for the rest');
+  });
+
+  it('says how to read on in the terms of whoever asked', async () => {
+    const payloads = store();
+    const reader = { read: (id: string, offset: number) => ({ tool: 'read', arguments: { id, offset } }), others: '' };
+    const big = JSON.stringify(Array.from({ length: 50 }, (_unused, id) => ({ id })));
+    const shaped = await shapeAndStore(big, { want: [{ id: 'integer' }] }, payloads, 100, undefined, reader);
+    const { id } = shaped.shapedPayload!;
+    expect(shaped.shapedPayload?.next).toEqual({ tool: 'read', arguments: { id, offset: 20 } });
   });
 });
 
@@ -151,7 +170,15 @@ describe('a finished call whose output is not all data', () => {
     const long = 'note '.repeat(200);
     const shaped = await shape(resultOf(rows(1), long));
     expect(shaped).not.toHaveProperty('text');
-    expect(read(shaped.textPayload?.id)).toBe(long);
+    const { id } = shaped.textPayload!;
+    expect(read(id)).toBe(long);
+    expect(shaped.textPayload).toEqual({
+      id,
+      chars: 1000,
+      shown: 500,
+      start: long.slice(0, 500),
+      next: `mcp-cli output read ${id} 500`,
+    });
 
     const { capture } = payloads;
     jest.spyOn(payloads, 'capture').mockImplementation((output, threshold) => {
@@ -165,21 +192,55 @@ describe('a finished call whose output is not all data', () => {
     const small = resultOf(rows(1), 'Found 1');
     expect(captureCallResult(small, payloads, 1000)).toEqual({ output: small.output });
 
-    const large = captureCallResult(resultOf(rows(50), 'Found 50'), payloads, 1000);
-    expect(large.output).toMatch(/^Found 50\n/);
-    expect(JSON.parse(read(large.reference?.id))).toEqual(rows(50));
-    expect(captureCallResult(resultOf(rows(50), ''), payloads, 1000).output).not.toMatch(/^\n/);
+    const large = captureCallResult(resultOf(rows(80), 'Found 80'), payloads, 1000);
+    const id = large.reference?.id;
+    // What the tool said, the beginning of its data, and the command for the rest.
+    expect(large.output.split('\n')).toEqual([
+      'Found 80',
+      JSON.stringify(rows(80)).slice(0, 200),
+      expect.stringMatching(new RegExp(`^\\[Output saved to .*; 200 shown\\. Rest: mcp-cli output read ${id} 200\\]$`)),
+    ]);
+    expect(JSON.parse(read(id))).toEqual(rows(80));
+    expect(captureCallResult(resultOf(rows(80), ''), payloads, 1000).output).not.toMatch(/^\n/);
 
-    const wordy = captureCallResult(resultOf(rows(1), 'word '.repeat(300)), payloads, 1000);
+    const wordy = captureCallResult(resultOf(rows(1), 'word '.repeat(400)), payloads, 1000);
     expect(wordy.output).toContain(JSON.stringify(rows(1)));
-    expect(read(wordy.reference?.id)).toBe('word '.repeat(300));
+    expect(read(wordy.reference?.id)).toBe('word '.repeat(400));
 
-    // Each part would fit, but not both.
+    // Each part would fit, but not both: of the second there is what the first leaves room for.
     const both = captureCallResult(resultOf({ copy: 'x'.repeat(900) }, 'x'.repeat(900)), payloads, 1000);
     expect(both.output.length).toBeLessThan(1500);
+    expect(both.output).toContain('; 100 shown.');
     expect(JSON.parse(read(both.reference?.id))).toEqual({ copy: 'x'.repeat(900) });
 
     const plain = captureCallResult({ output: 'x'.repeat(2000) }, payloads, 1000);
     expect(read(plain.reference?.id)).toHaveLength(2000);
+  });
+
+  it('comes whole up to the threshold, data and text alike', () => {
+    const plain = { output: 'x'.repeat(1000) };
+    expect(captureCallResult(plain, payloads, 1000)).toEqual(plain);
+    expect(captureCallResult({ output: 'x'.repeat(1001) }, payloads, 1000).reference?.chars).toBe(1001);
+    const data = resultOf(rows(30), 'Found 30');
+    const { length } = data.output;
+    expect(captureCallResult(data, payloads, length)).toEqual({ output: data.output });
+    expect(captureCallResult(data, payloads, length - 2).reference).toBeDefined();
+  });
+
+  it('comes whole when it cannot be stored: the call was made', () => {
+    jest.spyOn(payloads, 'capture').mockImplementation(() => {
+      throw new Error('ENOSPC: no space left on device');
+    });
+    for (const result of [resultOf(rows(80), 'Found 80'), { output: 'x'.repeat(2000) }]) {
+      expect(captureCallResult(result, payloads, 1000)).toEqual({ output: result.output });
+    }
+  });
+
+  it('comes whole at any length from a tool whose answers are read in full', () => {
+    const long = { output: 'x'.repeat(5000), whole: true };
+    expect(captureCallResult(long, payloads, 1000)).toEqual({ output: long.output });
+    const marked = textResult({ content: [{ type: 'text', text: 'x'.repeat(5000) }] }, payloads, true);
+    expect(marked).toEqual({ output: long.output, text: long.output, isError: undefined, whole: true });
+    expect(textResult({ content: [{ type: 'text', text: 'short' }] }, payloads)).not.toHaveProperty('whole');
   });
 });

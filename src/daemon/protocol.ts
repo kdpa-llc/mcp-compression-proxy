@@ -10,6 +10,9 @@ import { LineSplitter, MAX_MESSAGE_BYTES } from '../utils/line-splitter.js';
  * after `attached` the connection carries MCP JSON-RPC in both directions,
  * exactly as stdio would. A first line that is not an attach request is the
  * mcp-cli request protocol, served as before.
+ *
+ * A client may run for weeks, and goes on with the daemons of later releases.
+ * Raise this number when one of them could no longer understand it, or it them.
  */
 export const ATTACH_PROTOCOL = 1;
 
@@ -20,13 +23,28 @@ export const ATTACH_PROTOCOL = 1;
  */
 export const INPUT_ENDED = 'notifications/mcp-compression-proxy/input_ended';
 
+/**
+ * A notification that tells the connector what its client was last shown: a
+ * digest of the tools per server. Kept from the client, and handed to the next
+ * session if this one is lost, so that it knows whether they have changed.
+ */
+export const TOOLS_SHOWN = 'notifications/mcp-compression-proxy/tools_shown';
+
+/** What a session that takes over from a lost one is told. */
+export interface Resume {
+  /** From TOOLS_SHOWN; undefined for a client that has not listed its tools. */
+  shown?: Record<string, string>;
+}
+
 export interface AttachRequest {
   type: 'attach';
   protocol: number;
-  /** The connector's package version; the daemon serves only its own. */
+  /** The connector's package version; a new client is served only by a daemon of its own. */
   version: string;
   cwd: string;
   env: Record<string, string>;
+  /** Set when the client had a session before, with a daemon that went away. */
+  resume?: Resume;
 }
 
 export type AttachReply =
@@ -78,6 +96,7 @@ export function readLine(
     const finish = (error?: Error, result?: { line: string; rest: Buffer }) => {
       stream.off('data', onData);
       stream.off('end', onEnd);
+      stream.off('close', onEnd);
       stream.off('error', onError);
       if (timer) clearTimeout(timer);
       stream.pause();
@@ -101,6 +120,8 @@ export function readLine(
     }
     stream.on('data', onData);
     stream.on('end', onEnd);
+    // All that is heard of a connection this side gave up.
+    stream.on('close', onEnd);
     stream.on('error', onError);
     stream.resume();
   });

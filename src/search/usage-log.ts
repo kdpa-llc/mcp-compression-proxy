@@ -1,4 +1,6 @@
-import { appendFileSync, closeSync, openSync, readSync, renameSync, statSync, writeFileSync } from 'fs';
+import { appendFileSync, closeSync, mkdirSync, openSync, readSync, statSync } from 'fs';
+import { dirname } from 'path';
+import { replacePrivateFile } from '../utils/private-file.js';
 import { tokenize } from './text.js';
 
 /**
@@ -53,15 +55,6 @@ export function toolKey(server: string, tool: string): string {
 }
 
 /**
- * Learns from the search -> info/call sequence the CLI produces anyway.
- *
- * A search followed by using one of its results is a labelled example of
- * which tool a query meant. Recorded locally (owner-only file) and only when
- * enabled, the pairs give two things: a boost for tools that past queries
- * with the same words ended up choosing, and real numbers for how often the
- * chosen tool was ranked first or in the top five.
- */
-/**
  * The part of the file already read. The native proxy and the mcp-cli daemon
  * append to the same file, so each reads on from here to see the other's
  * choices; a new inode means the file was rewritten and is read again.
@@ -73,6 +66,15 @@ interface ReadPosition {
   lines: number;
 }
 
+/**
+ * Learns from the search -> info/call sequence the CLI produces anyway.
+ *
+ * A search followed by using one of its results is a labelled example of
+ * which tool a query meant. Recorded locally (owner-only file) and only when
+ * enabled, the pairs give two things: a boost for tools that past queries
+ * with the same words ended up choosing, and real numbers for how often the
+ * chosen tool was ranked first or in the top five.
+ */
 export class UsageLog {
   private readonly recent: RecentSearch[] = [];
   private records: UsageRecord[] = [];
@@ -138,6 +140,7 @@ export class UsageLog {
   private append(record: UsageRecord): UsageRecord {
     try {
       // mode applies on creation; umask can only tighten it.
+      mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
       appendFileSync(this.filePath, JSON.stringify(record) + '\n', { mode: 0o600 });
       this.trimIfNeeded();
     } catch {
@@ -150,19 +153,14 @@ export class UsageLog {
   }
 
   /**
-   * Rewrite the file with only the newest records once it has grown well past
-   * the bound. Written beside it and renamed over it, so a reader never sees
-   * half a file; a choice another process appends between the read and the
-   * rename is lost, which learning can afford.
+   * Replace the file with only the newest records once it has grown well past
+   * the bound. A choice another process appends in between is lost, which
+   * learning can afford.
    */
   private trimIfNeeded(): void {
     const records = this.load();
     if (!this.position || this.position.lines <= MAX_USAGE_RECORDS + USAGE_TRIM_SLACK) return;
-    const temp = `${this.filePath}.${process.pid}.tmp`;
-    writeFileSync(temp, records.map((entry) => JSON.stringify(entry)).join('\n') + '\n', {
-      mode: 0o600,
-    });
-    renameSync(temp, this.filePath);
+    replacePrivateFile(this.filePath, records.map((entry) => JSON.stringify(entry) + '\n').join(''));
   }
 
   /**

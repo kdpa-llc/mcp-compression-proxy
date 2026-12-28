@@ -56,7 +56,12 @@ export function lastGoodConfig(
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (message !== lastError) {
-        logger.warn({ error: message }, 'Config could not be read; keeping the previous one');
+        logger.warn(
+          { error: message },
+          last
+            ? 'The configuration cannot be used; keeping the previous one'
+            : 'The configuration cannot be used; no servers run until it is corrected'
+        );
         lastError = message;
         onError?.(message);
       }

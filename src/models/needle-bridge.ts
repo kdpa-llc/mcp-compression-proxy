@@ -2,7 +2,7 @@ import { spawn, type ChildProcess, type SpawnOptions } from 'child_process';
 import { createInterface } from 'readline';
 import type { Logger } from 'pino';
 import type { ModelConfig } from '../config/schema.js';
-import { LONGEST_TIMEOUT_MS } from '../utils/settled-within.js';
+import { LONGEST_TIMEOUT_MS, settledWithin } from '../utils/settled-within.js';
 import type {
   ModelBackend,
   ModelCall,
@@ -17,6 +17,8 @@ export const DEFAULT_MODEL_IDLE_TIMEOUT_SECONDS = 600;
 const START_FAILURE_BACKOFF_MS = 60_000;
 /** Loading the engine and weights takes seconds; allow more than one request. */
 const START_TIMEOUT_FLOOR_MS = 120_000;
+/** What a process gets to stop by itself; one blocked in native code may never react. */
+const STOP_GRACE_MS = 1_000;
 
 type SpawnFn = (command: string, args: string[], options: SpawnOptions) => ChildProcess;
 
@@ -58,7 +60,8 @@ function decodeVector(encoded: string): Float32Array {
  * The process starts on first use, is shared by concurrent requests, and
  * stops after `idleTimeout` seconds without work. While idle it is unref'd so
  * it never keeps the proxy alive; a failed start is remembered for a minute
- * so a missing Python package costs one error, not one spawn per search.
+ * so a missing Python package costs one error, not one spawn per search. A
+ * process that stops answering is replaced by the next request.
  */
 export class NeedleBridge implements ModelBackend {
   readonly name = 'needle';
@@ -67,7 +70,11 @@ export class NeedleBridge implements ModelBackend {
   private cancelStart: (() => void) | undefined;
   private closeOutput: (() => void) | undefined;
   private readonly pending = new Map<number, Pending>();
+  /** Processes told to stop that are still there. */
+  private readonly stopping = new Set<Promise<void>>();
   private nextId = 1;
+  /** Answers received so far, also those that came too late. */
+  private answers = 0;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private startFailure: { at: number; message: string } | undefined;
   private closed = false;
@@ -147,8 +154,7 @@ export class NeedleBridge implements ModelBackend {
         clearTimeout(startTimer);
         this.cancelStart = undefined;
         lines?.close();
-        child.stdin?.end();
-        child.kill();
+        this.end(child);
         reject(error);
       };
       const fail = (message: string) => {
@@ -170,11 +176,13 @@ export class NeedleBridge implements ModelBackend {
       child.on('error', (error) => fail(error.message));
       // Writing to a bridge that has just died raises EPIPE on stdin; with no
       // listener that is an uncaught exception that would take the proxy
-      // down. The exit handler already rejects whatever was in flight.
+      // down. The close handler already rejects whatever was in flight.
       child.stdin?.on('error', (error) => {
         this.logger.debug({ error: error.message }, 'Local model bridge stdin closed');
       });
-      child.on('exit', (code, signal) => {
+      // Not 'exit', which may come before the last lines were read, such as
+      // the one that says why the model could not be loaded.
+      child.on('close', (code, signal) => {
         fail(`bridge exited during startup (${signal ?? `code ${code}`})`);
         lines?.close();
         this.handleExit(child, code, signal);
@@ -221,6 +229,7 @@ export class NeedleBridge implements ModelBackend {
   }
 
   private handleResponse(message: Record<string, unknown>): void {
+    this.answers += 1;
     const id = message.id as number;
     const pending = this.pending.get(id);
     if (!pending) return;
@@ -246,12 +255,15 @@ export class NeedleBridge implements ModelBackend {
     this.closeOutput?.();
     this.closeOutput = undefined;
     clearTimeout(this.idleTimer);
-    const error = new Error(`Local model bridge exited (${signal ?? `code ${code}`})`);
-    for (const [id, pending] of this.pending) {
+    this.rejectPending(`Local model bridge exited (${signal ?? `code ${code}`})`);
+  }
+
+  private rejectPending(message: string): void {
+    for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
-      pending.reject(error);
-      this.pending.delete(id);
+      pending.reject(new Error(message));
     }
+    this.pending.clear();
   }
 
   /** Keep the process referenced only while there is work in flight. */
@@ -287,11 +299,20 @@ export class NeedleBridge implements ModelBackend {
     this.setReferenced(true);
 
     const id = this.nextId++;
+    const answersBefore = this.answers;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`Local model request timed out after ${this.timeoutMs / 1000}s`));
-        this.afterSettle();
+        // The bridge takes one request at a time. If it answered others in the
+        // meantime it was only busy; if not, everything sent to it waits in vain.
+        if (this.answers === answersBefore) {
+          this.logger.warn('Local model bridge stopped answering; the next request starts another');
+          this.stopChild();
+          this.rejectPending('Local model bridge stopped answering');
+        } else {
+          this.afterSettle();
+        }
       }, this.timeoutMs);
 
       this.pending.set(id, {
@@ -327,22 +348,37 @@ export class NeedleBridge implements ModelBackend {
   private stopChild(): void {
     const child = this.child;
     if (!child) return;
+    this.setReferenced(false);
     this.child = undefined;
     this.closeOutput?.();
     this.closeOutput = undefined;
-    child.stdin?.end();
-    child.kill();
+    clearTimeout(this.idleTimer);
+    this.end(child);
   }
 
+  /** Tell a process to stop, and end it if it does not. */
+  private end(child: ChildProcess): void {
+    const gone = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+    child.stdin?.end();
+    child.kill();
+    // One that never started, or has ended already, will not say so again.
+    if (child.exitCode !== null || child.signalCode !== null) return;
+
+    const force = setTimeout(() => child.kill('SIGKILL'), STOP_GRACE_MS);
+    force.unref?.();
+    const stopped = gone.then(() => {
+      clearTimeout(force);
+      this.stopping.delete(stopped);
+    });
+    this.stopping.add(stopped);
+  }
+
+  /** Resolves once no process is left, so that the proxy may exit. */
   async close(): Promise<void> {
     this.closed = true;
     this.cancelStart?.();
-    clearTimeout(this.idleTimer);
-    for (const [id, pending] of this.pending) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error('Model bridge is closed'));
-      this.pending.delete(id);
-    }
+    this.rejectPending('Model bridge is closed');
     this.stopChild();
+    await settledWithin(Promise.all(this.stopping), STOP_GRACE_MS * 2);
   }
 }

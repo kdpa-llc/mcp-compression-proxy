@@ -1,16 +1,6 @@
 #!/usr/bin/env node
 
-import { spawn } from 'child_process';
-import {
-  existsSync,
-  fstatSync,
-  readFileSync,
-  unlinkSync,
-  statSync,
-  openSync,
-  readSync,
-  closeSync,
-} from 'fs';
+import { existsSync, fstatSync, readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { homedir } from 'os';
@@ -21,6 +11,8 @@ import {
   getDaemonRuntimePaths,
   type DaemonRuntimePaths,
 } from './runtime-paths.js';
+import { isAlive, isDaemon, launchDaemon, removeDaemonFiles } from '../daemon/launcher.js';
+import { LogReader } from '../daemon/log-file.js';
 import { asksForHelp, asksForVersion } from '../proxy/command-line.js';
 import { VERSION } from '../version.js';
 import {
@@ -87,7 +79,7 @@ Usage:
                                         Install the mcp-cli skill for your agent
   mcp-cli doctor                       Check config and backend health
   mcp-cli daemon start                 Start the background daemon
-  mcp-cli daemon stop                  Stop the daemon
+  mcp-cli daemon stop                  Stop the daemon until a command or client needs it
   mcp-cli daemon restart               Restart the daemon
   mcp-cli daemon status                Show daemon status
   mcp-cli daemon logs [-n N] [-f]      Show daemon logs (default: last 50)
@@ -100,10 +92,7 @@ Options:
   --no-auto-start      Don't auto-start daemon
 `.trim();
 
-/**
- * Start the daemon as a background process.
- * Spawns the daemon.ts module with detached: true.
- */
+/** Start the daemon as a background process and wait until it answers. */
 async function startDaemon(runtimePaths: DaemonRuntimePaths): Promise<boolean> {
   if (isManagedRouterConfigured(runtimePaths.baseDir)) {
     console.error(
@@ -111,9 +100,7 @@ async function startDaemon(runtimePaths: DaemonRuntimePaths): Promise<boolean> {
     );
     return false;
   }
-  const __filename = fileURLToPath(import.meta.url);
-  const __dirname = dirname(__filename);
-  const daemonScript = join(__dirname, 'daemon.js');
+  const daemonScript = fileURLToPath(new URL('./daemon.js', import.meta.url));
 
   if (!existsSync(daemonScript)) {
     console.error(`Error: Daemon script not found at ${daemonScript}`);
@@ -121,48 +108,11 @@ async function startDaemon(runtimePaths: DaemonRuntimePaths): Promise<boolean> {
     return false;
   }
 
-  // Clean up stale ready file
-  if (existsSync(runtimePaths.readyFile)) {
-    unlinkSync(runtimePaths.readyFile);
-  }
-
-  // spawn, not fork: fork opens an IPC channel to the child, and that channel
-  // keeps this process's event loop alive even after child.unref(), so
-  // `mcp-cli daemon start` printed its success message and then hung forever.
-  // The daemon never uses process.send(), so the channel was pure overhead.
-  const child = spawn(process.execPath, [daemonScript], {
-    detached: true,
-    stdio: 'ignore',
-    env: process.env,
+  return launchDaemon({
+    daemonScript,
+    socketPath: runtimePaths.socketPath,
+    pidFile: runtimePaths.pidFile,
   });
-
-  child.unref();
-
-  // Wait for the daemon to be ready (socket available)
-  const maxWaitMs = 15000;
-  const pollIntervalMs = 200;
-  const startTime = Date.now();
-
-  while (Date.now() - startTime < maxWaitMs) {
-    if (existsSync(runtimePaths.readyFile)) {
-      return true;
-    }
-    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-  }
-
-  // Fallback: check if socket is reachable
-  return isDaemonRunning(runtimePaths.socketPath);
-}
-
-/** Remove the socket, PID and ready markers left behind by a dead daemon. */
-function cleanupDaemonFiles(runtimePaths: DaemonRuntimePaths): void {
-  for (const file of [runtimePaths.pidFile, runtimePaths.socketPath, runtimePaths.readyFile]) {
-    try {
-      unlinkSync(file);
-    } catch {
-      /* ignore */
-    }
-  }
 }
 
 /**
@@ -180,17 +130,24 @@ async function stopDaemon(runtimePaths: DaemonRuntimePaths): Promise<boolean> {
   // ERR_INVALID_ARG_TYPE rather than ESRCH - which would escape the handler
   // below and surface as a stack trace instead of a stale-file message.
   if (!Number.isInteger(pid) || pid <= 0) {
-    cleanupDaemonFiles(runtimePaths);
+    await removeDaemonFiles(undefined, runtimePaths);
     console.log('Daemon is not running (corrupt PID file cleaned up).');
     return false;
   }
 
-  // A PID alone is not proof this is our daemon: if it died without cleaning
-  // up, the OS may have recycled the number for an unrelated process, and
-  // signalling that would kill something we do not own. Only trust the PID
-  // when the daemon also answers on its socket.
-  if (!(await isDaemonRunning(runtimePaths.socketPath))) {
-    cleanupDaemonFiles(runtimePaths);
+  if (!isDaemon(pid)) {
+    // Its files stay for the next daemon, which says in the log how it ended.
+    console.log(`Daemon is not running. The last one (PID ${pid}) never shut down; see its log.`);
+    return false;
+  }
+
+  // Not proof yet that this is our daemon: if it died without cleaning up, the
+  // number may have gone to one that serves another directory, and signalling
+  // that would take the tools of its clients. Only trust the PID when the
+  // daemon also answers on its socket. One that a client has started this
+  // moment does so shortly.
+  if (!(await launchDaemon({ ...runtimePaths, timeoutMs: 5000 }))) {
+    await removeDaemonFiles(pid, runtimePaths);
     console.log('Daemon was not running (stale PID file cleaned up).');
     return false;
   }
@@ -199,7 +156,7 @@ async function stopDaemon(runtimePaths: DaemonRuntimePaths): Promise<boolean> {
     process.kill(pid, 'SIGTERM');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
-      cleanupDaemonFiles(runtimePaths);
+      await removeDaemonFiles(pid, runtimePaths);
       console.log('Daemon was not running (stale PID file cleaned up).');
       return false;
     }
@@ -211,10 +168,8 @@ async function stopDaemon(runtimePaths: DaemonRuntimePaths): Promise<boolean> {
   // start` race the old daemon, which still owns the socket.
   const deadline = Date.now() + 10000;
   while (Date.now() < deadline) {
-    try {
-      process.kill(pid, 0);
-    } catch {
-      cleanupDaemonFiles(runtimePaths);
+    if (!isAlive(pid)) {
+      await removeDaemonFiles(pid, runtimePaths);
       console.log(`Daemon stopped (PID ${pid}).`);
       return true;
     }
@@ -232,7 +187,7 @@ async function stopDaemon(runtimePaths: DaemonRuntimePaths): Promise<boolean> {
  * differences (BSD vs GNU flags) for something this file can do itself, and a
  * dependency for it would be worse still.
  */
-async function showLogs(runtimePaths: DaemonRuntimePaths, args: string[]): Promise<void> {
+function showLogs(runtimePaths: DaemonRuntimePaths, args: string[]): void {
   const follow = args.includes('-f') || args.includes('--follow');
 
   const countIndex = args.findIndex((arg) => arg === '-n' || arg === '--lines');
@@ -245,54 +200,13 @@ async function showLogs(runtimePaths: DaemonRuntimePaths, args: string[]): Promi
     process.exit(1);
   }
 
-  console.log(tailLines(readFileSync(runtimePaths.logFile, 'utf-8'), count));
-
+  const log = new LogReader(runtimePaths.logFile);
+  console.log(tailLines(log.news().toString('utf-8'), count));
   if (!follow) return;
 
-  // Track the offset rather than re-reading the file: a long-running daemon's
-  // log is appended to constantly.
-  let offset = statSync(runtimePaths.logFile).size;
-
-  await new Promise<void>((resolve) => {
-    const timer = setInterval(() => {
-      let size: number;
-      try {
-        size = statSync(runtimePaths.logFile).size;
-      } catch {
-        return; // rotated out from under us; pick it up on the next tick
-      }
-
-      // Truncation or rotation resets the file, so start over rather than
-      // seeking past the end and printing nothing forever.
-      if (size < offset) {
-        offset = 0;
-      }
-      if (size === offset) return;
-
-      const handle = openSync(runtimePaths.logFile, 'r');
-      try {
-        const buffer = Buffer.alloc(size - offset);
-        readSync(handle, buffer, 0, buffer.length, offset);
-        process.stdout.write(buffer.toString('utf-8'));
-        offset = size;
-      } finally {
-        closeSync(handle);
-      }
-    }, 500);
-
-    // Housekeeping must never be the reason this process cannot exit.
-    timer.unref?.();
-
-    const stop = () => {
-      clearInterval(timer);
-      process.off('SIGINT', stop);
-      process.off('SIGTERM', stop);
-      resolve();
-    };
-
-    process.on('SIGINT', stop);
-    process.on('SIGTERM', stop);
-  });
+  // Until a signal ends this process, or whoever reads its output is gone.
+  process.stdout.on('error', () => process.exit(0));
+  setInterval(() => process.stdout.write(log.news()), 500);
 }
 
 /**
@@ -402,7 +316,7 @@ async function main(): Promise<void> {
         return;
 
       case 'logs':
-        await showLogs(runtimePaths, filteredArgs.slice(2));
+        showLogs(runtimePaths, filteredArgs.slice(2));
         return;
 
       default:

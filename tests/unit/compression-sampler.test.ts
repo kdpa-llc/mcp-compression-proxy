@@ -129,6 +129,14 @@ describe('CompressionSampler', () => {
       expect(createMessage).toHaveBeenCalledTimes(3);
     });
 
+    it('drops a tool it was not asked about, even one whose names run together the same', async () => {
+      createMessage.mockResolvedValue(
+        replyWith(JSON.stringify([{ serverName: 'a', toolName: 'b:c', description: 'Not asked for' }]))
+      );
+      const asked = [{ serverName: 'a:b', toolName: 'c', description: 'A long description.' }];
+      expect((await makeSampler().compress(asked)).descriptions).toEqual([]);
+    });
+
     it('keeps earlier results when a later batch is rejected', async () => {
       createMessage
         .mockResolvedValueOnce(

@@ -6,29 +6,91 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
-  unlinkSync,
   utimesSync,
-  writeFileSync,
 } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { replacePrivateFile } from '../utils/private-file.js';
+import { beginning, wholeCut } from '../utils/whole-cut.js';
 
-export const DEFAULT_PAYLOAD_THRESHOLD = 10_000;
+/**
+ * An answer longer than this is stored, and its beginning returned.
+ *
+ * Getting at a stored answer costs its beginning, a pointer and a second call,
+ * and for that call the model reads its whole conversation again: about 3,000
+ * tokens in a session of 30,000, at the price of cached input. An answer read
+ * to the end half the time is cheaper whole up to nearly this length.
+ */
+export const DEFAULT_PAYLOAD_THRESHOLD = 15_000;
 export const DEFAULT_PAYLOAD_READ_LENGTH = 10_000;
 
+/**
+ * What is left of a stored output comes in one call while it is no more than
+ * this. Whoever asks for "the rest" of half a megabyte did not mean it, and is
+ * given a page and the tools that search instead.
+ */
+const REST_AT_ONCE = 2 * DEFAULT_PAYLOAD_READ_LENGTH;
+
+/**
+ * What is given of an answer that was stored. This much shows the outline of a
+ * document or the fields of the first items of a list, which is what it takes
+ * to decide between reading on, searching and shaping. Reading on starts where
+ * it ends, so these characters are never read twice, and are only spent in
+ * vain on an answer nobody wants.
+ */
+const EXCERPT_CHARS = 2_000;
+/** Whoever sets a low limit wants short answers: no more than this share of it. */
+const EXCERPT_SHARE = 0.2;
+
+/** How much of an answer over `threshold` is given at once. */
+export function excerptChars(threshold: number): number {
+  return Math.min(EXCERPT_CHARS, Math.floor(Math.max(0, threshold) * EXCERPT_SHARE));
+}
+
+/** A stored output as its reader is told of it: what reading, finding and shaping take. */
 export interface PayloadReference {
   id: string;
-  path: string;
   chars: number;
-  createdAt: number;
+}
+
+/** A call a reader can make next. */
+export interface NextCall {
+  tool: string;
+  arguments: Record<string, unknown>;
+}
+
+/**
+ * How a reader gets at stored outputs. mcp-cli runs commands and can open
+ * files; an MCP client calls the proxy's tools, by whatever names it lists.
+ */
+export interface OutputReader {
+  /** The call that reads one on from `offset`: a page, or with `all` everything after it. */
+  read(id: string, offset: number, all: boolean): NextCall | string;
+  /** The other ways to get at it, said when there is too much left to read on. */
+  others: string;
+  /** Where the file is, for a reader that can open it. */
+  path?(id: string): string;
+}
+
+/** What is given of a stored output in place of it. */
+export interface StoredOutput extends PayloadReference {
+  /** The characters of it that `start` holds. */
+  shown: number;
+  start: string;
+  /** The call that returns what follows. */
+  next: NextCall | string;
+  /** Other ways to get at it, when what follows is a lot. */
+  hint?: string;
 }
 
 export interface CapturedPayload {
+  /** The output, or its beginning with its size and the call for the rest. */
   output: string;
   reference?: PayloadReference;
+  /** The same as `output`, for a reader of structured content. */
+  stored?: StoredOutput;
 }
 
 export interface PayloadReadResult {
@@ -55,6 +117,8 @@ export interface PayloadFindResult {
   truncated: boolean;
 }
 
+const OUTPUT_PREFIX = 'mcp_output_';
+const MEDIA_PREFIX = 'mcp_media_';
 /** A media file is not removed sooner: its path is in an answer someone is reading. */
 const MEDIA_GRACE_MS = 60_000;
 
@@ -72,8 +136,50 @@ const MEDIA_EXTENSIONS: Record<string, string> = {
   'application/zip': 'zip',
 };
 
-interface PayloadEntry extends PayloadReference {
-  hash: string;
+function callText(call: NextCall | string): string {
+  return typeof call === 'string' ? call : `${call.tool} ${JSON.stringify(call.arguments)}`;
+}
+
+/** The call that reads a stored output on from `offset`, and what it will return. */
+function readOn(reference: PayloadReference, offset: number, reader: OutputReader) {
+  const left = reference.chars - offset;
+  const atOnce = left <= REST_AT_ONCE;
+  return {
+    next: reader.read(reference.id, offset, atOnce && left > DEFAULT_PAYLOAD_READ_LENGTH),
+    returns: atOnce ? 'Rest' : `Next ${DEFAULT_PAYLOAD_READ_LENGTH}`,
+    hint: atOnce ? undefined : reader.others,
+  };
+}
+
+/**
+ * What a reader is given in place of an output that was stored: its
+ * beginning, its size and the exact call for the rest. Text and structured
+ * content say the same, since a client shows its model only one of them.
+ */
+export function storedOutput(
+  output: string,
+  reference: PayloadReference,
+  shown: number,
+  reader: OutputReader
+): { text: string; stored: StoredOutput } {
+  const start = beginning(output, Math.max(0, shown));
+  const { next, returns, hint } = readOn(reference, start.length, reader);
+  const path = reader.path?.(reference.id);
+  const size = path
+    ? `Output saved to ${path} (${reference.chars} chars); ${start.length} shown`
+    : `${start.length} of ${reference.chars} chars shown`;
+  return {
+    text: `${start}${start && '\n'}[${size}. ${returns}: ${callText(next)}${hint ? `. ${hint}` : ''}]`,
+    stored: { ...reference, shown: start.length, start, next, ...(hint ? { hint } : {}) },
+  };
+}
+
+/** Where a page of a stored output lies in it, and the call for the next one. */
+export function pagePosition(page: PayloadReadResult, reader: OutputReader): string {
+  const position = `${page.offset}-${page.nextOffset} of ${page.totalChars} chars`;
+  if (page.eof) return `[${position}]`;
+  const { next, returns } = readOn({ id: page.id, chars: page.totalChars }, page.nextOffset, reader);
+  return `[${position}. ${returns}: ${callText(next)}]`;
 }
 
 export interface PayloadStoreOptions {
@@ -93,8 +199,13 @@ export class PayloadStore {
   private readonly maxEntries: number;
   private readonly configuredDirectory: string | undefined;
   private readonly removeDirectoryOnDestroy: boolean;
-  private readonly entries = new Map<string, PayloadEntry>();
   private payloadDir: string | undefined;
+  /** mcp-cli as a reader: it is told the file, and the commands that read it. */
+  readonly cli: OutputReader = {
+    read: (id, offset, all) => `mcp-cli output read ${id} ${offset}${all ? ' all' : ''}`,
+    others: 'mcp-cli output find and mcp-cli output shape take the same id',
+    path: (id) => this.pathOf(id),
+  };
 
   constructor(options: PayloadStoreOptions = {}) {
     this.maxEntries = Math.max(1, options.maxEntries ?? 100);
@@ -105,163 +216,112 @@ export class PayloadStore {
   }
 
   private getPayloadDir(): string {
-    if (this.payloadDir === undefined) {
-      if (this.configuredDirectory) {
-        mkdirSync(this.configuredDirectory, {
-          recursive: true,
-          mode: 0o700,
-        });
-        // Tighten an existing directory created under a permissive umask.
-        const mode = statSync(this.configuredDirectory).mode & 0o777;
-        if (mode !== 0o700) {
-          chmodSync(this.configuredDirectory, 0o700);
-        }
-        this.payloadDir = this.configuredDirectory;
-      } else {
-        this.payloadDir = mkdtempSync(join(tmpdir(), 'mcp-output-'));
+    // A proxy runs for weeks, and somebody may have cleaned up meanwhile.
+    if (this.payloadDir !== undefined && existsSync(this.payloadDir)) return this.payloadDir;
+    if (this.configuredDirectory) {
+      mkdirSync(this.configuredDirectory, { recursive: true, mode: 0o700 });
+      // Tighten an existing directory created under a permissive umask.
+      const mode = statSync(this.configuredDirectory).mode & 0o777;
+      if (mode !== 0o700) {
+        chmodSync(this.configuredDirectory, 0o700);
       }
+      this.payloadDir = this.configuredDirectory;
+    } else {
+      this.payloadDir = mkdtempSync(join(tmpdir(), 'mcp-output-'));
     }
     return this.payloadDir;
   }
 
-  private getEntry(id: string): PayloadEntry {
-    if (!/^[a-f0-9]{16,64}$/.test(id)) {
-      throw new Error(`Payload '${id}' not found or expired`);
-    }
-
-    let entry = this.entries.get(id);
-    if (!entry) {
-      const path = join(this.getPayloadDir(), `mcp_output_${id}.txt`);
-      if (existsSync(path)) {
-        const content = readFileSync(path, 'utf-8');
-        const stat = statSync(path);
-        entry = {
-          id,
-          path,
-          chars: content.length,
-          createdAt: stat.mtimeMs,
-          hash: createHash('sha256').update(content).digest('hex'),
-        };
-        this.entries.set(id, entry);
-      }
-    }
-
-    if (!entry || !existsSync(entry.path)) {
-      this.entries.delete(id);
-      throw new Error(`Payload '${id}' not found or expired`);
-    }
-    return entry;
+  /** The file a stored output is, or would be, kept in. */
+  pathOf(id: string): string {
+    return join(this.getPayloadDir(), `${OUTPUT_PREFIX}${id}.txt`);
   }
 
-  private refreshEntries(): void {
-    const directory = this.getPayloadDir();
-    for (const filename of readdirSync(directory)) {
-      const match = filename.match(/^mcp_output_([a-f0-9]{16,64})\.txt$/);
-      if (!match) continue;
-      const path = join(directory, filename);
-      try {
-        const stat = statSync(path);
-        const known = this.entries.get(match[1]);
-        if (known) {
-          // Another process sharing the directory may have handed it out again.
-          known.createdAt = stat.mtimeMs;
-          continue;
-        }
-        this.entries.set(match[1], {
-          id: match[1],
-          path,
-          chars: stat.size,
-          createdAt: stat.mtimeMs,
-          hash: match[1],
-        });
-      } catch {
-        /* another process removed it */
-      }
+  private contentOf(id: string): string {
+    if (!/^[a-f0-9]{16,64}$/.test(id) || !existsSync(this.pathOf(id))) {
+      throw new Error(`Payload '${id}' not found or expired`);
     }
+    return readFileSync(this.pathOf(id), 'utf-8');
   }
 
-  private evictOldest(): void {
-    this.refreshEntries();
-    const oldest = Array.from(this.entries.values())
-      .sort((left, right) => left.createdAt - right.createdAt)[0];
-    if (!oldest) return;
-
-    this.entries.delete(oldest.id);
+  /**
+   * Whether a file is there, and in full: a write that failed half way may
+   * have left one of an older version. It is then handed out again, so it
+   * counts as new and is not the next to go.
+   */
+  private handOutAgain(path: string, bytes: number): boolean {
     try {
-      unlinkSync(oldest.path);
+      if (statSync(path).size !== bytes) return false;
+      const now = new Date();
+      utimesSync(path, now, now);
+      return true;
     } catch {
-      /* already gone */
+      return false; // not there, or removed just now by another process
     }
   }
 
+  /**
+   * Make room for one more file of a kind: the oldest go, unless they were
+   * handed out after `before`. Other processes may use the directory too.
+   */
+  private makeRoom(kind: string, before = Infinity): void {
+    const directory = this.getPayloadDir();
+    const names = readdirSync(directory).filter((name) => name.startsWith(kind));
+    if (names.length < this.maxEntries) return;
+    const byAge = names
+      .flatMap((name) => {
+        const path = join(directory, name);
+        try {
+          return [{ path, handedOut: statSync(path).mtimeMs }];
+        } catch {
+          return []; // another process removed it
+        }
+      })
+      .sort((left, right) => left.handedOut - right.handedOut);
+    for (const { path, handedOut } of byAge.slice(0, Math.max(0, byAge.length - this.maxEntries + 1))) {
+      if (handedOut >= before) continue;
+      try {
+        rmSync(path, { force: true });
+      } catch {
+        /* it stays: one file too many is no reason to store nothing */
+      }
+    }
+  }
+
+  /**
+   * Store an output that is over the threshold. What is returned in its place
+   * is written for `excerpt.reader`, mcp-cli unless told otherwise, and begins
+   * with `excerpt.shown` characters of it.
+   */
   capture(
     output: string,
-    threshold = DEFAULT_PAYLOAD_THRESHOLD
+    threshold = DEFAULT_PAYLOAD_THRESHOLD,
+    excerpt: { shown?: number; reader?: OutputReader } = {}
   ): CapturedPayload {
     if (output.length <= threshold) {
       return { output };
     }
 
-    const hash = createHash('sha256').update(output).digest('hex');
-    const id = hash;
-    const existing = this.entries.get(id);
-    if (existing && existing.hash === hash && existsSync(existing.path)) {
-      // Handed out again, so not the next to go.
-      const now = new Date();
-      utimesSync(existing.path, now, now);
-      existing.createdAt = now.getTime();
-      return {
-        output: this.referenceMessage(existing),
-        reference: existing,
-      };
-    }
-    if (existing) {
-      this.entries.delete(id);
-    }
-
-    this.refreshEntries();
-    while (this.entries.size >= this.maxEntries) {
-      this.evictOldest();
-    }
-
-    const filename = `mcp_output_${id}.txt`;
-    const path = join(this.getPayloadDir(), filename);
-    try {
-      writeFileSync(path, output, {
-        encoding: 'utf-8',
-        mode: 0o600,
-        flag: 'wx',
-      });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
-        throw error;
-      }
-      // Stored by an earlier or another process: handed out again as well.
-      const now = new Date();
-      utimesSync(path, now, now);
-    }
-
-    const entry: PayloadEntry = {
-      id,
-      path,
-      chars: output.length,
-      createdAt: Date.now(),
-      hash,
-    };
-    this.entries.set(id, entry);
-
-    return {
-      output: this.referenceMessage(entry),
-      reference: entry,
-    };
+    const reference = this.keep(output);
+    const { text, stored } = storedOutput(
+      output,
+      reference,
+      excerpt.shown ?? excerptChars(threshold),
+      excerpt.reader ?? this.cli
+    );
+    return { output: text, reference, stored };
   }
 
-  private referenceMessage(reference: PayloadReference): string {
-    return (
-      `Output saved to ${reference.path} (${reference.chars} chars). ` +
-      `Payload ID: ${reference.id}. Use find_output or read_output to inspect it ` +
-      '(with mcp-cli: output find, output read).'
-    );
+  /** Write an output to its file, or hand out again the one that holds it already. */
+  private keep(output: string): PayloadReference {
+    // The content names the file, so the same output is stored once.
+    const id = createHash('sha256').update(output).digest('hex');
+    const path = this.pathOf(id);
+    if (!this.handOutAgain(path, Buffer.byteLength(output))) {
+      this.makeRoom(OUTPUT_PREFIX);
+      replacePrivateFile(path, output);
+    }
+    return { id, chars: output.length };
   }
 
   /**
@@ -274,61 +334,27 @@ export class PayloadStore {
     const content = Buffer.from(data, 'base64');
     const hash = createHash('sha256').update(content).digest('hex');
     const extension = MEDIA_EXTENSIONS[mimeType?.split(';')[0].trim().toLowerCase() ?? ''] ?? 'bin';
-    const directory = this.getPayloadDir();
-    const filename = `mcp_media_${hash}.${extension}`;
-    const path = join(directory, filename);
-    if (existsSync(path)) {
-      const now = new Date();
-      utimesSync(path, now, now); // handed out again, so not old
-    } else {
-      this.evictMedia(directory);
-      // Renamed into place: a write that fails half way leaves no file that
-      // looks complete.
-      const partial = `${path}.${process.pid}.tmp`;
-      try {
-        writeFileSync(partial, content, { mode: 0o600 });
-        renameSync(partial, path);
-      } finally {
-        rmSync(partial, { force: true });
-      }
+    const path = join(this.getPayloadDir(), `${MEDIA_PREFIX}${hash}.${extension}`);
+    if (!this.handOutAgain(path, content.length)) {
+      this.makeRoom(MEDIA_PREFIX, Date.now() - MEDIA_GRACE_MS);
+      replacePrivateFile(path, content);
     }
     return { path, bytes: content.length };
-  }
-
-  /** Make room for one more media file. */
-  private evictMedia(directory: string): void {
-    const files = readdirSync(directory).filter((name) => name.startsWith('mcp_media_'));
-    if (files.length < this.maxEntries) return;
-    const byAge = files
-      .flatMap((name) => {
-        const path = join(directory, name);
-        try {
-          return [{ path, savedAt: statSync(path).mtimeMs }];
-        } catch {
-          return []; // another process removed it
-        }
-      })
-      .sort((left, right) => left.savedAt - right.savedAt);
-    const recent = Date.now() - MEDIA_GRACE_MS;
-    for (const { path, savedAt } of byAge.slice(0, byAge.length - this.maxEntries + 1)) {
-      if (savedAt < recent) rmSync(path, { force: true });
-    }
   }
 
   read(
     id: string,
     options: { offset?: number; length?: number; all?: boolean } = {}
   ): PayloadReadResult {
-    const entry = this.getEntry(id);
-    const content = readFileSync(entry.path, 'utf-8');
-    const offset = Math.min(
-      Math.max(0, Math.trunc(options.offset ?? 0)),
-      content.length
+    const content = this.contentOf(id);
+    const offset = wholeCut(
+      content,
+      Math.min(Math.max(0, Math.trunc(options.offset ?? 0)), content.length)
     );
     const requestedLength = options.all
       ? content.length - offset
       : Math.max(1, Math.trunc(options.length ?? DEFAULT_PAYLOAD_READ_LENGTH));
-    const nextOffset = Math.min(offset + requestedLength, content.length);
+    const nextOffset = wholeCut(content, Math.min(offset + requestedLength, content.length));
 
     return {
       id,
@@ -353,8 +379,7 @@ export class PayloadStore {
       throw new Error('Payload search query must not be empty');
     }
 
-    const entry = this.getEntry(id);
-    const content = readFileSync(entry.path, 'utf-8');
+    const content = this.contentOf(id);
     const caseSensitive = options.caseSensitive ?? false;
     const maxMatches = Math.min(
       100,
@@ -393,7 +418,7 @@ export class PayloadStore {
         offset,
         line,
         match: found[0],
-        context: content.slice(contextStart, contextEnd),
+        context: content.slice(wholeCut(content, contextStart), wholeCut(content, contextEnd)),
       });
     }
 
@@ -407,7 +432,6 @@ export class PayloadStore {
   }
 
   destroy(): void {
-    this.entries.clear();
     if (this.payloadDir && this.removeDirectoryOnDestroy) {
       rmSync(this.payloadDir, { recursive: true, force: true });
     }

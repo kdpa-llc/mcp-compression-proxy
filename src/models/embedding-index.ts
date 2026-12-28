@@ -1,9 +1,10 @@
 import { createHash } from 'crypto';
-import { readFileSync, renameSync, writeFileSync } from 'fs';
+import { readFileSync } from 'fs';
 import type { Logger } from 'pino';
 import type { CatalogTool } from '../mcp/tool-catalog.js';
 import type { SemanticScorer } from '../search/tool-search.js';
 import { toolKey } from '../search/usage-log.js';
+import { replacePrivateFile } from '../utils/private-file.js';
 import type { ModelBackend } from './types.js';
 
 /** Missing vectors embedded inline before answering; more than this indexes in the background. */
@@ -124,18 +125,9 @@ export class EmbeddingIndex implements SemanticScorer {
     if (!this.cacheFile || !this.dirty) return;
     this.dirty = false;
     const entries = [...this.vectors].slice(-MAX_CACHED_VECTORS);
-    const temp = `${this.cacheFile}.${process.pid}.tmp`;
+    const vectors = Object.fromEntries(entries.map(([hash, vector]) => [hash, encode(vector)]));
     try {
-      writeFileSync(
-        temp,
-        JSON.stringify({
-          version: 1,
-          model: this.modelKey,
-          vectors: Object.fromEntries(entries.map(([hash, vector]) => [hash, encode(vector)])),
-        }),
-        { mode: 0o600 }
-      );
-      renameSync(temp, this.cacheFile);
+      replacePrivateFile(this.cacheFile, JSON.stringify({ version: 1, model: this.modelKey, vectors }));
     } catch (error) {
       this.logger.debug({ error }, 'Could not persist embedding cache');
     }

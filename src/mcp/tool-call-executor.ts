@@ -149,8 +149,7 @@ function describeTimeout(error: unknown, serverName: string, toolName: string, t
   if ((error.data as { timeout?: unknown } | undefined)?.timeout !== timeoutMs) return error;
   return new Error(
     `Tool '${serverName}__${toolName}' sent no result or progress for ${timeoutMs / 1000}s and was cancelled. ` +
-      'It may still have taken effect. Raise callTimeout in servers.json if it needs longer.',
-    { cause: error }
+      'It may still have taken effect. Raise callTimeout in servers.json if it needs longer.'
   );
 }
 
@@ -171,6 +170,8 @@ async function attemptToolCall(
     const result = await manager.withClient(
       serverName,
       async ({ client, invalidate, markFailure }) => {
+        // It runs again in a new session when the server had forgotten the last.
+        authFailure = false;
         // Acquiring a client (including auth recovery) can outlive a config
         // change. Recheck every attempt immediately before backend I/O.
         if (manager.isToolExcluded(serverName, toolName)) {

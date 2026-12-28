@@ -1,17 +1,22 @@
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js';
-import type { PayloadStore } from '../cli/payload-interceptor.js';
+import type { OutputReader, PayloadStore } from '../cli/payload-interceptor.js';
 import type { CallOptions } from '../mcp/tool-call-executor.js';
 import type { ToolCatalog, UnavailableServer } from '../mcp/tool-catalog.js';
+import type { ToolPath } from '../mcp/tool-path.js';
 import type { ModelBackend } from '../models/types.js';
 import type { ToolSearch } from '../search/tool-search.js';
 import type { UsageLog } from '../search/usage-log.js';
 import { CallSuggester } from '../services/call-suggester.js';
 import { auditCompression, requeueConfusable } from '../services/compression-audit.js';
-import { readShapeSpec, shapeAndStore, shapeCallResult } from '../services/shaped-call.js';
-import type { TextResult } from '../services/result-content.js';
+import type { ShapeSpec } from '../services/output-shaper.js';
+import { readShapeSpec, shapeAndStore, shapeCallResult, type ShapedOutput } from '../services/shaped-call.js';
+import { textResult, type TextResult } from '../services/result-content.js';
 import { toolArguments } from '../utils/tool-arguments.js';
 
 const PREFIX = 'mcp-compression-proxy__';
+
+/** The server name under which call_tool and get_tool reach the proxy's own tools. */
+export const OWN_SERVER = 'mcp-compression-proxy';
 
 export const META_TOOLS = {
   searchTools: `${PREFIX}search_tools`,
@@ -22,56 +27,44 @@ export const META_TOOLS = {
   auditCompression: `${PREFIX}audit_compression`,
 } as const;
 
-const SHAPE_PROPERTIES = {
-  want: {
-    description:
-      'Optional shape of the answer, e.g. {"items":[{"id":"integer","title":"string","user.login":"string?"}]}. Keys are kept, types checked, nothing invented.',
-  },
-  where: {
-    type: 'string',
-    description: 'Optional: keep only list items relevant to this description.',
-  },
-  limit: { type: 'number', minimum: 1, description: 'Items kept by where (default 20).' },
-};
+const NAMES = { server: { type: 'string' }, tool: { type: 'string' } };
 
+/**
+ * Every character here is in the context of every session that lists the
+ * tool, so a definition says only what a model needs to use it correctly.
+ * benchmarks/context measures them, and a test holds them to a ceiling.
+ */
 const DEFINITIONS: Record<string, Tool> = {
   [META_TOOLS.searchTools]: {
     name: META_TOOLS.searchTools,
     description:
-      'Search every backend tool by what it does. Returns server, tool and a short description, best first. Then get_tool for the schema, and call_tool to run it.',
+      'Find a tool by what it does or by name. Returns server, tool and a short description, best first. Then get_tool for its arguments, call_tool to run it.',
     inputSchema: {
       type: 'object',
-      properties: {
-        query: { type: 'string', description: 'What you want to do, or part of a tool name.' },
-        limit: { type: 'number', minimum: 1, description: 'Results (defaults to configured search.limit, otherwise 15).' },
-      },
+      properties: { query: { type: 'string' }, limit: { type: 'number' } },
       required: ['query'],
     },
   },
   [META_TOOLS.getTool]: {
     name: META_TOOLS.getTool,
     description:
-      "Get one backend tool's full description, input schema, annotations and, if the server declares it, the outputSchema of its results (field names to use in want).",
-    inputSchema: {
-      type: 'object',
-      properties: { server: { type: 'string' }, tool: { type: 'string' } },
-      required: ['server', 'tool'],
-    },
+      "A tool's full description, input schema, annotations and, if declared, the outputSchema of its results (field names for want).",
+    inputSchema: { type: 'object', properties: NAMES, required: ['server'] },
   },
   [META_TOOLS.callTool]: {
     name: META_TOOLS.callTool,
-    description:
-      'Call a backend tool. Pass want and/or where to get back only the fields or items you need; the full output is kept as a payload you can read or search.',
+    description: `Call a tool. With want and/or where only those fields or items come back, and the full output is stored under source.id. The proxy's own tools are called the same way, as server "${OWN_SERVER}": read_output, find_output and shape_output take such an id, and there are run_script, suggest_tool, stats and more (its get_tool with only that server lists them).`,
     inputSchema: {
       type: 'object',
       properties: {
-        server: { type: 'string' },
-        tool: { type: 'string' },
-        arguments: {
-          type: 'object',
-          description: "The tool's arguments, as get_tool's inputSchema describes them.",
+        ...NAMES,
+        arguments: { type: 'object' },
+        want: {
+          description:
+            'Shape of the answer, e.g. {"items":[{"id":"integer","title":"string","user.login":"string?"}]}. Keys are kept, types checked, nothing invented.',
         },
-        ...SHAPE_PROPERTIES,
+        where: { type: 'string', description: 'Keep only the list items about this.' },
+        limit: { type: 'number', description: 'Items where keeps (default 20).' },
       },
       required: ['server', 'tool'],
     },
@@ -79,58 +72,49 @@ const DEFINITIONS: Record<string, Tool> = {
   [META_TOOLS.suggestTool]: {
     name: META_TOOLS.suggestTool,
     description:
-      'Describe what you want in plain words; get candidate tools with schemas and, when the local model is configured, a proposed call to check. run:true runs it only for read-only tools the model is confident about.',
+      'Candidate tools with their schemas for a request in plain words and, with the local model, a proposed call to check. run:true runs it if the tool is read-only and the model sure.',
     inputSchema: {
       type: 'object',
-      properties: {
-        request: { type: 'string' },
-        run: { type: 'boolean', default: false },
-      },
+      properties: { request: { type: 'string' }, run: { type: 'boolean' } },
       required: ['request'],
     },
   },
   [META_TOOLS.shapeOutput]: {
     name: META_TOOLS.shapeOutput,
-    description: 'Shape a saved large output (payload ID) with want and/or where, without reading all of it.',
+    description: 'Shape a stored output by its id, with want and/or where as in call_tool.',
     inputSchema: {
       type: 'object',
-      properties: { id: { type: 'string', description: 'Payload ID' }, ...SHAPE_PROPERTIES },
+      properties: { id: { type: 'string' }, want: {}, where: { type: 'string' }, limit: { type: 'number' } },
       required: ['id'],
     },
   },
   [META_TOOLS.auditCompression]: {
     name: META_TOOLS.auditCompression,
     description:
-      'Check compressed descriptions: list any that now read more like another tool than their own, and tools that look duplicated across servers. requeue:true sends the confusable ones back for compression.',
-    inputSchema: {
-      type: 'object',
-      properties: { requeue: { type: 'boolean', default: false } },
-    },
+      "List compressed descriptions that now read more like another tool's, and tools that look duplicated across servers. requeue:true has the former compressed again.",
+    inputSchema: { type: 'object', properties: { requeue: { type: 'boolean' } } },
   },
 };
 
-/** Meta tools each exposure lists, beyond the management tools it keeps. */
-const EXPOSURE: Record<'full' | 'lazy', string[]> = {
+/**
+ * The tools of these that each way of listing shows. `lazy` shows nothing else
+ * of the proxy's own, and `direct` (auto exposure over a small catalog) only
+ * call_tool beside every backend tool: the others are reached through it.
+ */
+const EXPOSURE = {
   full: [META_TOOLS.callTool, META_TOOLS.shapeOutput, META_TOOLS.auditCompression],
-  lazy: [
-    META_TOOLS.searchTools,
-    META_TOOLS.getTool,
-    META_TOOLS.callTool,
-    META_TOOLS.suggestTool,
-    META_TOOLS.shapeOutput,
-  ],
+  lazy: [META_TOOLS.searchTools, META_TOOLS.getTool, META_TOOLS.callTool],
+  direct: [META_TOOLS.callTool],
 };
 
-/** Management tools still listed in lazy mode; the compression workflow is not. */
-export const LAZY_KEPT_MANAGEMENT_TOOLS = [
-  `${PREFIX}read_output`,
-  `${PREFIX}find_output`,
-  `${PREFIX}run_script`,
-  `${PREFIX}stats`,
-];
+/** The proxy's own tools as tools of OWN_SERVER: those a client may see, and a way to call one. */
+export interface OwnTools {
+  tools(): Tool[];
+  call(name: string, args: Record<string, unknown>, options: CallOptions): Promise<CallToolResult>;
+}
 
 export interface MetaToolDeps {
-  catalog: Pick<ToolCatalog, 'list' | 'find' | 'describeUnknown'>;
+  catalog: Pick<ToolCatalog, 'list' | 'find' | 'locate' | 'describeUnknown'>;
   search: ToolSearch;
   /** Current client default; undefined keeps ToolSearch's default. */
   searchLimit?(): number | undefined;
@@ -140,11 +124,13 @@ export interface MetaToolDeps {
   compression: {
     getCompressedDescription(serverName: string, toolName: string, liveOriginal?: string): string | undefined;
     applySchemaDescriptions?<T>(serverName: string, toolName: string, schema: T, liveOriginal?: string): T;
-    invalidate(serverName: string, toolName: string): boolean;
+    invalidate(serverName: string, toolName: string, liveOriginal?: string): boolean;
     saveToDisk(): Promise<void>;
   };
   payloadStore: PayloadStore;
   threshold(): number;
+  /** How the client reads on in a stored output; as mcp-cli does, unless told. */
+  reader?(): OutputReader;
   model(): ModelBackend | undefined;
   /** Embeddings for the audit, cached when the model has an index; defaults to model(). */
   embedder?(): Pick<ModelBackend, 'embed'> | undefined;
@@ -162,6 +148,8 @@ export interface MetaToolDeps {
     args: Record<string, unknown>,
     options?: CallOptions
   ): Promise<TextResult>;
+  /** Set where the proxy's other tools are to be reached through these. */
+  own?: OwnTools;
 }
 
 /** Not indented: a model reads it as well, and it is a third shorter. */
@@ -176,16 +164,51 @@ function errorText(message: string): CallToolResult {
 /**
  * The native proxy's discovery, shaping and audit tools.
  *
- * In lazy exposure these replace the full tool list: a client sees a handful
- * of small tools and loads a backend schema only when it asks for one, the way
+ * In lazy exposure these replace the full tool list: a client sees three
+ * small tools and loads a backend schema only when it asks for one, the way
  * mcp-cli works. In full exposure, call_tool and shape_output add the wrapper
- * call to a client that already sees every tool.
+ * call to a client that already sees every tool. Most clients can only call a
+ * tool they were listed, so whatever of the proxy's own is not listed is
+ * called through call_tool, as a tool of OWN_SERVER.
  */
 export class MetaTools {
   constructor(private readonly deps: MetaToolDeps) {}
 
-  definitions(mode: 'full' | 'lazy'): Tool[] {
-    return EXPOSURE[mode].map((name) => DEFINITIONS[name]);
+  /** Those one way of listing shows, or all of them. */
+  definitions(mode?: keyof typeof EXPOSURE): Tool[] {
+    return mode ? EXPOSURE[mode].map((name) => DEFINITIONS[name]) : Object.values(DEFINITIONS);
+  }
+
+  /**
+   * Which tool is meant. A model sees tools listed as `server__tool` as well,
+   * and may pass that name as the tool, with the server or without.
+   */
+  async named(args: Record<string, unknown>): Promise<ToolPath> {
+    const { catalog } = this.deps;
+    const server = String(args.server ?? '');
+    const tool = String(args.tool ?? '');
+    if (!server && tool.includes('__')) return catalog.locate(tool, '__');
+    const prefix = `${server}__`;
+    // A server may call a tool that, too.
+    if (!server || !tool.startsWith(prefix) || (await catalog.find(server, tool))) return { server, tool };
+    return { server, tool: tool.slice(prefix.length) };
+  }
+
+  /**
+   * One of the proxy's own tools, asked for as a tool of its own server. A
+   * backend may be the proxy itself under that name: a tool it really has is
+   * still its own. One that is out of reach has none.
+   */
+  private async own(server: string, tool: string) {
+    const { own, catalog } = this.deps;
+    if (!own || server !== OWN_SERVER) return undefined;
+    const name = `${PREFIX}${tool}`;
+    const definition = own.tools().find((entry) => entry.name === name);
+    if (!definition || (await catalog.find(server, tool).catch(() => undefined))) return undefined;
+    return {
+      definition,
+      call: (args: Record<string, unknown>, options?: CallOptions) => own.call(name, args, options ?? {}),
+    };
   }
 
   handles(name: string): boolean {
@@ -237,8 +260,17 @@ export class MetaTools {
   }
 
   private async getTool(args: Record<string, unknown>): Promise<CallToolResult> {
-    const server = String(args.server ?? '');
-    const tool = String(args.tool ?? '');
+    const { server, tool } = await this.named(args);
+    const own = await this.own(server, tool);
+    if (own) {
+      const { description, inputSchema } = own.definition;
+      return json({ server, tool, description, inputSchema });
+    }
+    if (server === OWN_SERVER && !tool && this.deps.own) {
+      // Its tools, for a client that was listed only some of them.
+      const tools = this.deps.own.tools().map(({ name, description }) => ({ tool: name.slice(PREFIX.length), description }));
+      return json({ server, tools });
+    }
     const found = await this.deps.catalog.find(server, tool);
     if (!found) return errorText(`Error: ${this.deps.catalog.describeUnknown(server, tool)}`);
     this.deps.usage?.recordSelection(server, tool);
@@ -259,24 +291,41 @@ export class MetaTools {
     args: Record<string, unknown>,
     options: CallOptions | undefined
   ): Promise<CallToolResult> {
-    const server = String(args.server ?? '');
-    const tool = String(args.tool ?? '');
+    const { server, tool } = await this.named(args);
     if (!server || !tool) return errorText('Error: server and tool are required');
     const toolArgs = toolArguments(args.arguments);
-    this.deps.usage?.recordSelection(server, tool);
-
     const spec = readShapeSpec(args);
+    const own = await this.own(server, tool);
+    if (own) {
+      const answer = await own.call(toolArgs, options);
+      if (!spec || answer.isError) return answer;
+      return this.shaped(textResult(answer, this.deps.payloadStore), spec);
+    }
+    this.deps.usage?.recordSelection(server, tool);
     if (!spec) {
       return this.deps.callBackend(server, tool, toolArgs, options);
     }
 
     const executed = await this.deps.executeText(server, tool, toolArgs, options);
     if (executed.isError) return errorText(executed.output);
+    return this.shaped(executed, spec);
+  }
+
+  private async shaped(executed: TextResult, spec: ShapeSpec): Promise<CallToolResult> {
     return json(
-      await shapeCallResult(executed, spec, this.deps.payloadStore, (source) =>
-        shapeAndStore(source, spec, this.deps.payloadStore, this.deps.threshold(), this.deps.model())
+      await shapeCallResult(
+        executed,
+        spec,
+        this.deps.payloadStore,
+        (source) => this.shape(source, spec),
+        this.deps.reader?.()
       )
     );
+  }
+
+  private shape(source: string, spec: ShapeSpec): Promise<ShapedOutput> {
+    const { payloadStore, threshold, model, reader } = this.deps;
+    return shapeAndStore(source, spec, payloadStore, threshold(), model(), reader?.());
   }
 
   private async suggestTool(
@@ -304,6 +353,8 @@ export class MetaTools {
         { type: 'text', text: JSON.stringify({ suggestion }) },
         ...ran.content,
       ],
+      // A client that shows only this must still learn what was run.
+      ...(ran.structuredContent ? { structuredContent: { suggestion, ...ran.structuredContent } } : {}),
     };
   }
 
@@ -311,9 +362,7 @@ export class MetaTools {
     const spec = readShapeSpec(args);
     if (!spec) return errorText('Error: pass want and/or where');
     const content = this.deps.payloadStore.read(String(args.id ?? ''), { all: true }).content;
-    return json(
-      await shapeAndStore(content, spec, this.deps.payloadStore, this.deps.threshold(), this.deps.model())
-    );
+    return json(await this.shape(content, spec));
   }
 
   private async audit(args: Record<string, unknown>): Promise<CallToolResult> {

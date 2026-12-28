@@ -19,7 +19,9 @@ and tool catalog) and shared services; `src/index.ts` only wires a session to
 stdio, or attaches to the daemon with `backendMode: "daemon"`. The daemon
 (`src/cli/daemon.ts`) hosts one session per attached proxy
 (`src/daemon/session-host.ts`) and answers mcp-cli from the view of the shell
-each request came from (`src/daemon/cli-requests.ts`). Backend connections are
+each request came from (`src/daemon/cli-requests.ts`). On the client's side
+`src/daemon/connector.ts` finds a session, and another one when the daemon goes
+away, and `src/daemon/relay.ts` passes the messages on. Backend connections are
 pooled in `src/mcp/backend-pool.ts`, keyed by what a backend runs rather than
 its name, over `src/mcp/client-manager.ts`; the shared, exclusion-filtered tool
 list is `src/mcp/tool-catalog.ts`; compression state,
@@ -38,6 +40,7 @@ npm run test:unit      # unit only
 npm run test:coverage  # global coverage floors
 npm run test:coverage:patch -- --base origin/main --head HEAD # exact committed patch gate
 npm run bench:discovery # compare ways of finding a tool, on a frozen catalog
+npm run bench:context  # what the tool list and stored answers cost an agent, on frozen catalogs
 npm run lint           # eslint, must be 0 problems
 npm run typecheck      # tsc --noEmit
 npm run sync-version   # align src/version.ts with package.json
@@ -51,7 +54,7 @@ missing build fails them with `MODULE_NOT_FOUND`.
 
 | Location | Covers |
 |---|---|
-| `tests/unit/` | modules in isolation, 61 suites |
+| `tests/unit/` | modules in isolation |
 | `tests/integration/` | spawns the built binaries over stdio |
 | `tests/e2e/` | full workflows against mocked clients |
 | `tests/e2e-real/` | real Ollama, and real Needle when `NEEDLE_PYTHON` is set; excluded from the default run |
@@ -142,6 +145,29 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   from `view.backends`, relative paths resolve against `view.cwd`, and cache
   display settings are passed as a `DisplayPolicy`. `process.cwd()`,
   `process.env` or `loadJSONServersCached()` inside a session is a bug.
+- **The daemon is nobody's child.** Hosts clean up after a client by walking from
+  parent to child, and a daemon found that way takes every other client's tools
+  with it. Start it only through `launchDaemon`, which has a shell start it and
+  exit. Clients that lose a daemon all start one at the same moment, so change
+  its PID file only through `claimPidFile` and `removeDaemonFiles`.
+- **A client outlives its daemon.** MCP clients do not restart a server that
+  exits, so the connector stays and moves to the next daemon. Whatever a session
+  comes to know must reach the one after it: `Relay` replays what the client had
+  said, `Resume` carries the rest. Only what runs nothing (`REPEATABLE`) is asked
+  again; a tool call never is. A client that waits for nothing starts no daemon,
+  or `daemon stop` would be undone at once. After an upgrade the next daemon is of
+  a later release than the client, and serves it all the same: what the two say to
+  each other (`src/daemon/protocol.ts`) may only change with `ATTACH_PROTOCOL`.
+- **A client of the daemon loads only what passes messages on.** Each one keeps a
+  process like that running, so `src/index.ts` imports whatever runs backends -
+  the SDK, the loader and its validator, the session - with `import()`, once it
+  has to. `start-cost.test.ts` lists what a static import may bring in.
+- **The daemon's log is read weeks later.** What happens for every client is
+  debug there: give code that serves one client a `quieter` logger. At info a
+  client gets one entry when it comes and one when it goes, which
+  `daemon-log.test.ts` counts. `logFile` (`src/daemon/log-file.ts`) writes in this
+  process, so that the last entry of a killed daemon is on disk, and keeps two
+  small files. Only the daemon that holds the PID file may write to them.
 - **A backend's identity is what it runs, not its name.** `backendSpec`
   hashes command, args, cwd, environment (less `VOLATILE_ENV`), URL, headers
   and lifecycle settings; anything that changes a backend's behaviour must be
@@ -173,9 +199,21 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   images and structured content. Shape or store a `TextResult` with
   `shapeCallResult` and `captureCallResult` (`src/services/shaped-call.ts`),
   which keep its data apart from the text around it.
+- **What stands in for an answer says how to get the rest**, in `content` and in
+  `structuredContent`: a client shows its model only one of them. A stored
+  output is given by `storedOutput` (its beginning, its size, the next call),
+  written for the `OutputReader` of whoever reads it. An id alone is a dead end.
+- **The proxy's own tool definitions are in every session.** One says only what
+  a model needs to use it: `npm run bench:context` measures the lists, and
+  `context-benchmark.test.ts` holds them to ceilings. A tool an exposure does
+  not list stays within reach through `call_tool`, as a tool of the server
+  `mcp-compression-proxy` (`OwnTools`).
 - **An error from a connection or a config file may quote a credential.**
-  `redactError` (`src/utils/redact.ts`) and `describeJsonError` clean those at
-  the source; do not log or attach the original as `cause`.
+  `connectionError` (`src/utils/connection-error.ts`) and `describeJsonError`
+  clean those at the source; do not log or attach the original as `cause`. The
+  former also adds the reason that `fetch` keeps below its "fetch failed".
+- **Write files that proxies share with `replacePrivateFile`.** Another process
+  may be reading, and a full disk leaves a file written in place cut short.
 - **Log a thrown value as `error`.** `loggerOptions` (`src/utils/logger.ts`)
   serializes that key; a bare pino logger prints an `Error` there as `{}`.
 - **Pass `CallOptions` down every call path.** It carries the caller's
@@ -198,6 +236,9 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   once for anything longer.
 - **Decode sockets with `LineSplitter`, not `chunk.toString()`.** A character
   cut by a chunk boundary turns into U+FFFD.
+- **Cut text that an agent or a model reads with `wholeCut` or `beginning`**
+  (`src/utils/whole-cut.ts`). An emoji takes two code units, and an API may refuse
+  the whole conversation that holds half of one.
 - **`skills/mcp-cli/` is shipped and user-facing.** It must match the real
   CLI: a renamed command or flag is a broken skill. `mcp-cli install-skill`
   copies it; `describe` is the no-API-key path for compressing and rewriting

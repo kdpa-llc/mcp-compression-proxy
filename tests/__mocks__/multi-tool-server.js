@@ -9,7 +9,7 @@
  * has to ship its own server.
  */
 
-import { writeFileSync } from 'fs';
+import { appendFileSync } from 'fs';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -104,7 +104,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   // @pid, @cwd and @env:NAME report on this process, so a test can see which
   // process answered and what directory and environment it was given.
   // @wait:MS answers late, for limits on how long a call may take; with
-  // @wait:MS:FILE, that file says the call has arrived.
+  // @wait:MS:FILE, that file gets a dot for each call that has arrived.
   let text = `${name} executed successfully`;
   if (typeof input === 'string' && /^[[{]/.test(input.trim())) {
     text = input;
@@ -116,7 +116,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     text = process.env[input.slice(5)] ?? '(unset)';
   } else if (typeof input === 'string' && input.startsWith('@wait:')) {
     const [, ms, arrived] = /^@wait:(\d+)(?::(.+))?$/.exec(input);
-    if (arrived) writeFileSync(arrived, '');
+    if (arrived) appendFileSync(arrived, '.');
     await new Promise((resolve) => setTimeout(resolve, Number(ms)));
   }
 

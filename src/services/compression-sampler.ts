@@ -1,4 +1,5 @@
 import type { Logger } from 'pino';
+import { cacheKey } from './compression-persistence.js';
 import type { ObservedTool } from './stats-service.js';
 
 /** A compressed description ready to be cached. */
@@ -129,7 +130,7 @@ export class CompressionSampler {
 
     if (!Array.isArray(parsed)) return [];
 
-    const allowed = new Set(requested.map((t) => `${t.serverName}:${t.toolName}`));
+    const allowed = new Set(requested.map((t) => cacheKey(t.serverName, t.toolName)));
     const results: SampledDescription[] = [];
 
     for (const entry of parsed) {
@@ -147,7 +148,7 @@ export class CompressionSampler {
 
       // Only accept tools we actually asked about - a hallucinated name would
       // otherwise be cached and shown to the model later.
-      if (!allowed.has(`${serverName}:${toolName}`)) {
+      if (!allowed.has(cacheKey(serverName, toolName))) {
         this.logger.warn({ serverName, toolName }, 'Sampling returned an unrequested tool');
         continue;
       }

@@ -47,6 +47,30 @@ describe('search text', () => {
     expect(tokenize('open PRs')).toEqual(['open', 'pull', 'request']);
     expect(tokenize('remove a repo')).toEqual(['delete', 'repository']);
   });
+
+  it('keeps words of other languages whole', () => {
+    expect(splitWords('Поиск файлов')).toEqual(['поиск', 'файлов']);
+    expect(splitWords('हिन्दी में खोज')).toEqual(['हिन्दी', 'में', 'खोज']);
+    // A symbol with a mark is no word, whatever the mark is.
+    expect(splitWords('⚙️ Settings 1️⃣')).toEqual(['settings', '1']);
+  });
+
+  it('takes a letter with a mark, and a wide one, for the letter', () => {
+    expect(splitWords('Notificações do criaUsuário')).toEqual(['notificacoes', 'do', 'cria', 'usuario']);
+    // The same letters written as a letter followed by a mark.
+    expect(splitWords('Notificações'.normalize('NFD'))).toEqual(['notificacoes']);
+    expect(splitWords('ＡＰＩ')).toEqual(['api']);
+    // Elsewhere a mark makes another letter.
+    expect(splitWords('Йод')).toEqual(['йод']);
+  });
+
+  it('looks for pairs of characters where no spaces separate the words', () => {
+    expect(splitWords('GitHubの検索API')).toEqual(['git', 'hubの検索api']);
+    expect(tokenize('GitHubの検索API')).toEqual(['git', 'hub', 'の検', '検索', 'api']);
+    expect(tokenize('データ')).toEqual(['デー', 'ータ']);
+    expect(tokenize('搜')).toEqual(['搜']);
+    expect(tokenize('𠮷野家')).toEqual(['𠮷野', '野家']);
+  });
 });
 
 describe('Bm25Index', () => {
@@ -211,6 +235,9 @@ describe('ToolSearch', () => {
     const plain = await searchOver([long]).search('long_tool');
     expect(plain.hits[0].description).toHaveLength(60);
     expect(plain.hits[0].description.endsWith('...')).toBe(true);
+    // Not in the middle of a character, half of which is no text.
+    const emoji = { ...long, description: `${'x'.repeat(56)}📁${'x'.repeat(9)}` };
+    expect((await searchOver([emoji]).search('long_tool')).hits[0].description).toBe(`${'x'.repeat(56)}📁...`);
 
     const compressed = await new ToolSearch({ list: async () => [long] }, {
       getCompressedDescription: () => 'Short.',
@@ -246,6 +273,26 @@ describe('ToolSearch', () => {
     const result = await searchOver(catalogTools, { semantic }).search('rename a file');
 
     expect(keys(result)[0]).toBe('filesystem/move_file');
+  });
+
+  it('finds tools described in another language', async () => {
+    const tools: CatalogTool[] = [
+      ['listar_avisos', 'Lista as notificações do usuário'],
+      ['kensaku', '社内ドキュメントを検索する'],
+      ['geomsaek', '파일을 검색합니다'],
+      ['read_file', 'Read a file'],
+    ].map(([toolName, description]) => ({
+      serverName: 'docs',
+      toolName,
+      description,
+      inputSchema: { type: 'object' },
+    }));
+    const search = searchOver(tools);
+
+    expect(keys(await search.search('notificacoes'))).toEqual(['docs/listar_avisos']);
+    expect(keys(await search.search('USUÁRIO'))).toEqual(['docs/listar_avisos']);
+    expect(keys(await search.search('ドキュメント検索'))).toEqual(['docs/kensaku']);
+    expect(keys(await search.search('파일'))).toEqual(['docs/geomsaek']);
   });
 
   it('falls back to lexical ranking when the model is unavailable or fails', async () => {
@@ -423,8 +470,23 @@ describe('UsageLog', () => {
     expect(log.load()).toHaveLength(1);
   });
 
+  it('makes the directory of the log, also when somebody has removed it', () => {
+    const state = join(dir, 'state');
+    const file = join(state, 'usage.jsonl');
+    const log = new UsageLog(file, () => true, () => clock);
+    for (const query of ['first', 'second']) {
+      log.recordSearch(query, ['fs/list']);
+      log.recordSelection('fs', 'list');
+      // What another process finds, or this one after a restart.
+      expect(new UsageLog(file, () => true).load()).toEqual([expect.objectContaining({ query, rank: 1 })]);
+      expect(statSync(state).mode & 0o777).toBe(0o700);
+      rmSync(state, { recursive: true });
+    }
+  });
+
   it('keeps choices in memory when the log cannot be written', () => {
-    const log = new UsageLog(join(dir, 'missing-dir', 'usage.jsonl'), () => true, () => clock);
+    writeFileSync(join(dir, 'a-file'), '');
+    const log = new UsageLog(join(dir, 'a-file', 'usage.jsonl'), () => true, () => clock);
     log.recordSearch('show folder', ['fs/list']);
     clock += 1000;
     expect(log.recordSelection('fs', 'list')).toMatchObject({ rank: 1 });
@@ -494,6 +556,22 @@ describe('search tie-breaks', () => {
     }));
     // "yz" is no token of either, only a substring of both names.
     expect(keys(await searchOver(tools).search('yz_'))).toEqual(['aa/xyz_one', 'aa/xyz_two']);
+  });
+
+  it.each(['semantic', 'usage'])('orders tools with the same %s score by name', async (signal) => {
+    const equal = new Map([['b/y', 0.5], ['a/x', 0.5]]);
+    const options = {
+      semantic: { semantic: { score: async () => equal } },
+      usage: { usage: { scores: () => equal, recordSearch: () => undefined } as unknown as UsageLog },
+    }[signal];
+    const tools: CatalogTool[] = [...equal.keys()].map((key) => ({
+      serverName: key[0],
+      toolName: key[2],
+      inputSchema: { type: 'object' },
+    }));
+    const { hits } = await searchOver(tools, options).search('unrelated');
+    // Apart, not just in a tie: the rank a signal gives decides the score.
+    expect(hits.map(({ tool, score }) => [tool, score])).toEqual([['x', 0.045], ['y', 0.042]]);
   });
 
   it('scores an index whose documents have no words', () => {

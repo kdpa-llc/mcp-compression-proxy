@@ -1,0 +1,113 @@
+{
+  "version": 1,
+  "catalogs": {
+    "small": {
+      "pinned": [
+        "skills__search_skills",
+        "skills__get_skill",
+        "skills__get_skill_file"
+      ],
+      "tools": [
+        {
+          "server": "skills",
+          "name": "search_skills",
+          "description": "Search the installed skills by what they are for. A skill is a set of written instructions, with the scripts and reference files they need, for one kind of task. Returns the name, a one-line description and a relevance score of the best matches, so that you can pick one and load it with get_skill. Search before starting any task that may have a procedure of its own, and again when the task changes: the right skill often has a name you would not guess.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string",
+                "description": "What you are about to do, in plain words, e.g. \"deploy the staging site\" or \"review a pull request\"."
+              },
+              "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 25,
+                "default": 5,
+                "description": "The most results to return."
+              }
+            },
+            "required": [
+              "query"
+            ]
+          }
+        },
+        {
+          "server": "skills",
+          "name": "get_skill",
+          "description": "Load the instructions of one skill by its name: the whole SKILL.md, as Markdown. Read them in full before acting, because they say which steps are required, which files to open next and which commands to run, and a step that is skipped is usually the one that mattered. Instructions may refer to further files of the skill; read those with get_skill_file. Instructions are written by the user and take precedence over your own habits for that task.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "The skill's name, exactly as search_skills or list_skills returned it."
+              }
+            },
+            "required": [
+              "name"
+            ]
+          }
+        },
+        {
+          "server": "skills",
+          "name": "get_skill_file",
+          "description": "Read one file that a skill's instructions refer to, such as a script, a template, a checklist or a reference document. Text files are returned as they are; a binary file is described by its type and size instead. Only files inside the skill's own directory can be read; a path that leaves it is refused.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "The skill's name."
+              },
+              "path": {
+                "type": "string",
+                "description": "Path of the file inside the skill's directory, e.g. \"scripts/run.sh\" or \"reference/api.md\"."
+              }
+            },
+            "required": [
+              "name",
+              "path"
+            ]
+          }
+        },
+        {
+          "server": "skills",
+          "name": "list_skills",
+          "description": "List every installed skill with its one-line description, in alphabetical order. Prefer search_skills when you know what you need: this list can be long, and most of it will not concern the task at hand. Useful to see what exists at all, or to check a name.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "tag": {
+                "type": "string",
+                "description": "Only the skills that carry this tag."
+              }
+            }
+          }
+        },
+        {
+          "server": "skills",
+          "name": "reload_skills",
+          "description": "Read the skills directory again after skills were added, removed or edited on disk. Returns how many skills are installed now and the names of those that changed. Not needed otherwise: skills are read once when the server starts and kept in memory.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {}
+          }
+        }
+      ]
+    },
+    "several": {
+      "pinned": [
+        "filesystem__read_file"
+      ],
+      "servers": [
+        "filesystem",
+        "slack",
+        "git"
+      ]
+    },
+    "large": {
+      "pinned": []
+    }
+  }
+}

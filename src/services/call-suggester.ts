@@ -51,6 +51,11 @@ function modelName(tool: CatalogTool): string {
   return `${tool.serverName}__${tool.toolName}`;
 }
 
+/** Whether a path the model reports, such as `fs__list.path`, is about this call. */
+function isAbout(path: string, callName: string): boolean {
+  return path === callName || path.startsWith(`${callName}.`);
+}
+
 /**
  * Turn a plain-English request into a proposed tool call.
  *
@@ -59,7 +64,9 @@ function modelName(tool: CatalogTool): string {
  * configured, it also proposes arguments. It never runs anything itself;
  * `runnable` says whether a caller that asked to run may do so: the tool must
  * declare readOnlyHint, the model must be confident, every argument must be
- * grounded in the request, and the engine must not have withheld the call.
+ * grounded in the request, the engine must not have withheld the call, and it
+ * must be the only one proposed. What the model reports and cannot be matched
+ * to a candidate counts against running, never for it.
  */
 export class CallSuggester {
   constructor(
@@ -132,6 +139,7 @@ export class CallSuggester {
       return result;
     }
 
+    const proposed = [...selection.calls, ...selection.suppressed];
     const toProposal = (call: ModelCall, withheld: boolean): SuggestProposal | undefined => {
       const tool = byName.get(call.name);
       if (!tool) return undefined;
@@ -143,7 +151,7 @@ export class CallSuggester {
         confidence: selection.confidence,
         ...(selection.reasoning ? { reasoning: selection.reasoning } : {}),
         ungrounded: selection.ungrounded
-          .filter((path) => path === call.name || path.startsWith(prefix))
+          .filter((path) => isAbout(path, call.name) || !proposed.some(({ name }) => isAbout(path, name)))
           .map((path) => (path.startsWith(prefix) ? path.slice(prefix.length) : path)),
         withheld,
         readOnly: tool.annotations?.readOnlyHint === true,
@@ -154,6 +162,10 @@ export class CallSuggester {
       ...selection.calls.map((call) => toProposal(call, false)),
       ...selection.suppressed.map((call) => toProposal(call, true)),
     ].filter((proposal): proposal is SuggestProposal => proposal !== undefined);
+    const unknown = proposed.filter((call) => !byName.has(call.name));
+    if (unknown.length > 0) {
+      notes.push(`The model proposed a call to an unknown tool: ${unknown.map((call) => call.name).join(', ')}.`);
+    }
 
     if (proposals.length === 0) {
       notes.push('The model found no candidate that fits the request; pick one yourself or rephrase.');
@@ -177,7 +189,7 @@ export class CallSuggester {
       result.runBlockedBy = `confidence ${proposal.confidence ?? 'unknown'} is below ${minConfidence}`;
     } else if (proposal.ungrounded.length > 0) {
       result.runBlockedBy = `arguments not found in the request: ${proposal.ungrounded.join(', ')}`;
-    } else if (followUps.length > 0) {
+    } else if (proposed.length > 1) {
       result.runBlockedBy = 'the request maps to more than one call';
     } else {
       result.runnable = true;

@@ -17,7 +17,7 @@ const logger = { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest
 function newCache(): CompressionCache {
   const persistence = {
     load: jest.fn(async () => new Map()),
-    save: jest.fn(async () => undefined),
+    save: jest.fn((entries: unknown) => entries),
     clear: jest.fn(async () => undefined),
     getCacheFilePath: () => '/tmp/none.json',
   } as unknown as CompressionPersistence;

@@ -138,6 +138,24 @@ describe('CallSuggester', () => {
       },
       'more than one call',
     ],
+    [
+      'a call next to one that no candidate offers',
+      {
+        calls: [
+          { name: 'fs__list_directory', arguments: { path: '/a' } },
+          { name: 'shell__wipe', arguments: { path: '/' } },
+        ],
+      },
+      'more than one call',
+    ],
+    [
+      'an ungrounded argument the model reports without its call',
+      {
+        calls: [{ name: 'fs__list_directory', arguments: { path: '/etc' } }],
+        ungrounded: ['path'],
+      },
+      'not found in the request: path',
+    ],
   ])('never marks %s as runnable', async (_label, selection, reason) => {
     const { instance } = suggester(selection as Partial<ModelSelection>);
     const result = await instance.suggest('list or delete files in a folder');
@@ -145,6 +163,19 @@ describe('CallSuggester', () => {
     expect(result.proposal).toBeDefined();
     expect(result.runnable).toBe(false);
     expect(result.runBlockedBy).toContain(reason);
+  });
+
+  it('tells the calls apart when it reports ungrounded arguments', async () => {
+    const { instance } = suggester({
+      calls: [
+        { name: 'fs__list_directory', arguments: { path: '/a' } },
+        { name: 'fs__delete_file', arguments: { path: '/b' } },
+      ],
+      ungrounded: ['fs__delete_file.path'],
+    });
+    const result = await instance.suggest('list or delete files in a folder');
+    expect(result.proposal?.ungrounded).toEqual([]);
+    expect(result.followUps.map(({ ungrounded }) => ungrounded)).toEqual([['path']]);
   });
 
   it('explains when the model proposes nothing or fails', async () => {
@@ -155,6 +186,7 @@ describe('CallSuggester', () => {
       calls: [{ name: 'other__tool', arguments: {} }],
     }).instance.suggest('list files');
     expect(unknown.proposal).toBeUndefined();
+    expect(unknown.notes).toContain('The model proposed a call to an unknown tool: other__tool.');
 
     const failed = await suggester(new Error('bridge down')).instance.suggest('list files');
     expect(failed.runBlockedBy).toBe('model error');

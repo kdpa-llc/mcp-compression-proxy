@@ -1,25 +1,28 @@
-import type { CapturedPayload, PayloadReference, PayloadStore } from '../cli/payload-interceptor.js';
+import {
+  excerptChars,
+  type CapturedPayload,
+  type OutputReader,
+  type PayloadReference,
+  type PayloadStore,
+  type StoredOutput,
+} from '../cli/payload-interceptor.js';
 import type { ModelBackend } from '../models/types.js';
 import type { TextResult } from './result-content.js';
 import { fit, shapeOutput, validateShapeSpec, type ShapeMeta, type ShapeSpec } from './output-shaper.js';
 
-/** A payload as reported to the agent: enough to read or search it. */
-export interface PayloadHandle {
-  id: string;
-  chars: number;
-}
+/** A payload as reported to the agent: enough to read, search or shape it. */
+export type PayloadHandle = PayloadReference;
 
 export interface ShapedOutput {
   data?: unknown;
   meta: ShapeMeta;
   /** The complete, unshaped output, kept so the shaped answer can be checked. */
   source?: PayloadHandle;
-  /** Set instead of `data` when even the shaped answer exceeds the threshold. */
-  shapedPayload?: PayloadHandle;
-}
-
-function handle(reference: PayloadReference | undefined): PayloadHandle | undefined {
-  return reference ? { id: reference.id, chars: reference.chars } : undefined;
+  /**
+   * Set instead of `data` when even the shaped answer exceeds the threshold:
+   * its beginning, and the call that returns the rest.
+   */
+  shapedPayload?: StoredOutput;
 }
 
 /** Whether a request carries anything to shape with. */
@@ -44,29 +47,30 @@ export function readShapeSpec(params: Record<string, unknown> | undefined): Shap
  *
  * The source is stored whatever its size (threshold 0): a shaped answer is a
  * claim about the output, and the caller must be able to check it. The shaped
- * answer itself still respects the payload threshold.
+ * answer itself still respects the payload threshold; what is said of one that
+ * does not is written for `reader`, mcp-cli unless told otherwise.
  */
 export async function shapeAndStore(
   output: string,
   spec: ShapeSpec,
   payloadStore: PayloadStore,
   threshold: number,
-  model?: Pick<ModelBackend, 'embed' | 'extract'>
+  model?: Pick<ModelBackend, 'embed' | 'extract'>,
+  reader?: OutputReader
 ): Promise<ShapedOutput> {
-  const source = handle(payloadStore.capture(output, 0).reference);
+  const source = payloadStore.capture(output, 0).reference;
   const shaped = await shapeOutput(output, spec, model);
 
   // shapeOutput's data is parsed JSON, text or null - never undefined.
   const serialized = JSON.stringify(shaped.data);
-  if (serialized.length > threshold) {
-    // Over the threshold, capture always stores it, so this has a reference.
-    const stored = handle(payloadStore.capture(serialized, threshold).reference);
+  const { stored } = payloadStore.capture(serialized, threshold, { reader });
+  if (stored) {
     return {
       meta: {
         ...shaped.meta,
         notes: [
           ...shaped.meta.notes,
-          `The shaped answer is still ${serialized.length} chars; it was stored as a payload. Narrow want, add where, or lower limit.`,
+          `The shaped answer is still ${serialized.length} chars: shapedPayload has its beginning and the call for the rest. Narrow want, add where, or lower limit.`,
         ],
       },
       ...(source ? { source } : {}),
@@ -84,9 +88,10 @@ export interface CompletedShapedOutput extends ShapedOutput {
   warning?: string;
   /** Lossless fallback when the original could not be retained as a payload. */
   originalOutput?: string;
-  /** What came beside the data that was shaped, or where to read it. */
+  /** What came beside the data that was shaped. */
   text?: string;
-  textPayload?: PayloadHandle;
+  /** Its beginning and the call that returns the rest, when it is long. */
+  textPayload?: StoredOutput;
 }
 
 /** What came beside the data is repeated in a shaped answer up to this length. */
@@ -102,7 +107,8 @@ export async function shapeCallResult(
   { output, data: found, alternative }: TextResult,
   spec: ShapeSpec,
   payloadStore: PayloadStore,
-  shape: (source: string) => Promise<ShapedOutput>
+  shape: (source: string) => Promise<ShapedOutput>,
+  reader?: OutputReader
 ): Promise<CompletedShapedOutput> {
   const data = alternative && fit(alternative.value, spec) > fit(found?.value, spec) ? alternative : found;
   const source = data?.json ?? output;
@@ -111,7 +117,8 @@ export async function shapeCallResult(
   if (!text) return shaped;
   if (text.length > MAX_BESIDE_CHARS) {
     try {
-      return { ...shaped, textPayload: handle(payloadStore.capture(text, 0).reference) };
+      const { stored } = payloadStore.capture(text, 0, { shown: MAX_BESIDE_CHARS, reader });
+      return { ...shaped, textPayload: stored };
     } catch {
       // Not stored: better long than lost.
     }
@@ -120,23 +127,35 @@ export async function shapeCallResult(
 }
 
 /**
- * What a finished call returned, stored where it is over the threshold. Data
- * is stored apart from what came beside it, so that it can still be shaped.
+ * What a finished call returned, stored where it is over the threshold, unless
+ * its tool's answers are read whole. Data is stored apart from what came
+ * beside it, so that it can still be shaped. What is returned of a stored part
+ * is written for `reader`. Where nothing can be stored it is given whole: the
+ * call was made, and its answer is better long than lost.
  */
 export function captureCallResult(
-  { output, data }: TextResult,
+  { output, data, whole }: TextResult,
   payloadStore: PayloadStore,
-  threshold: number
+  threshold: number,
+  reader?: OutputReader
 ): CapturedPayload {
-  if (!data || output.length <= threshold) return payloadStore.capture(output, threshold);
-  const beside = payloadStore.capture(data.beside, threshold);
-  // Whatever the first part leaves of the threshold: both end up in one answer.
-  const left = Math.max(0, threshold - beside.output.length);
-  const value = payloadStore.capture(data.json, left);
-  return {
-    output: [beside.output, value.output].filter((part) => part !== '').join('\n'),
-    reference: value.reference ?? beside.reference,
-  };
+  if (whole) return { output };
+  try {
+    if (!data || output.length <= threshold) return payloadStore.capture(output, threshold, { reader });
+    const beside = payloadStore.capture(data.beside, threshold, { reader });
+    // Whatever the first part leaves of the limit: both end up in one answer.
+    const left = Math.max(0, threshold - beside.output.length);
+    const value = payloadStore.capture(data.json, left, {
+      shown: Math.min(excerptChars(threshold), left),
+      reader,
+    });
+    return {
+      output: [beside.output, value.output].filter((part) => part !== '').join('\n'),
+      reference: value.reference ?? beside.reference,
+    };
+  } catch {
+    return { output };
+  }
 }
 
 /**
@@ -157,12 +176,7 @@ export async function shapeCompletedCall(
     try {
       // Usually reuses the already captured original; also recovers if storing
       // the shaped answer evicted it before failing.
-      const reference = payloadStore.capture(output, 0).reference;
-      // A failed write can leave a partial file behind. Do not offer a handle
-      // unless the retained original can actually be read back losslessly.
-      if (reference && payloadStore.read(reference.id, { all: true }).content === output) {
-        source = handle(reference);
-      }
+      source = payloadStore.capture(output, 0).reference;
     } catch {
       // A storage failure must not replace an already completed backend result.
     }

@@ -1,6 +1,7 @@
 import { testProcessEnv } from '../helpers/test-process-env.js';
 import { describe, it, expect, beforeAll, afterAll } from '@jest/globals';
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
+import { once } from 'events';
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync, existsSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -113,8 +114,14 @@ describe('mcp-cli daemon lifecycle', () => {
     ]);
 
     expect(call.code).toBe(0);
-    const payloadId = call.stdout.match(/Payload ID: ([a-f0-9]+)/)?.[1];
+    // The beginning of the output, where it is, and the command for the rest.
+    const payloadId = call.stdout.match(
+      /^Si\n\[Output saved to \S+ \(\d+ chars\); 2 shown\. Rest: mcp-cli output read ([a-f0-9]+) 2\]/
+    )?.[1];
     expect(payloadId).toBeDefined();
+    const rest = await runCli(['output', 'read', payloadId!, '2']);
+    expect(JSON.parse(rest.stdout)).toMatchObject({ offset: 2, eof: true });
+    expect(JSON.parse(rest.stdout).content).toMatch(/^ngle tool executed successfully/);
 
     const found = await runCli([
       'output',
@@ -197,5 +204,26 @@ describe('mcp-cli daemon lifecycle', () => {
     expect(result.stdout).toContain('not running');
     expect(result.stderr).not.toContain('ERR_INVALID_ARG_TYPE');
     expect(existsSync(join(dir, 'daemon.pid'))).toBe(false);
+  }, 30000);
+
+  it('stops a daemon that was started this moment and does not answer yet', async () => {
+    const dir = join(testHome, '.mcp-compression-proxy');
+    const script = join(testHome, 'daemon.js');
+    writeFileSync(
+      script,
+      `require('fs').writeFileSync(${JSON.stringify(join(dir, 'daemon.pid'))}, String(process.pid));
+      console.log('claimed');
+      const answer = (socket) => socket.once('data', (data) =>
+        socket.end(JSON.stringify({ id: JSON.parse(data).id, result: { running: true } }) + '\\n'));
+      setTimeout(() => require('net').createServer(answer).listen(${JSON.stringify(join(dir, 'daemon.sock'))}), 1500);`
+    );
+    const daemon = spawn(process.execPath, [script], { stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      await once(daemon.stdout, 'data');
+      const result = await runCli(['daemon', 'stop']);
+      expect(result.stdout).toContain(`Daemon stopped (PID ${daemon.pid})`);
+    } finally {
+      daemon.kill('SIGKILL');
+    }
   }, 30000);
 });

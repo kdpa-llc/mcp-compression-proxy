@@ -1,4 +1,5 @@
 import type { CatalogTool } from '../mcp/tool-catalog.js';
+import { beginning } from '../utils/whole-cut.js';
 import { alphabetical, Bm25Index } from './bm25.js';
 import { splitWords } from './text.js';
 import { toolKey, type UsageLog } from './usage-log.js';
@@ -86,11 +87,16 @@ function resultText(schema: object | undefined): string {
 
 /** What a listing shows of a description: about 60 characters. */
 export function shortDescription(description: string): string {
-  return description.length > 60 ? description.slice(0, 57) + '...' : description;
+  return description.length > 60 ? beginning(description, 57) + '...' : description;
 }
 
 function normalise(text: string): string {
   return splitWords(text).join(' ');
+}
+
+/** Best first; tools that score the same in an order that does not depend on their servers'. */
+function byScore(a: [string, number], b: [string, number]): number {
+  return b[1] - a[1] || alphabetical(a[0], b[0]);
 }
 
 /**
@@ -145,7 +151,7 @@ export class ToolSearch {
     if (semantic && semantic.size > 0) {
       signals.push('semantic');
       [...semantic]
-        .sort((a, b) => b[1] - a[1])
+        .sort(byScore)
         .slice(0, SEMANTIC_CANDIDATES)
         .forEach(([key], rank) => add(key, WEIGHTS.semantic, rank + 1));
     }
@@ -155,7 +161,7 @@ export class ToolSearch {
       signals.push('usage');
       [...usage]
         .filter(([key]) => byKey.has(key))
-        .sort((a, b) => b[1] - a[1])
+        .sort(byScore)
         .forEach(([key], rank) => add(key, WEIGHTS.usage, rank + 1));
     }
 
@@ -172,9 +178,7 @@ export class ToolSearch {
       }
     }
 
-    const ranked = [...fused]
-      .filter(([key]) => byKey.has(key))
-      .sort((a, b) => b[1] - a[1] || alphabetical(a[0], b[0]));
+    const ranked = [...fused].filter(([key]) => byKey.has(key)).sort(byScore);
 
     const hits = ranked.slice(0, Math.max(1, limit)).map(([key, score]) => {
       const tool = byKey.get(key) as CatalogTool;

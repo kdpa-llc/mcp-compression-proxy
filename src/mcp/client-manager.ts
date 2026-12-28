@@ -1,6 +1,6 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type {
   ConnectionLifecycleDefaults,
@@ -10,7 +10,7 @@ import type {
 } from '../types/index.js';
 import type { Logger } from 'pino';
 import { matchesIgnorePattern, type ConfigResult } from '../config/loader.js';
-import { connectionSecrets, redactError } from '../utils/redact.js';
+import { connectionError } from '../utils/connection-error.js';
 import { MAX_MESSAGE_BYTES } from '../utils/line-splitter.js';
 import { LONGEST_TIMEOUT_MS } from '../utils/settled-within.js';
 import { SERVER_NAME, VERSION } from '../version.js';
@@ -160,12 +160,8 @@ function configFingerprint(config: MCPServerConfig): string {
  * what went wrong.
  */
 function describeError(error: unknown): string {
-  if (error instanceof Error) return error.message;
-
-  const message = (error as { message?: unknown } | null | undefined)?.message;
-  if (typeof message === 'string' && message !== '') return message;
-
-  return 'Unknown error';
+  const message = typeof error === 'string' ? error : (error as { message?: unknown } | null | undefined)?.message;
+  return typeof message === 'string' && message !== '' ? message : 'Unknown error';
 }
 
 function signalProcess(pid: number, signal: NodeJS.Signals): void {
@@ -216,7 +212,7 @@ export function resolveServerConfig(
 ): ResolvedServerConfig {
   return {
     ...server,
-    timeout: server.timeout ?? defaultTimeout,
+    timeout: server.timeout || defaultTimeout,
     inheritEnv: server.inheritEnv ?? defaultInheritEnv,
     softMaxConnectionAgeSeconds:
       server.softMaxConnectionAgeSeconds ??
@@ -232,6 +228,21 @@ export function resolveServerConfig(
     authRetryTools: [...(server.authRetryTools ?? defaults.authRetryTools ?? [])],
   };
 }
+
+/**
+ * Whether a remote server refused a message because it no longer knows the
+ * session: it was restarted, or let the session expire. The transport stays
+ * open and goes on using that session, so every later message fails as well.
+ * 404 is what the protocol asks for; many servers follow the SDK's example,
+ * which answers 400.
+ */
+function isSessionUnknown(error: unknown, sessionId: string | undefined): boolean {
+  if (!(error instanceof StreamableHTTPError) || sessionId === undefined) return false;
+  return error.code === 404 || (error.code === 400 && /no valid session id/i.test(error.message));
+}
+
+/** What the SDK reports once it has given up a remote server's event stream. */
+const STREAM_LOST = /^Maximum reconnection attempts/;
 
 /**
  * Manages backend MCP processes as leased connection generations.
@@ -474,7 +485,7 @@ export class MCPClientManager {
       // reaches past the class's own API.
       client.onclose = () => this.handleDrop(slot, connection);
       client.onerror = (thrown) => {
-        const error = redactError(thrown, connectionSecrets(config));
+        const error = connectionError(thrown, config);
         // Recorded, not acted on: transports report recoverable errors here
         // too. The close that follows a fatal one is what drives the retry,
         // and this leaves a cause behind for getServerStatuses().
@@ -482,6 +493,7 @@ export class MCPClientManager {
           slot.lastError = describeError(error);
         }
         this.logger.warn({ server: config.name, error }, 'MCP server transport error');
+        if (STREAM_LOST.test(describeError(error))) this.handleLostStream(slot, connection);
       };
 
       slot.reconnectAttempt = 0;
@@ -492,7 +504,7 @@ export class MCPClientManager {
       );
       return connection;
     } catch (thrown) {
-      const error = redactError(thrown, connectionSecrets(config));
+      const error = connectionError(thrown, config);
       const errorMessage = describeError(error);
 
       // A timed-out connect leaves the spawned process running. Tear the
@@ -607,6 +619,17 @@ export class MCPClientManager {
 
     this.logger.warn({ server: name, error: slot.lastError }, 'MCP server connection lost');
 
+    this.scheduleReconnect(slot);
+  }
+
+  /**
+   * React to a remote server that can no longer be heard. Nothing closes such a
+   * connection, and calls may go on over it, but what the server says by itself
+   * is lost: that its tools have changed, or that it has started anew.
+   */
+  private handleLostStream(slot: ServerSlot, connection: ManagedConnection): void {
+    if (slot.current !== connection || connection.state !== 'ready') return;
+    this.beginDrain(slot, connection, 'stream-lost');
     this.scheduleReconnect(slot);
   }
 
@@ -1061,7 +1084,7 @@ export class MCPClientManager {
   }
 
   private recordFailure(slot: ServerSlot, error: unknown): void {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = describeError(error);
     slot.lastError = message;
     slot.consecutiveFailures += 1;
 
@@ -1085,9 +1108,17 @@ export class MCPClientManager {
    * Execute work under a lease. Invalidating the context drains this exact
    * generation, so concurrent recovery cannot accidentally close a newer one.
    */
-  async withClient<T>(
+  withClient<T>(
     serverName: string,
     operation: (context: ManagedClientContext) => Promise<T>
+  ): Promise<T> {
+    return this.lease(serverName, operation, true);
+  }
+
+  private async lease<T>(
+    serverName: string,
+    operation: (context: ManagedClientContext) => Promise<T>,
+    mayRepeat: boolean
   ): Promise<T> {
     const { slot, connection } = await this.acquireConnection(serverName);
     slot.lastAttemptAt = Date.now();
@@ -1113,7 +1144,12 @@ export class MCPClientManager {
       }
       return result;
     } catch (thrown) {
-      const error = redactError(thrown, connectionSecrets(connection.config));
+      if (isSessionUnknown(thrown, connection.transport?.sessionId)) {
+        this.beginDrain(slot, connection, 'session-expired');
+        // Refused for its session, before anything ran: any call may be repeated.
+        if (mayRepeat) return this.lease(serverName, operation, false);
+      }
+      const error = connectionError(thrown, connection.config);
       if (!(error instanceof CallCancelledError)) this.recordFailure(slot, error);
       throw error;
     } finally {

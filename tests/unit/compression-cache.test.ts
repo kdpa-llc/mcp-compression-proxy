@@ -1,4 +1,7 @@
-import { describe, it, expect, beforeEach, jest } from '@jest/globals';
+import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
+import { mkdirSync, mkdtempSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { CompressionCache } from '../../src/services/compression-cache.js';
 import { CompressionPersistence } from '../../src/services/compression-persistence.js';
 import type { Logger } from 'pino';
@@ -18,7 +21,7 @@ describe('CompressionCache', () => {
 
     mockPersistence = {
       load: jest.fn(),
-      save: jest.fn(),
+      save: jest.fn((entries: unknown) => entries),
       clear: jest.fn(),
       getCacheFilePath: jest.fn(),
     } as unknown as jest.Mocked<CompressionPersistence>;
@@ -100,6 +103,32 @@ describe('CompressionCache', () => {
       );
 
       expect(result).toBe(original);
+    });
+
+    it('shows an expanded tool as its server describes it now', () => {
+      cache.saveCompressed('fs', 'read', 'Read.', 'What it said before.');
+      expect(cache.getDescription('fs', 'read', 'What it says now.', true)).toBe('What it says now.');
+      // Without a description of its server, the one that was compressed is all there is.
+      expect(cache.getDescription('fs', 'read', undefined, true)).toBe('What it said before.');
+    });
+
+    it('keeps each description written with the one it was written from', () => {
+      cache.saveDescriptions(
+        [
+          { serverName: 'a:b', toolName: 'c', description: 'First.' },
+          { serverName: 'a', toolName: 'b:c', description: 'Second.' },
+          { serverName: 'gone', toolName: 'd', description: 'Third.' },
+        ],
+        [
+          { serverName: 'a:b', toolName: 'c', description: 'The first, at length.' },
+          { serverName: 'a', toolName: 'b:c', description: 'The second, at length.' },
+        ]
+      );
+      expect(cache.getCacheEntries().map(({ original, compressed }) => [original, compressed])).toEqual([
+        ['The first, at length.', 'First.'],
+        ['The second, at length.', 'Second.'],
+        [undefined, 'Third.'],
+      ]);
     });
 
     it('should return fallback original description if no compression exists', () => {
@@ -288,6 +317,22 @@ describe('CompressionCache', () => {
 
     it('reports false when there was nothing cached', () => {
       expect(cache.invalidate('fs', 'never_seen')).toBe(false);
+    });
+
+    it('drops what the same tool shows under other server names, when told its description', () => {
+      cache.saveCompressed('github', 'search', 'Read files.', 'Search code.');
+      cache.saveCompressed('github', 'read', 'Read files.', 'Search code.');
+      cache.saveCompressed('github-old', 'search', 'Search.', 'Search code, slowly.');
+      cache.saveCompressed('hub', 'search', 'No idea of what.');
+
+      expect(cache.invalidate('gh', 'search')).toBe(false);
+      expect(cache.invalidate('gh', 'search', 'Search code.')).toBe(true);
+      expect(cache.getCompressedDescription('gh', 'search', 'Search code.')).toBeUndefined();
+      expect(cache.getAllCached().map(({ serverName, toolName }) => `${serverName}/${toolName}`)).toEqual([
+        'github/read',
+        'github-old/search',
+        'hub/search',
+      ]);
     });
 
     it('is idempotent', () => {
@@ -488,6 +533,77 @@ describe('CompressionCache', () => {
       });
     });
 
+    describe('with other proxies on the same file', () => {
+      let dir: string;
+      const proxy = async () => {
+        const opened = new CompressionCache(mockLogger, new CompressionPersistence(mockLogger, dir));
+        await opened.loadFromDisk();
+        return opened;
+      };
+      const names = (of: CompressionCache) => of.getAllCached().map(({ toolName }) => toolName).sort();
+
+      beforeEach(() => {
+        dir = mkdtempSync(join(tmpdir(), 'mcp-shared-cache-'));
+      });
+      afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+      it('keeps what each of them saved, and learns of it when it saves', async () => {
+        const [first, second] = [await proxy(), await proxy()];
+        first.saveCompressed('srv', 'read', 'Read.', 'Reads.');
+        second.saveCompressed('srv', 'write', 'Write.', 'Writes.');
+        await first.saveToDisk();
+        expect(second.getCompressedDescription('other', 'read', 'Reads.')).toBeUndefined();
+        await second.saveToDisk();
+        expect(names(await proxy())).toEqual(['read', 'write']);
+        expect(names(second)).toEqual(['read', 'write']);
+        // Also by content, which is how another name of the server finds it.
+        expect(second.getCompressedDescription('other', 'read', 'Reads.')).toBe('Read.');
+      });
+
+      it('does not bring back what one of them dropped', async () => {
+        const first = await proxy();
+        first.saveCompressed('srv', 'read', 'Write.', 'Reads.');
+        first.saveCompressed('srv', 'write', 'Write.', 'Writes.');
+        await first.saveToDisk();
+        const second = await proxy();
+        first.invalidate('srv', 'read');
+        await first.saveToDisk();
+        second.saveCompressed('srv', 'list', 'List.', 'Lists.');
+        await second.saveToDisk();
+        expect(names(await proxy())).toEqual(['list', 'write']);
+
+        second.clear();
+        first.saveCompressed('srv', 'move', 'Move.', 'Moves.');
+        await first.saveToDisk();
+        await second.saveToDisk();
+        expect(names(await proxy())).toEqual(['move']);
+      });
+
+      it('saves with the next change what it could not save', async () => {
+        const first = await proxy();
+        const file = first.getCacheFilePath();
+        mkdirSync(join(file, 'in the way'), { recursive: true });
+        first.saveCompressed('srv', 'read', 'Read.', 'Reads.');
+        await expect(first.saveToDisk()).rejects.toThrow();
+        expect(names(first)).toEqual(['read']);
+
+        rmSync(file, { recursive: true });
+        first.saveCompressed('srv', 'write', 'Write.', 'Writes.');
+        await first.saveToDisk();
+        expect(names(await proxy())).toEqual(['read', 'write']);
+      });
+
+      it('starts over after everything was cleared', async () => {
+        const [first, second] = [await proxy(), await proxy()];
+        first.saveCompressed('srv', 'read', 'Read.', 'Reads.');
+        await first.clearAll();
+        second.saveCompressed('srv', 'read', 'Read one.', 'Reads.');
+        await second.saveToDisk();
+        await first.saveToDisk();
+        expect((await proxy()).getCompressedDescription('srv', 'read')).toBe('Read one.');
+      });
+    });
+
     describe('clearAll', () => {
       it('should clear both memory and disk', async () => {
         cache.saveCompressed('server1', 'tool1', 'compressed');
@@ -510,7 +626,7 @@ describe('CompressionCache shared between server names', () => {
   function cacheWith(entries: Map<string, { original?: string; compressed: string; compressedAt: string }> = new Map()) {
     const persistence = {
       load: jest.fn(async () => entries),
-      save: jest.fn(async () => undefined),
+      save: jest.fn((entries: unknown) => entries),
       clear: jest.fn(async () => undefined),
       getCacheFilePath: () => '/tmp/none.json',
     } as unknown as CompressionPersistence;

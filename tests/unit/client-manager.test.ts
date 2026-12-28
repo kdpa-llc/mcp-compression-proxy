@@ -1364,9 +1364,9 @@ describe('MCPClientManager', () => {
       const constructor = Client as unknown as jest.Mock;
       constructor.mockImplementation(() => mockClient);
 
-      // File-level default; the server entry carries no timeout of its own.
+      // File-level default; the server entry sets none of its own.
       await clientManager.initializeServers(
-        [{ name: 'flaky', command: 'cmd', enabled: true }],
+        [{ name: 'flaky', command: 'cmd', enabled: true, timeout: 0 }],
         45
       );
 

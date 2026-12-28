@@ -281,7 +281,7 @@ describe('runCallScript', () => {
   });
 
   it('caches large step output while retaining it for later references', async () => {
-    const largeValue = 'x'.repeat(12_000);
+    const largeValue = 'x'.repeat(16_000);
     const execute = jest.fn(async (
       _server: string,
       tool: string,
@@ -309,8 +309,9 @@ describe('runCallScript', () => {
       10_000
     );
 
-    expect(result.steps[0].payload).toBeDefined();
-    expect(result.steps[0].output).toContain('Payload ID');
+    const { payload, output } = result.steps[0];
+    expect(payload).toEqual({ id: expect.stringMatching(/^[a-f0-9]{64}$/), chars: store.read(payload!.id).totalChars });
+    expect(output).toContain(`mcp-cli output read ${payload!.id} 2000`);
     expect(execute).toHaveBeenNthCalledWith(
       2,
       's',
@@ -384,7 +385,10 @@ describe('runCallScript', () => {
         async () => ({ output: 'big' }),
         store,
         10_000,
-        async () => ({ meta: { notes: [] } as never, shapedPayload: { id: 'p', chars: 3 } })
+        async () => ({
+          meta: { notes: [] } as never,
+          shapedPayload: { id: 'p', chars: 3, shown: 0, start: '', next: 'read p' },
+        })
       );
       expect(result.steps[0].output).toBe('');
       expect(result.steps[0].shaped?.shapedPayload?.id).toBe('p');

@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { DEFAULT_PAYLOAD_THRESHOLD } from '../cli/payload-interceptor.js';
-import { matchesIgnorePattern } from '../config/loader.js';
+import { matchesIgnorePattern, readsWhole } from '../config/loader.js';
 import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
 import { CallCancelledError } from '../mcp/client-manager.js';
 import type { UnavailableServer } from '../mcp/tool-catalog.js';
@@ -35,6 +35,7 @@ import {
 } from '../services/shaped-call.js';
 import { StatsService } from '../services/stats-service.js';
 import type { IPCRequest, IPCResponse, RequestContext } from '../types/index.js';
+import { quieter } from '../utils/logger.js';
 import { stableJson } from '../utils/stable-json.js';
 import { toolArguments } from '../utils/tool-arguments.js';
 
@@ -67,7 +68,7 @@ export class CliView {
           this.model()?.embeddings?.score(query, tools) ?? Promise.resolve(undefined),
       },
     });
-    this.sessions = new SessionManager(services.logger);
+    this.sessions = new SessionManager(quieter(services.logger));
     this.stats = new StatsService(
       services.logger,
       view.backends,
@@ -524,7 +525,7 @@ export class CliRequests {
     const result = await withNameHint(cli.view.catalog, serverName, toolName, () =>
       callToolWithAuthRecovery(cli.view.backends, logger, serverName, toolName, args, options)
     );
-    return textResult(result, this.options.services.payloadStore);
+    return textResult(result, this.options.services.payloadStore, readsWhole(cli.view.config(), serverName, toolName));
   }
 
   private async describe(
@@ -561,10 +562,13 @@ export class CliRequests {
     }
 
     if (action === 'revert') {
-      const reverted = compressionCache
-        .getCacheEntries()
-        .filter(({ serverName, toolName }) => params.all === true || toolKey(serverName, toolName) === params.tool)
-        .filter(({ serverName, toolName }) => compressionCache.invalidate(serverName, toolName))
+      const all = params.all === true;
+      const isWanted = ({ serverName, toolName }: { serverName: string; toolName: string }) =>
+        all || toolKey(serverName, toolName) === params.tool;
+      // One tool may show what was written for it under another server name, with no entry of its own.
+      const live = all ? undefined : tools.find(isWanted);
+      const reverted = [...compressionCache.getCacheEntries().filter(isWanted), ...(live ? [live] : [])]
+        .filter(({ serverName, toolName }) => compressionCache.invalidate(serverName, toolName, live?.description))
         .map(({ serverName, toolName }) => toolKey(serverName, toolName));
       if (reverted.length > 0) await compressionCache.saveToDisk();
       return { result: { reverted } };
@@ -597,15 +601,7 @@ export class CliRequests {
     const pending = tools.filter(needsWork).slice(0, limit);
     const sampler = new CompressionSampler(logger, openAiSamplingHost(compressor));
     const { descriptions, batchesAttempted, batchesFailed } = await sampler.compress(pending);
-    const originals = new Map(tools.map((tool) => [`${tool.serverName}:${tool.toolName}`, tool.description]));
-    for (const entry of descriptions) {
-      compressionCache.saveCompressed(
-        entry.serverName,
-        entry.toolName,
-        entry.description,
-        originals.get(`${entry.serverName}:${entry.toolName}`)
-      );
-    }
+    compressionCache.saveDescriptions(descriptions, tools);
     if (descriptions.length > 0) await compressionCache.saveToDisk();
     return {
       result: {

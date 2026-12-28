@@ -30,6 +30,7 @@
     "cli:stop": "node dist/cli/index.js daemon stop",
     "sync-version": "node scripts/sync-version.mjs",
     "bench:discovery": "tsx benchmarks/discovery/run.ts",
+    "bench:context": "tsx benchmarks/context/run.ts",
     "check:release-notes": "node scripts/check-release-notes.mjs",
     "prepare": "husky || true",
     "prepublishOnly": "npm run build && npm test",

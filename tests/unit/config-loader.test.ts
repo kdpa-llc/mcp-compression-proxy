@@ -280,6 +280,41 @@ describe('Config Loader', () => {
       );
     });
 
+    it('names the file, and says what to write instead', async () => {
+      const problem = async (config: unknown): Promise<string> => {
+        writeFileSync(join(testDir, 'servers.json'), JSON.stringify(config));
+        const { loadJSONServers } = await importLoader();
+        try {
+          loadJSONServers({ log: () => undefined });
+        } catch (error) {
+          return (error as Error).message;
+        }
+        return 'no error';
+      };
+      const server = { name: 'a', command: 'x' };
+
+      expect(await problem({ mcpServers: [], toolExposure: 'eager' })).toBe(
+        `Invalid server configuration in ${join(process.cwd(), 'servers.json')}:\n` +
+          '  - /toolExposure: must be one of "full", "lazy", "auto"\n    Found: "eager"'
+      );
+      expect(await problem({ mcpServers: [], toolExposur: 'lazy' })).toContain(
+        `root: has an unknown field "toolExposur". Did you mean 'toolExposure'`
+      );
+      // One mistake, one line: not what each of the choices misses.
+      const eitherOr = /servers\.json:\n {2}- \/mcpServers\/0: must be started with "command" or reached at "url" or .*\n.*$/;
+      expect(await problem({ mcpServers: [{ name: 'a' }] })).toMatch(eitherOr);
+      expect(await problem({ mcpServers: [{ ...server, url: 'http://x' }] })).toMatch(eitherOr);
+      expect(await problem({ mcpServers: [], inheritEnv: 'yes' })).toMatch(
+        /servers\.json:\n {2}- \/inheritEnv: must be true or false or a list of names\n.*$/
+      );
+      expect(await problem({ mcpServers: [{ ...server, headers: {} }] })).toContain(
+        `in ${join(process.cwd(), 'servers.json')}: "a" sets headers`
+      );
+      expect(await problem({ mcpServers: [{ name: 'a', url: 'http://x', args: [] }] })).toContain(
+        `in ${join(process.cwd(), 'servers.json')}: "a" sets args`
+      );
+    });
+
     it('says what it found without repeating secrets', async () => {
       const lines: string[] = [];
       const failure = async (config: unknown): Promise<string> => {
@@ -288,9 +323,9 @@ describe('Config Loader', () => {
         try {
           loadJSONServers({ log: (line: string) => lines.push(line) });
         } catch (error) {
-          return (error as Error).message;
+          lines.push((error as Error).message);
         }
-        return 'no error';
+        return lines[lines.length - 1];
       };
       const env = { TOKEN: 'hunter2' };
 
@@ -305,7 +340,6 @@ describe('Config Loader', () => {
       );
       expect(await failure({ mcpServers: [{ name: 'x', command: 7 }] })).toContain('Found: 7');
       expect(await failure([1, 2])).toContain('Found: a list of 2');
-      expect(lines.join('\n')).toContain('Validation failed');
       expect(lines.join('\n')).not.toContain('hunter2');
     });
 
@@ -378,6 +412,44 @@ describe('Config Loader', () => {
       expect(() => loadJSONServers({ log })).toThrow('"files" with comand, name');
     });
 
+    it("lets a project replace one of the user's servers, or turn it off by its name", async () => {
+      mkdirSync(join(testDir, '.mcp-compression-proxy'), { recursive: true });
+      const user = join(testDir, '.mcp-compression-proxy', 'servers.json');
+      const server = (name: string) => ({ name, command: `user-${name}` });
+      writeFileSync(user, JSON.stringify({ mcpServers: ['a', 'b', 'c'].map(server) }));
+      const { loadJSONServers } = await importLoader();
+      const serversWith = (mcpServers: unknown) => {
+        writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers }));
+        return loadJSONServers({ log: () => undefined })?.servers;
+      };
+
+      const own = { name: 'c', command: 'project-c' };
+      const expected = [server('a'), { name: 'b', enabled: false }, own];
+      expect(serversWith([{ name: 'b', enabled: false }, own])).toEqual(expected);
+      expect(serversWith({ b: { disabled: true }, c: { command: 'project-c' } })).toEqual(expected);
+      // Only turning off goes by the name alone.
+      expect(() => serversWith([{ name: 'b', enabled: true }])).toThrow('turned off with "enabled": false');
+    });
+
+    it('warns of two servers with one name in the same file', async () => {
+      const mcpServers = [1, 2].map((number) => ({ name: 'x', command: `run-${number}` }));
+      writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers }));
+      const { loadJSONServers } = await importLoader();
+      const log = jest.fn();
+      expect(loadJSONServers({ log })?.servers).toEqual([{ name: 'x', command: 'run-2' }]);
+      expect(log).toHaveBeenCalledWith(expect.stringMatching(/WARNING: .*servers\.json has more than one server "x"/));
+    });
+
+    it('takes 0 as no limit of its own for starting a server, and nothing below', async () => {
+      const { loadJSONServers } = await importLoader();
+      const withTimeout = (timeout: number) => {
+        writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers: [{ name: 'x', command: 'y', timeout }] }));
+        return () => loadJSONServers({ log: () => undefined });
+      };
+      expect(withTimeout(0)).not.toThrow();
+      expect(withTimeout(-5)).toThrow('/mcpServers/0/timeout: must be >= 0');
+    });
+
     it('is not stopped by what other clients leave in such an object', async () => {
       const mcpServers = {
         remote: { command: '', url: 'https://docs.example/mcp', args: [], env: {}, autoApprove: true },
@@ -392,6 +464,8 @@ describe('Config Loader', () => {
       expect(loadJSONServers({ log })?.servers).toEqual([
         { name: 'remote', url: 'https://docs.example/mcp', autoApprove: true },
         { name: 'local', command: 'x', args: [] },
+        { name: 'draft', enabled: false },
+        { name: 'blank', enabled: false },
         { name: 'odd', command: 'x', disabled: 'true' },
       ]);
       expect(log).toHaveBeenCalledWith(expect.stringContaining('"odd" has unrecognized field(s): disabled'));
@@ -640,6 +714,7 @@ describe('Config Loader', () => {
       const userConfig = {
         toolExposure: 'lazy',
         pinnedTools: ['user__tool'],
+        wholeOutputTools: ['user__docs'],
         search: { limit: 10, learnFromUsage: true },
         model: { provider: 'needle', command: '/user/python', timeout: 30 },
         compressor: { url: 'http://user/v1', model: 'small' },
@@ -647,6 +722,7 @@ describe('Config Loader', () => {
       };
       const projectConfig = {
         pinnedTools: ['project__tool'],
+        wholeOutputTools: ['project__*'],
         search: { limit: 5 },
         model: { provider: 'needle', command: '/project/python' },
         compressor: { url: 'http://project/v1', model: 'large' },
@@ -666,6 +742,7 @@ describe('Config Loader', () => {
       expect(result).toEqual(expect.objectContaining({
         toolExposure: 'lazy',
         pinnedTools: ['user__tool', 'project__tool'],
+        wholeOutputTools: ['user__docs', 'project__*'],
         search: { limit: 5, learnFromUsage: true },
         model: { provider: 'needle', command: '/project/python', timeout: 30 },
         compressor: { url: 'http://project/v1', model: 'large' },
@@ -697,6 +774,15 @@ describe('Config Loader', () => {
       });
     });
 
+    it('names the compressor in the log without its credentials', async () => {
+      const url = 'https://user1:pass-word-1@h.example/v1?key=query-secret';
+      writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ compressor: { url, model: 'm' }, mcpServers: [] }));
+      const { loadJSONServers } = await importLoader();
+      const lines: string[] = [];
+      expect(loadJSONServers({ log: (line: string) => lines.push(line) })?.compressor?.url).toBe(url);
+      expect(lines).toContain('[Config] Compressor endpoint: https://[hidden]:[hidden]@h.example/v1[hidden] (m)');
+    });
+
     it('caches the process config until a file changes, and reads another directory on request', async () => {
       writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers: [{ name: 'here', command: 'x' }] }));
       const { loadJSONServersCached, createConfigLoader, clearConfigCache } = await importLoader();
@@ -707,6 +793,40 @@ describe('Config Loader', () => {
 
       const elsewhere = createConfigLoader({ cwd: join(testDir, 'nowhere'), env: {} });
       expect(elsewhere()?.servers ?? []).toEqual([]);
+    });
+
+    it('reads files that it cannot use again only once they have changed', async () => {
+      mkdirSync(join(testDir, '.mcp-compression-proxy'), { recursive: true });
+      writeFileSync(join(testDir, '.mcp-compression-proxy', 'servers.json'), JSON.stringify({ mcpServers: [] }));
+      const project = join(testDir, 'servers.json');
+      writeFileSync(project, '{"mcpServers": 7}');
+      const { createConfigLoader } = await importLoader();
+      const lines: string[] = [];
+      const load = createConfigLoader({ log: (line: string) => lines.push(line) });
+      const problem = () => {
+        try {
+          return load();
+        } catch (error) {
+          return error;
+        }
+      };
+
+      expect(problem()).toMatchObject({ message: expect.stringContaining('/mcpServers: must be array') });
+      const logged = lines.length;
+      expect(logged).toBeGreaterThan(0);
+      expect(problem()).toBe(problem());
+      expect(lines).toHaveLength(logged);
+
+      writeFileSync(project, JSON.stringify({ mcpServers: [{ name: 'fixed', command: 'x' }] }));
+      expect(load()?.servers).toEqual([{ name: 'fixed', command: 'x' }]);
+
+      // What the system refuses may be allowed later without the file changing.
+      unlinkSync(project);
+      mkdirSync(project);
+      const refused = problem();
+      expect(refused).toMatchObject({ code: 'EISDIR' });
+      expect(problem()).not.toBe(refused);
+      rmdirSync(project);
     });
 
     it('appends shareIgnoreEnv patterns from both files', async () => {
@@ -735,8 +855,27 @@ describe('Config Loader', () => {
 
       expect(result?.toolExposure).toBeUndefined();
       expect(result?.pinnedTools).toEqual([]);
+      expect(result?.wholeOutputTools).toEqual([]);
       expect(result?.model).toBeUndefined();
       expect(result?.compressor).toBeUndefined();
+    });
+
+    it.each([
+      ['auto', ['[Config] Tool exposure: auto (1 pinned pattern(s))']],
+      ['full', []],
+    ])('reads toolExposure %s, and says so when it is not the default', async (toolExposure, said) => {
+      writeFileSync(join(testDir, 'servers.json'), JSON.stringify({
+        toolExposure,
+        pinnedTools: ['plain__read'],
+        mcpServers: [{ name: 'plain', command: 'npx' }],
+      }));
+
+      const lines: string[] = [];
+      const { loadJSONServers } = await importLoader();
+      const result = loadJSONServers({ log: (line: string) => lines.push(line) });
+
+      expect(result?.toolExposure).toBe(toolExposure);
+      expect(lines.filter((line) => line.includes('Tool exposure'))).toEqual(said);
     });
 
     it('uses maxConnectionAgeSeconds as a legacy soft-age alias', async () => {
@@ -971,6 +1110,11 @@ describe('Config Loader', () => {
         // process.env.MCP_PROXY_CONFIG is used when context omits configPath and env key
         const withProcessEnv = loadJSONServers({ cwd: testDir });
         expect(withProcessEnv?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-a', 'from-project']);
+
+        // A client with an environment of its own does not get the file this process was started with
+        const withOtherEnv = loadJSONServers({ cwd: testDir, env: {} });
+        expect(withOtherEnv?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-project']);
+        expect(getConfigPath({ env: {} })).toBe(join(testDir, '.mcp-compression-proxy', 'servers.json'));
 
         // Deduplicates when user config points directly to project servers.json
         const sameDirect = loadJSONServers({ configPath: projectFile, cwd: testDir });

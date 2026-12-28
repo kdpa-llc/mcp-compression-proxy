@@ -71,6 +71,7 @@ function cli(
     view: {
       current: async () => undefined,
       unusableConfig: () => undefined,
+      config: () => null,
       backends,
       catalog: {
         nameHint: async () => undefined,
@@ -219,7 +220,7 @@ describe('completed shaped calls preserve backend outcomes', () => {
     expect(shaped.source).toBeUndefined();
   });
 
-  it('uses the full inline original when a failed write leaves a partial payload', async () => {
+  it('stores the original again when a failed write left half of it', async () => {
     const output = 'Created order SYNTHETIC with complete details';
     const c = cli({ output });
     const capture = c.payloadStore.capture.bind(c.payloadStore);
@@ -227,7 +228,7 @@ describe('completed shaped calls preserve backend outcomes', () => {
     jest.spyOn(c.payloadStore, 'capture').mockImplementation((text, threshold) => {
       const captured = capture(text, threshold);
       if (++calls === 1) {
-        writeFileSync(captured.reference!.path, 'partial synthetic output');
+        writeFileSync(c.payloadStore.pathOf(captured.reference!.id), 'partial synthetic output');
         throw new Error('synthetic partial write');
       }
       return captured;
@@ -235,8 +236,8 @@ describe('completed shaped calls preserve backend outcomes', () => {
     const shaped = cliShape(await c.call({ want: { id: 'string' } }));
     expect(c.backends.calls).toHaveLength(1);
     expect(shaped.execution).toBe('completed');
-    expect(shaped.originalOutput).toBe(output);
-    expect(shaped.source).toBeUndefined();
+    expect(shaped.originalOutput).toBeUndefined();
+    expect(c.payloadStore.read(shaped.source!.id, { all: true }).content).toBe(output);
   });
 
   it('recovers the original when storing the shaped answer fails', async () => {

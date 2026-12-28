@@ -1,4 +1,4 @@
-import type { LoggerOptions } from 'pino';
+import type { Logger, LoggerOptions } from 'pino';
 
 /**
  * An error as a log line can show it. pino turns an Error into `{}` under any
@@ -19,26 +19,29 @@ export function describeLoggedError(error: unknown, withStack = false): unknown 
   };
 }
 
-/** The log both entry points write: readable lines, to stderr or to a file. */
-export function loggerOptions(
-  name: string,
-  level: string,
-  destination: string | number
-): LoggerOptions {
+/** How the lines of both logs look: readable, and dated, as one may hold weeks. */
+export const LINE_FORMAT = {
+  colorize: false,
+  translateTime: 'yyyy-mm-dd HH:MM:ss Z',
+  ignore: 'pid,hostname',
+};
+
+/** What both entry points log; each formats and writes the lines itself. */
+export function loggerOptions(name: string, level: string): LoggerOptions {
   const withStack = level === 'debug' || level === 'trace';
   return {
     name,
     level,
     serializers: { error: (error: unknown) => describeLoggedError(error, withStack) },
-    transport: {
-      target: 'pino-pretty',
-      options: {
-        colorize: false,
-        translateTime: 'HH:MM:ss Z',
-        ignore: 'pid,hostname',
-        destination,
-        mkdir: true,
-      },
-    },
   };
+}
+
+/**
+ * For work done on behalf of one client among many. What is worth an entry in
+ * the log of a single client is routine in the daemon's: its info is debug.
+ */
+export function quieter(logger: Logger): Logger {
+  const quiet = Object.create(logger) as Logger;
+  quiet.info = logger.debug;
+  return quiet;
 }

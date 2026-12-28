@@ -10,8 +10,10 @@ jest.mock('../../src/cli/ipc-client.js', () => ({
   NO_TIMEOUT: 0,
 }));
 
-jest.mock('../../src/config/loader.js', () => ({
-  loadJSONServers: jest.fn(),
+jest.mock('../../src/config/loader.js', () => ({ loadJSONServers: jest.fn() }));
+
+jest.mock('../../src/config/config-files.js', () => ({
+  peekSetting: jest.fn(),
   configFiles: () => ({ user: __filename, project: '/nowhere/servers.json' }),
 }));
 
@@ -44,7 +46,9 @@ import {
   unknownCommand,
   commandHelp,
 } from '../../src/cli/commands.js';
+import { peekSetting } from '../../src/config/config-files.js';
 import { loadJSONServers } from '../../src/config/loader.js';
+import type { ServerConfigJSON } from '../../src/config/schema.js';
 
 const mockSendRequest = sendRequest as jest.MockedFunction<typeof sendRequest>;
 const mockIsDaemonRunning = isDaemonRunning as jest.MockedFunction<typeof isDaemonRunning>;
@@ -751,6 +755,10 @@ describe('CLI commands', () => {
 
     it.each([
       ['takes none', { inputSchema: { type: 'object' } }],
+      [
+        'takes none, in many words',
+        { inputSchema: { $schema: 'x', type: 'object', title: 'List', properties: {}, required: [], additionalProperties: false } },
+      ],
       ['says nothing of them', {}],
     ])('calls without the arguments that may still be on their way when the tool %s', async (_label, result) => {
       mockSendRequest.mockResolvedValueOnce({ id: '1', result });
@@ -760,7 +768,16 @@ describe('CLI commands', () => {
     });
 
     it.each([
-      [{ result: { inputSchema: { properties: { path: {} } } } }, /fs\/list takes arguments, .*not called.*Pass - /],
+      ...[
+        { properties: { path: {} } },
+        { anyOf: [{ properties: { path: {} } }, { properties: { id: {} } }] },
+        { $ref: '#/$defs/Arguments' },
+        { type: 'object', additionalProperties: { type: 'string' } },
+        { type: 'object', additionalProperties: true },
+      ].map((inputSchema): [object, RegExp] => [
+        { result: { inputSchema } },
+        /fs\/list takes arguments, .*not called.*Pass - /,
+      ]),
       [{ error: { code: -1, message: "Tool 'list' not found" } }, /Tool 'list' not found/],
     ])('does not call without them otherwise', async (answer, message) => {
       mockSendRequest.mockResolvedValueOnce({ id: '1', ...answer });
@@ -900,6 +917,25 @@ describe('CLI commands', () => {
         0
       );
       expect(stdoutLines.join('\n')).toContain('"one"');
+    });
+
+    it('fails when a step stopped the script, after showing how far it came', async () => {
+      const result = { steps: [{ id: 'one', output: 'no such file', isError: true }], stoppedAt: 'one' };
+      const before = process.exitCode;
+      try {
+        mockSendRequest.mockResolvedValue({ id: '1', result: {} });
+        await handleScript(SOCKET, '[]');
+        expect(process.exitCode).toBe(before);
+
+        stdoutLines = [];
+        mockSendRequest.mockResolvedValue({ id: '1', result });
+        await handleScript(SOCKET, '[]');
+        expect(process.exitCode).toBe(1);
+      } finally {
+        process.exitCode = before;
+      }
+      expect(JSON.parse(stdoutLines.join('\n'))).toEqual(result);
+      expect(stderrLines.join('\n')).toBe('Error: Stopped at step "one", which failed.');
     });
 
     it('sends a time limit with a script', async () => {
@@ -1056,27 +1092,15 @@ describe('CLI commands', () => {
   });
 
   describe('mayStartDaemon', () => {
-    const config = { servers: [], excludePatterns: [], noCompressPatterns: [] };
-
     it.each([
-      ['no configuration', null, true],
-      ['no preference', config, true],
-      ['autoStartDaemon: true', { ...config, cli: { autoStartDaemon: true } }, true],
-      ['autoStartDaemon: false', { ...config, cli: { autoStartDaemon: false } }, false],
-    ])('with %s', (_name, loaded, expected) => {
-      mockLoadConfig.mockImplementation((context) => {
-        context?.log?.('kept off the terminal');
-        return loaded;
-      });
+      ['no preference', {}, true],
+      ['autoStartDaemon: true', { cli: { autoStartDaemon: true } }, true],
+      ['autoStartDaemon: false', { cli: { autoStartDaemon: false } }, false],
+    ])('with %s', (_name, config, expected) => {
+      (peekSetting as jest.Mock).mockImplementation((setting) =>
+        (setting as (config: ServerConfigJSON) => unknown)(config as ServerConfigJSON)
+      );
       expect(mayStartDaemon()).toBe(expected);
-      expect(stderrLines).toEqual([]);
-    });
-
-    it('lets the daemon report a configuration it cannot read', () => {
-      mockLoadConfig.mockImplementation(() => {
-        throw new Error('Invalid JSON');
-      });
-      expect(mayStartDaemon()).toBe(true);
     });
   });
 

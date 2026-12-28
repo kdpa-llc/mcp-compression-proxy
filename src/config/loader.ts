@@ -1,8 +1,10 @@
 import { readFileSync, existsSync, statSync, realpathSync } from 'fs';
-import { join, resolve } from 'path';
-import { configHomeDirectory } from './home-directory.js';
+import { resolve } from 'path';
+import { configFiles, type ConfigContext } from './config-files.js';
 import { describeJsonError } from './json-error.js';
+import { didYouMean } from '../search/nearest.js';
 import type { MCPServerConfig } from '../types/index.js';
+import { connectionSecrets, redactError } from '../utils/redact.js';
 import {
   serverConfigSchema,
   type ServerConfigJSON,
@@ -14,18 +16,11 @@ import {
   type ModelConfig,
   type CompressorConfig,
 } from './schema.js';
-import Ajv from 'ajv';
+import Ajv, { type ErrorObject } from 'ajv';
 
 // verbose: errors carry the value they are about; see describeInvalid.
 const ajv = new Ajv({ allErrors: true, verbose: true });
 const validate = ajv.compile(serverConfigSchema);
-
-/**
- * Get home directory (testable)
- */
-function homedir(): string {
-  return configHomeDirectory.get();
-}
 
 /**
  * Expands environment variables in a string.
@@ -114,19 +109,36 @@ function describeInvalid(path: string, data: unknown): string {
   return /\/(env|headers|args|url|apiKey)(\/|$)/.test(path) ? `a ${typeof data}` : JSON.stringify(data);
 }
 
+/** What to write instead, where the validator only says that a value is wrong. */
+function describeRule({ keyword, message, params, parentSchema, schema }: ErrorObject): string | undefined {
+  switch (keyword) {
+    case 'enum':
+      return `must be one of ${(schema as unknown[]).map((value) => JSON.stringify(value)).join(', ')}`;
+    case 'additionalProperties': {
+      const { additionalProperty: unknown } = params as { additionalProperty: string };
+      const known = Object.keys((parentSchema as { properties: object }).properties);
+      return `has an unknown field "${unknown}".${didYouMean(unknown, known)}`;
+    }
+    case 'oneOf':
+      return `must be ${(schema as { description: string }[]).map(({ description }) => description).join(' or ')}`;
+    default:
+      return message;
+  }
+}
+
 /**
  * Validates JSON config against schema
  */
-function validateConfig(config: unknown, log: Log): ServerConfigJSON {
+function validateConfig(config: unknown, filePath: string, log: Log): ServerConfigJSON {
   if (!validate(config)) {
-    const errors = validate.errors
-      ?.map(
+    const errors = (validate.errors as ErrorObject[])
+      // What each choice of a oneOf misses says less than what the choices are.
+      .filter(({ schemaPath }) => !schemaPath.includes('/oneOf/'))
+      .map(
         (err) =>
-          `  - ${err.instancePath || 'root'}: ${err.message}\n    Found: ${describeInvalid(err.instancePath, err.data)}`
-      )
-      .join('\n');
-    log(`[Config] Validation failed:\n${errors}`);
-    throw new Error(`Invalid server configuration:\n${errors}`);
+          `  - ${err.instancePath || 'root'}: ${describeRule(err)}\n    Found: ${describeInvalid(err.instancePath, err.data)}`
+      );
+    throw new Error(`Invalid server configuration in ${filePath}:\n${errors.join('\n')}`);
   }
 
   const validated = config as ServerConfigJSON;
@@ -137,7 +149,12 @@ function validateConfig(config: unknown, log: Log): ServerConfigJSON {
     Object.keys(serverConfigSchema.properties.mcpServers.items.properties)
   );
 
+  const names = new Set<string>();
   for (const server of validated.mcpServers) {
+    if (names.has(server.name)) {
+      log(`[Config] WARNING: ${filePath} has more than one server "${server.name}"; the last one counts.`);
+    }
+    names.add(server.name);
     const unknown = Object.keys(server).filter((key) => !knownServerKeys.has(key));
 
     if (unknown.length > 0) {
@@ -160,12 +177,11 @@ function validateConfig(config: unknown, log: Log): ServerConfigJSON {
     if (server.url) {
       const offending = STDIO_ONLY_FIELDS.filter((field) => server[field] !== undefined);
       if (offending.length > 0) {
-        const message =
-          `Invalid server configuration: "${server.name}" sets ${offending.join(', ')} ` +
-          `alongside "url". Those fields configure a locally spawned process and have no ` +
-          `effect on a remote server; use "headers" to send credentials instead.`;
-        log(`[Config] Validation failed:\n  - ${message}`);
-        throw new Error(message);
+        throw new Error(
+          `Invalid server configuration in ${filePath}: "${server.name}" sets ${offending.join(', ')} ` +
+            `alongside "url". Those fields configure a locally spawned process and have no ` +
+            `effect on a remote server; use "headers" to send credentials instead.`
+        );
       }
       continue;
     }
@@ -174,11 +190,10 @@ function validateConfig(config: unknown, log: Log): ServerConfigJSON {
     // spawned server they would be dropped in silence - the same failure mode
     // that rejecting unknown keys was meant to end.
     if (server.headers !== undefined) {
-      const message =
-        `Invalid server configuration: "${server.name}" sets headers alongside "command". ` +
-        `Headers are only sent to a remote server; use "env" to pass values to a spawned one.`;
-      log(`[Config] Validation failed:\n  - ${message}`);
-      throw new Error(message);
+      throw new Error(
+        `Invalid server configuration in ${filePath}: "${server.name}" sets headers alongside "command". ` +
+          `Headers are only sent to a remote server; use "env" to pass values to a spawned one.`
+      );
     }
   }
 
@@ -210,25 +225,21 @@ function withoutEmpty(entry: Record<string, unknown>, fields: string[]): Record<
  */
 function withServerList(config: unknown): unknown {
   if (!isRecord(config) || !isRecord(config.mcpServers)) return config;
-  const mcpServers = Object.entries(config.mcpServers).flatMap(([name, server]) => {
-    if (!isRecord(server)) return [server];
+  const mcpServers = Object.entries(config.mcpServers).map(([name, server]) => {
+    if (!isRecord(server)) return server;
     const { disabled, httpUrl, timeout, ...others } = server;
     const rest = withoutEmpty(httpUrl === undefined ? others : { ...others, url: httpUrl }, ['command', 'url']);
-    // Turned off before it was complete; it must not stop the others.
-    if (disabled === true && rest.command === undefined && rest.url === undefined) return [];
     const limit =
       typeof timeout === 'number' && timeout >= LEAST_CALL_LIMIT
         ? { callTimeout: timeout > MOST_SECONDS ? timeout / 1000 : timeout }
         : timeout !== undefined && { timeout };
-    return [
-      {
-        // Anything else is left for the warning about fields that do nothing.
-        ...(typeof disabled === 'boolean' ? { enabled: !disabled } : disabled !== undefined && { disabled }),
-        ...limit,
-        ...withoutEmpty(rest, rest.url === undefined ? ['headers'] : ['args', 'env']),
-        name,
-      },
-    ];
+    return {
+      // Anything else is left for the warning about fields that do nothing.
+      ...(typeof disabled === 'boolean' ? { enabled: !disabled } : disabled !== undefined && { disabled }),
+      ...limit,
+      ...withoutEmpty(rest, rest.url === undefined ? ['headers'] : ['args', 'env']),
+      name,
+    };
   });
   return { ...config, mcpServers };
 }
@@ -245,7 +256,7 @@ function loadJSONConfig(filePath: string, env: NodeJS.ProcessEnv, log: Log): Ser
   try {
     content = readFileSync(filePath, 'utf-8');
     const parsed = withServerList(JSON.parse(content));
-    const validated = validateConfig(parsed, log);
+    const validated = validateConfig(parsed, filePath, log);
 
     // Expand environment variables
     const unresolved = new Set<string>();
@@ -270,35 +281,6 @@ function loadJSONConfig(filePath: string, env: NodeJS.ProcessEnv, log: Log): Ser
   }
 }
 
-/**
- * Whose configuration to read. Each field defaults to this process's own;
- * a daemon passes each client's, so a client started in another project, or
- * with other variables exported, gets the configuration it would have read
- * itself. The user-level file is always this user's: a daemon only serves
- * clients of the user it runs as.
- */
-export interface ConfigContext {
-  /** Directory holding the project-level servers.json. */
-  cwd?: string;
-  /** Variables `${VAR}` references expand from. */
-  env?: NodeJS.ProcessEnv;
-  /** Explicit user-level servers.json path (overrides MCP_PROXY_CONFIG and default). */
-  configPath?: string;
-  /** Receives what loading has to report; stderr by default. */
-  log?: (line: string) => void;
-}
-
-function resolveUserConfigPath(context: ConfigContext): string {
-  const explicit =
-    context.configPath?.trim() ||
-    context.env?.MCP_PROXY_CONFIG?.trim() ||
-    process.env.MCP_PROXY_CONFIG?.trim();
-  if (explicit) {
-    return resolve(context.cwd ?? process.cwd(), explicit);
-  }
-  return join(homedir(), '.mcp-compression-proxy', 'servers.json');
-}
-
 function isSameConfigFile(firstPath: string, secondPath: string): boolean {
   if (resolve(firstPath) === resolve(secondPath)) {
     return true;
@@ -308,18 +290,6 @@ function isSameConfigFile(firstPath: string, secondPath: string): boolean {
   } catch {
     return false;
   }
-}
-
-/**
- * The files a configuration is read from, whether or not they exist.
- * User-level: context.configPath, MCP_PROXY_CONFIG, or ~/.mcp-compression-proxy/servers.json
- * Project-level: ./servers.json
- */
-export function configFiles(context: ConfigContext): { user: string; project: string } {
-  return {
-    user: resolveUserConfigPath(context),
-    project: join(context.cwd ?? process.cwd(), 'servers.json'),
-  };
 }
 
 /**
@@ -376,11 +346,17 @@ export type ConfigResult = {
   compressionFallbackBehavior?: CompressionFallbackBehavior;
   toolExposure?: ToolExposure;
   pinnedTools?: string[];
+  wholeOutputTools?: string[];
   shareIgnoreEnv?: string[];
   search?: SearchConfig;
   model?: ModelConfig;
   compressor?: CompressorConfig;
 } | null;
+
+/** Whether a tool's answers are always read in full, and so are never stored in part. */
+export function readsWhole(config: ConfigResult, serverName: string, toolName: string): boolean {
+  return matchesIgnorePattern(`${serverName}__${toolName}`, config?.wholeOutputTools ?? []);
+}
 
 /**
  * Load and aggregate server configuration from JSON files
@@ -407,6 +383,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
   let compressionFallbackBehavior: CompressionFallbackBehavior = 'original';
   let toolExposure: ToolExposure | undefined;
   let pinnedTools: string[] = [];
+  let wholeOutputTools: string[] = [];
   let shareIgnoreEnv: string[] = [];
   let search: SearchConfig | undefined;
   let model: ModelConfig | undefined;
@@ -458,6 +435,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     toolExposure = userConfig.toolExposure ?? toolExposure;
     backendMode = userConfig.backendMode ?? backendMode;
     pinnedTools = [...(userConfig.pinnedTools ?? [])];
+    wholeOutputTools = [...(userConfig.wholeOutputTools ?? [])];
     shareIgnoreEnv = [...(userConfig.shareIgnoreEnv ?? [])];
     search = userConfig.search ? { ...userConfig.search } : search;
     model = userConfig.model ? { ...userConfig.model } : model;
@@ -475,7 +453,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     log(`[Config] Loaded project-level configuration from: ${paths.project}`);
     log(`[Config] Project config contains ${projectConfig.mcpServers.length} servers`);
 
-    // Append project servers
+    // Append project servers; one of the same name takes the place of the user's
     aggregatedServers = [...aggregatedServers, ...projectConfig.mcpServers];
 
     // Append project exclude patterns
@@ -524,6 +502,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     toolExposure = projectConfig.toolExposure ?? toolExposure;
     backendMode = projectConfig.backendMode ?? backendMode;
     pinnedTools = [...pinnedTools, ...(projectConfig.pinnedTools ?? [])];
+    wholeOutputTools = [...wholeOutputTools, ...(projectConfig.wholeOutputTools ?? [])];
     shareIgnoreEnv = [...shareIgnoreEnv, ...(projectConfig.shareIgnoreEnv ?? [])];
     if (projectConfig.search) {
       search = { ...search, ...projectConfig.search };
@@ -546,6 +525,8 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
   if (!hasAnyConfig) {
     return null;
   }
+
+  aggregatedServers = [...new Map(aggregatedServers.map((server) => [server.name, server])).values()];
 
   // Log disabled servers
   const disabled = aggregatedServers.filter(s => s.enabled === false);
@@ -598,8 +579,8 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     log(`[Config] Compression fallback behavior: ${compressionFallbackBehavior}`);
   }
 
-  if (toolExposure === 'lazy') {
-    log(`[Config] Tool exposure: lazy (${pinnedTools.length} pinned pattern(s))`);
+  if (toolExposure && toolExposure !== 'full') {
+    log(`[Config] Tool exposure: ${toolExposure} (${pinnedTools.length} pinned pattern(s))`);
   }
 
   if (model) {
@@ -607,7 +588,8 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
   }
 
   if (compressor) {
-    log(`[Config] Compressor endpoint: ${compressor.url} (${compressor.model})`);
+    const shown = redactError(compressor.url, connectionSecrets(compressor));
+    log(`[Config] Compressor endpoint: ${shown} (${compressor.model})`);
   }
 
   log(`[Config] Total servers after aggregation: ${aggregatedServers.length}`);
@@ -628,6 +610,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     compressionFallbackBehavior,
     toolExposure,
     pinnedTools,
+    wholeOutputTools,
     shareIgnoreEnv,
     search,
     model,
@@ -654,41 +637,36 @@ function configSignature(context: ConfigContext): string {
     .join('|');
 }
 
-let configCache: { signature: string; result: ConfigResult } | null = null;
-
 /**
- * Cached wrapper around {@link loadJSONServers}.
- *
- * `tools/list` runs on every client refresh, and re-reading, re-validating and
- * re-logging both config files each time is pure overhead. The cache is keyed
- * on file mtime/size, so edits are still picked up without a restart.
- */
-export function loadJSONServersCached(): ConfigResult {
-  const signature = configSignature({});
-
-  if (configCache && configCache.signature === signature) {
-    return configCache.result;
-  }
-
-  const result = loadJSONServers();
-  configCache = { signature, result };
-  return result;
-}
-
-/**
- * A cached loader for one client's configuration, re-read only when its
- * files change; see {@link loadJSONServersCached}. Like it, it returns the
- * same object while nothing changed, so callers can compare by identity.
+ * A cached loader for one client's configuration. `tools/list` runs on every
+ * client refresh, and reading, validating and logging both files each time is
+ * pure overhead, so they are read again only when their time or size changes.
+ * While nothing changed it returns the same object, so callers can compare by
+ * identity, or throws the same error for files that cannot be used.
  */
 export function createConfigLoader(context: ConfigContext): () => ConfigResult {
-  let cache: { signature: string; result: ConfigResult } | undefined;
+  let last: { signature: string; result: ConfigResult; error?: unknown } | undefined;
   return () => {
     const signature = configSignature(context);
-    if (cache?.signature !== signature) {
-      cache = { signature, result: loadJSONServers(context) };
+    if (last?.signature !== signature) {
+      try {
+        last = { signature, result: loadJSONServers(context) };
+      } catch (error) {
+        // Such as a missing permission: that may change without the file.
+        if ((error as NodeJS.ErrnoException).code) throw error;
+        last = { signature, result: null, error };
+      }
     }
-    return cache.result;
+    if (last.error) throw last.error;
+    return last.result;
   };
+}
+
+let ownConfig = createConfigLoader({});
+
+/** The configuration of this process, cached; see {@link createConfigLoader}. */
+export function loadJSONServersCached(): ConfigResult {
+  return ownConfig();
 }
 
 /**
@@ -696,27 +674,10 @@ export function createConfigLoader(context: ConfigContext): () => ConfigResult {
  * within a single process.
  */
 export function clearConfigCache(): void {
-  configCache = null;
+  ownConfig = createConfigLoader({});
 }
 
-/**
- * Get the path that would be used for config
- * (for migration script purposes)
- */
+/** The user-level file, whether or not it exists. */
 export function getConfigPath(context: ConfigContext = {}): string {
-  return resolveUserConfigPath(context);
-}
-
-/**
- * Get the daemon Unix socket path
- */
-export function getSocketPath(): string {
-  return join(homedir(), '.mcp-compression-proxy', 'daemon.sock');
-}
-
-/**
- * Get the daemon PID file path
- */
-export function getPidFilePath(): string {
-  return join(homedir(), '.mcp-compression-proxy', 'daemon.pid');
+  return configFiles(context).user;
 }

@@ -67,6 +67,64 @@ describe('openAiSamplingHost', () => {
     await expect(host.createMessage(params)).rejects.toThrow(message);
   });
 
+  it('keeps what an address asks for behind the path it asks', async () => {
+    const fetchFn = jest.fn<FetchFn>(async () => respond(200, { choices: [{ message: { content: 'x' } }] }));
+    const config = { url: 'https://h.example/openai/v1/?api-version=2026-10-01', model: 'm' };
+    await openAiSamplingHost(config, fetchFn).createMessage(params);
+    expect(fetchFn.mock.calls[0][0]).toBe('https://h.example/openai/v1/chat/completions?api-version=2026-10-01');
+  });
+
+  it.each(['localhost:11434/v1', 'ollama', 'ftp://h/v1'])('says what is wrong with %p as an address', async (url) => {
+    const fetchFn = jest.fn<FetchFn>();
+    await expect(openAiSamplingHost({ url, model: 'm' }, fetchFn).createMessage(params)).rejects.toThrow(
+      "The compressor's url in servers.json must start with http:// or https://"
+    );
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  describe('credentials', () => {
+    const config = {
+      url: 'https://h.example/v1?key=query-secret',
+      model: 'm',
+      apiKey: 'sk-compressor-1',
+      headers: { 'x-org-token': 'org-secret-1', authorization: 'Basic dXNlcjE6cGFzcw==' },
+    };
+    const secrets = /query-secret|sk-compressor|org-secret|dXNlcjE6cGFzcw/;
+    const failure = async (fetchFn?: FetchFn, given = config): Promise<Error> =>
+      openAiSamplingHost(given, fetchFn).createMessage(params).then(
+        () => new Error('answered'),
+        (error: Error) => error
+      );
+
+    it('are hidden where the endpoint quotes them, also where its answer is cut', async () => {
+      const quoted = `${config.apiKey} ${config.headers['x-org-token']} ${config.headers.authorization} ?key=query-secret`;
+      const refused = await failure(async () => respond(401, `Not accepted: ${quoted}`));
+      expect(refused.message).toBe(
+        'Compressor endpoint returned 401: Not accepted: [hidden] [hidden] [hidden] [hidden]'
+      );
+      const cut = await failure(async () => respond(401, `${'x'.repeat(190)}${config.apiKey}`));
+      expect(cut.message).not.toMatch(/sk-/);
+    });
+
+    it('are hidden in what fetch and the parser say', async () => {
+      const refusedByFetch = await failure(undefined, { ...config, url: 'https://user1:pass-word-1@h.example/v1' });
+      expect(refusedByFetch.message).toContain('https://[hidden]:[hidden]@h.example/v1/chat/completions');
+
+      const notJson = await failure(async () => respond(200, config.apiKey));
+      expect(notJson.message).toBe('Compressor endpoint returned a non-JSON response');
+      expect(String(notJson.cause)).toMatch(/JSON/);
+      expect(String(notJson.cause)).not.toMatch(secrets);
+    });
+  });
+
+  it('says why the endpoint cannot be reached', async () => {
+    const cause = new Error('connect ECONNREFUSED 127.0.0.1:11434');
+    const host = openAiSamplingHost({ url: 'http://localhost:11434/v1', model: 'llama3.2' }, () =>
+      Promise.reject(new TypeError('fetch failed', { cause }))
+    );
+    await expect(host.createMessage(params)).rejects.toThrow('fetch failed: connect ECONNREFUSED 127.0.0.1:11434');
+  });
+
   it('times out a request that never answers', async () => {
     const fetchFn: FetchFn = (_url, init) =>
       new Promise((_resolve, reject) => {

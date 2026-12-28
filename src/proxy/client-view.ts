@@ -1,4 +1,5 @@
 import type { Logger } from 'pino';
+import { configFiles } from '../config/config-files.js';
 import { createConfigLoader, type ConfigResult } from '../config/loader.js';
 import type { BackendPool, ClientContext, PooledBackends } from '../mcp/backend-pool.js';
 import { LIST_WAIT_MS, ToolCatalog } from '../mcp/tool-catalog.js';
@@ -102,6 +103,26 @@ export class ClientView implements ProxyView {
    */
   unusableConfig(): string | undefined {
     return this.config() === null ? this.configError : undefined;
+  }
+
+  /**
+   * What an agent needs to know when there are no servers behind the proxy at
+   * all: it sees no more of that than tools it does not have. Undefined once
+   * there is a configuration.
+   */
+  setupHelp(): string | undefined {
+    if (this.config() !== null) return undefined;
+    if (this.configError) {
+      return (
+        'None of the MCP servers behind this proxy are running, because its configuration cannot be used. ' +
+        `They start by themselves once it is corrected.\n\n${this.configError}`
+      );
+    }
+    const { user, project } = configFiles(this.context);
+    return (
+      `No MCP servers are set up behind this proxy yet. List them under "mcpServers" in ${user}, or in ` +
+      `${project} for this directory only, as other MCP clients do. They start by themselves.`
+    );
   }
 
   /** Let go of the backends; they stop once no other view holds them. */

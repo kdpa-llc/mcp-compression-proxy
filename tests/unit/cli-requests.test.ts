@@ -59,7 +59,7 @@ describe('CliRequests', () => {
   });
 
   it("lists, searches, describes and calls the tools of the shell's own project", async () => {
-    const { ask } = setup(mockConfig({ cli: { payloadThreshold: 20 } }));
+    const { ask } = setup(mockConfig({ cli: { payloadThreshold: 10 }, wholeOutputTools: ['mock__tool_002'] }));
 
     const tools = (await ask('tools')).result as { count: number; tools: Array<{ tool: string; description: string }> };
     expect(tools.count).toBe(3);
@@ -77,7 +77,7 @@ describe('CliRequests', () => {
     expect((await ask('info', { server: 'mok', tool: 'tool_001' })).error?.message).toContain("Did you mean 'mock'?");
     const wrong = (await ask('call', { server: 'mock', tool: 'tool001' })).result as { output: string; isError: boolean };
     expect(wrong.isError).toBe(true);
-    expect((await ask('payload-read', { id: /ID: (\w+)/.exec(wrong.output)?.[1], all: true })).result).toMatchObject({
+    expect((await ask('payload-read', { id: /output read (\w+)/.exec(wrong.output)?.[1], all: true })).result).toMatchObject({
       content: expect.stringMatching(/\nDid you mean 'tool_001'/),
     });
 
@@ -90,6 +90,11 @@ describe('CliRequests', () => {
       matches: unknown[];
     };
     expect(matches.matches.length).toBe(1);
+
+    // A tool whose answers are read in full is not stored, however long.
+    const whole = (await ask('call', { server: 'mock', tool: 'tool_002' })).result as { payload?: unknown };
+    expect(whole).toMatchObject({ output: 'tool_002 executed successfully' });
+    expect(whole.payload).toBeUndefined();
   }, 20000);
 
   it('lists one server without waiting for the others, and says how many there are', async () => {
@@ -120,7 +125,8 @@ describe('CliRequests', () => {
     const { ask, fixture: current } = setup({ mcpServers: [{ name: 'mock', comand: 'node' }] });
     const response = await ask('tools');
     expect(response.error?.message).toContain('servers.json cannot be used');
-    expect(response.error?.message).toContain("must have required property 'command'");
+    expect(response.error?.message).toContain('must be started with "command"');
+    expect(response.error?.message).toContain('Found: "mock" with name, comand');
     // What was saved earlier can still be read, and status still answers.
     expect((await ask('payload-read', { id: 'x' })).error?.message).toContain('not found or expired');
     expect((await ask('daemon-status')).error).toBeUndefined();
@@ -277,19 +283,20 @@ describe('CliRequests', () => {
     expect(requeued.requeued).toBe(requeued.confusable.length);
   }, 20000);
 
-  it('counts only the re-queues that dropped a stored compression', async () => {
+  it('re-queues a confusable compression that was made under another server name', async () => {
     const { ask, fixture } = setup(mockConfig({ mcpServers: [
       { name: 'mock', command: process.execPath, args: [MOCK_SERVER], env: { MOCK_TOOL_COUNT: '2' } },
     ] }));
-    // Stored under another server's name, so the audit matches it by content
-    // but there is nothing under mock/tool_000 to drop.
+    // Nothing is stored under mock/tool_000: this one is shown there because
+    // the same tool, by its description, goes by another server name elsewhere.
     const original =
       'Original verbose description for tool_000, long enough that compressing it would visibly change the character count reported by the coverage numbers.';
     fixture.compressionCache.saveCompressed('other', 'tool_000', 'Tool 001 thing.', original);
 
     const audit = (await ask('audit', { requeue: true })).result as { requeued: number; confusable: unknown[] };
     expect(audit.confusable.length).toBeGreaterThan(0);
-    expect(audit.requeued).toBe(0);
+    expect(audit.requeued).toBe(audit.confusable.length);
+    expect(fixture.compressionCache.getCompressedDescription('mock', 'tool_000', original)).toBeUndefined();
   }, 20000);
 
   it('lists, describes and calls a tool that says little', async () => {
@@ -322,8 +329,19 @@ describe('CliRequests', () => {
     expect((await ask('describe', { action: 'revert', tool: 'mock/tool_000' })).result).toEqual({
       reverted: ['mock/tool_000'],
     });
+    // One that is shown under this name, and stored under another.
+    const { description } = (await ask('info', { server: 'mock', tool: 'tool_001' })).result as { description: string };
+    fixture.compressionCache.saveCompressed('other', 'tool_001', 'x', description);
+    expect((await ask('describe', { action: 'revert', tool: 'mock/tool_001' })).result).toEqual({
+      reverted: ['mock/tool_001'],
+    });
+    expect(fixture.compressionCache.getAllCached()).toEqual([]);
+
     fixture.compressionCache.saveCompressed('mock', 'tool_001', 'x', 'y');
-    expect((await ask('describe', { action: 'revert', all: true })).result).toEqual({ reverted: ['mock/tool_001'] });
+    fixture.compressionCache.saveCompressed('other', 'tool_001', 'x', 'y');
+    expect((await ask('describe', { action: 'revert', all: true })).result).toEqual({
+      reverted: ['mock/tool_001', 'other/tool_001'],
+    });
     expect((await ask('describe', { action: 'revert', tool: 'nope' })).result).toEqual({ reverted: [] });
     expect((await ask('describe', { action: 'dance' })).error?.message).toContain('Unknown describe action');
   }, 20000);
@@ -528,7 +546,7 @@ it('builds the default CLI view with the daemon settings', async () => {
       env: fixture.env,
     });
     await view.view.connected();
-    expect(view.threshold()).toBe(10_000);
+    expect(view.threshold()).toBe(15_000);
     expect(view.policy()).toEqual({ noCompressPatterns: [], fallbackBehavior: 'original' });
     expect(view.view.backends.getAuthFailureConfirmer()).toBeUndefined();
 

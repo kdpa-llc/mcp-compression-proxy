@@ -141,30 +141,37 @@ Check the result with `mcp-compression-proxy__audit_compression` (or `mcp-cli au
 
 ### Lazy tool exposure
 
-Set `"toolExposure": "lazy"` to list a few discovery tools instead of every backend schema:
+Set `"toolExposure": "lazy"` to list three discovery tools instead of every backend schema:
 
 | Tool                                  | Does                                                        |
 | ------------------------------------- | ----------------------------------------------------------- |
 | `mcp-compression-proxy__search_tools` | Ranked search over every backend tool                       |
 | `mcp-compression-proxy__get_tool`     | One tool's description, schemas and annotations             |
 | `mcp-compression-proxy__call_tool`    | Call it, optionally with `want`/`where` to shape the result |
-| `mcp-compression-proxy__suggest_tool` | Candidate tools, and a proposed call with the local model   |
-| `mcp-compression-proxy__shape_output` | Shape a saved large output                                  |
 
-`read_output`, `find_output`, `run_script` and `stats` stay listed. Tools matching `pinnedTools` (for example `"filesystem__read_file"`) are still listed directly, so frequent ones need no lookup. This is the `mcp-cli` flow over plain MCP, for clients that cannot run shell commands.
+Tools matching `pinnedTools` (for example `"filesystem__read_file"`) are still listed directly, so frequent ones need no lookup. This is the `mcp-cli` flow over plain MCP, for clients that cannot run shell commands.
 
-In the default full exposure, `call_tool` and `shape_output` are also listed, so any client can ask for a shaped result.
+Nothing else of the proxy's own is listed, and nothing is out of reach. `call_tool` runs the proxy's other tools as tools of the server `mcp-compression-proxy`: `read_output`, `find_output`, `shape_output`, `run_script`, `suggest_tool`, `stats` and the compression tools. `get_tool` with only that server lists them, and an answer that was stored names the exact call that reads on. Their full names keep working for a client that calls them anyway.
+
+`"toolExposure": "auto"` decides by size. While the definitions that lazy exposure would hide come to no more than 4,000 characters, every backend tool is listed with `call_tool` alone, because looking a tool up would cost more than listing it. A larger catalog is listed as in lazy exposure. The choice is made when the tools are first listed. It is given up only for the lazy list, when servers that connect later take the hidden definitions past 6,000 characters, and never taken back: a client that lists its tools again rebuilds the prompt it had cached.
+
+In the default full exposure every tool of the proxy's own is listed beside the backends', `call_tool` and `shape_output` among them, so any client can ask for a shaped result.
+
+What each exposure puts in an agent's context is measured in [benchmarks/context](https://github.com/kdpa-llc/mcp-compression-proxy/tree/main/benchmarks/context), for a small, a medium and a large catalog.
 
 ### One daemon for every client
 
 By default each MCP client starts its own proxy, and each proxy starts its own copy of every backend: five editor windows mean five of each server. Set `"backendMode": "daemon"` (or `MCP_PROXY_BACKEND_MODE=daemon` in the client's MCP config) and each proxy instead attaches to the shared `mcp-cli` daemon, starting it if none is running, and relays its client's messages to a session the daemon runs for it.
 
 - **Each client keeps its own configuration.** The proxy sends its working directory and environment when it attaches, and the daemon reads that client's `servers.json` - project file included - and expands `${VAR}` references from that client's variables. Server names, `excludeTools`, exposure and the rest apply per client. `mcp-cli` commands work the same way: each is answered from the configuration of the directory and shell it ran in.
-- **Multiple isolated profiles.** Pass `--config <path>` (or `MCP_PROXY_CONFIG`) and `--daemon-dir <path>` (or `MCP_DAEMON_BASE_DIR`) to `mcp-compression-proxy` or `mcp-cli` to run separate user configurations and daemon state directories side by side while still merging each workspace's `./servers.json`.
+- **Multiple isolated profiles.** Pass `--config <path>` (or `MCP_PROXY_CONFIG`) and `--daemon-dir <path>` (or `MCP_DAEMON_BASE_DIR`) to `mcp-compression-proxy` or `mcp-cli` to run separate user configurations and daemon state directories side by side while still merging each workspace's `./servers.json`. Saved descriptions stay shared between them: a tool that one profile compressed is compressed for all, and `--clear-cache` clears them for all.
 - **Backends are shared when they are the same.** A backend is identified by what it runs - command, arguments, working directory, environment, URL, headers and its lifecycle settings - not by its name, so clients that describe the same server share one process even under different names. A different token or `AWS_PROFILE` gives a client its own. Shell bookkeeping such as `PWD`, `SHLVL` and `*_SESSION_ID` does not count; list more with `shareIgnoreEnv`.
 - **`share` scopes it per server.** Spawned servers default to `"project"`: shared by clients in the same directory, where they run. Remote servers default to `"global"`. Use `"session"` for a stateful server, such as a browser, that must not be shared between agents, or `"global"` with `cwd` for a spawned server that does not care where it runs.
 - **Everything else is shared once:** the compression cache, saved outputs, search learning and the local model process.
-- **Lifecycle.** A backend keeps running for a minute after its last client leaves, so a restarting client finds it warm. A daemon the proxy started exits after 30 minutes with no client (`MCP_DAEMON_IDLE_TIMEOUT`, or `cli.daemonIdleTimeout` for daemons started otherwise). A proxy of another version is refused, and the daemon exits once its own sessions end, making way for the new version. If no daemon can be used, the proxy runs its backends itself, as in the default mode.
+- **No client owns the daemon.** It is not a child process of the proxy or `mcp-cli` command that started it, so a host that ends one client with all its processes leaves the daemon, and everyone else's tools, running.
+- **A client outlives the daemon.** When the daemon is killed or crashes, each proxy keeps its client connected and moves to the next daemon, starting one as soon as the client asks for something; requests made meanwhile wait. A call that was running is answered with an error saying that it may or may not have run, and is never sent a second time. If no daemon starts, or a third is lost within a minute, the proxy runs the backends itself from then on. What does not survive is what lived in the old daemon only: compression sessions with their expanded tools, and the state of stateful servers.
+- **Stop and restart.** `mcp-cli daemon stop` ends the daemon and its backends now, but not for good: attached clients stay connected, and the next request from one of them starts a daemon again. After `mcp-cli daemon restart` they move to the new daemon by themselves and are told if their tools have changed. That is all an upgrade takes: clients that were started with an earlier release, from 1.7.0 on, go on in the new daemon. Either command cuts off calls that are running, with the same error.
+- **Lifecycle.** A backend keeps running for a minute after its last client leaves, so a restarting client finds it warm. A daemon the proxy started exits after 30 minutes with no client (`MCP_DAEMON_IDLE_TIMEOUT`, or `cli.daemonIdleTimeout` for daemons started otherwise). A proxy that starts with another version is refused, and the daemon exits once its own sessions end, or at `mcp-cli daemon restart`, making way for the new version. If no daemon can be used, the proxy runs its backends itself, as in the default mode.
 
 `mcp-cli daemon status` lists the servers of the current directory's configuration and how many backends and MCP sessions the daemon holds.
 
@@ -174,7 +181,7 @@ By default each MCP client starts its own proxy, and each proxy starts its own c
 | ---------------- | ---------------------------------------------------------- | ------------------------------------------ |
 | Eager MCP client | Every advertised name, description, and input schema       | Nothing additional                         |
 | Native proxy     | Names, shorter cached descriptions, and every input schema | Full description on request                |
-| Native, lazy     | A handful of discovery tools and any pinned tools          | The selected tool's description and schema |
+| Native, lazy     | Three discovery tools and any pinned tools                 | The selected tool's description and schema |
 | Progressive CLI  | A small command vocabulary and compact search results      | The selected tool's description and schema |
 
 Exact savings depend on the number of servers, their schema sizes, and which tools a task uses. The project intentionally does not claim a universal percentage: measure the complete tool definitions in your own stack rather than description text alone.
@@ -232,6 +239,7 @@ flowchart TD
 | `mcp-cli doctor`                                     | Validate configuration and backend health          |
 | `mcp-cli daemon status`                              | Show daemon and connection lifecycle state         |
 | `mcp-cli daemon logs [-n N] [-f]`                    | Read or follow daemon logs                         |
+| `mcp-cli daemon stop`                                | Stop the daemon until a command or client needs it |
 | `mcp-cli daemon restart`                             | Restart the local daemon                           |
 | `mcp-cli help [command]`                             | All commands, or one of them                       |
 
@@ -245,13 +253,23 @@ Pass `--no-auto-start` when a command should fail instead of starting the daemon
 
 ### Large outputs
 
-Tool results longer than 10,000 characters are stored under `~/.mcp-compression-proxy/payloads/` by default. The CLI returns a payload ID instead of flooding the agent's context:
+Tool results over 15,000 characters are stored under `~/.mcp-compression-proxy/payloads/`. In place of one the agent gets its beginning (2,000 characters: enough to see what it is), its full size and the exact call that returns the rest:
+
+```text
+# Release runbook
+...
+[Output saved to ~/.mcp-compression-proxy/payloads/mcp_output_4289....txt (31204 chars); 2000 shown. Next 10000: mcp-cli output read 4289... 2000. mcp-cli output find and mcp-cli output shape take the same id]
+```
 
 ```bash
 mcp-cli output find <payload-id> "needle"
-mcp-cli output read <payload-id> 0 10000
-mcp-cli output read <payload-id> 10000 all
+mcp-cli output read <payload-id> 2000        # the next 10,000 characters
+mcp-cli output read <payload-id> 2000 all    # everything after the beginning
 ```
+
+A native client is told the same in terms of its own tools, and in both `content` and `structuredContent`, because a client shows its model only one of them: `structuredContent.payload` holds `id`, `chars`, `shown`, `start` and `next`, the call to make as `{ tool, arguments }`. `read_output` returns the text as it is, followed by where the page lies and the call for the next one.
+
+`cli.payloadThreshold` moves the limit. A lower one rarely saves anything: a shorter answer costs about as much whole as its beginning, a pointer and a second call. Some answers are always read in full, such as instructions or a document that was asked for. Name those tools in `wholeOutputTools` (`"docs__get_*"`) and their answers are never stored, however long; `--want` and `--where` still shape them.
 
 Files a server embeds in its answer count as text here: `mcp-cli` prints them, and large ones are stored. Images, audio and other binary parts cannot be printed, so `mcp-cli` saves them in the same directory and prints the path. Native clients receive them unchanged.
 
@@ -270,8 +288,8 @@ mcp-cli call github/list_issues '{"owner":"o","repo":"r"}' \
 - Object keys are kept (matched ignoring case, `_` and `-`, or as a dotted path like `user.login`); a one-element list means "a list of these".
 - Leaf types are `string`, `number`, `integer`, `boolean`, `object`, `array` or `any`; `open|closed` means one of those values; a trailing `?` makes a field optional.
 - JSON output is projected with no model: nothing is invented, missing fields come back as `null` and are listed in `meta.missing`.
-- `--where` ranks items by shared words, blended with meaning when the local model is configured, and keeps up to `--limit` (default 20). It can return nothing.
-- When a tool answers with a sentence and puts the data in `structuredContent`, the data is what gets shaped; the sentence comes along as `text`, or as `textPayload` when it is long. Where text and structured data name things differently, fields can be asked for by either.
+- `--where` filters the list that `--want` names, or else the output's main one. It ranks items by shared words, blended with meaning when the local model is configured, and keeps up to `--limit` (default 20). It can return nothing.
+- When a tool answers with a sentence and puts the data in `structuredContent`, the data is what gets shaped; the sentence comes along as `text`, or when it is long as `textPayload`: its beginning and the call for the rest. Where text and structured data name things differently, fields can be asked for by either.
 - Text output needs the local model to extract fields; those answers are labelled `model-extraction` with the model's confidence.
 - The full output is always saved: `source.id` works with `output read`, `output find` and `output shape`.
 
@@ -310,7 +328,7 @@ Scripts can run up to 20 sequential MCP calls. A later step may use a prior JSON
 }
 ```
 
-Scripts stop on the first failed step unless that step sets `continueOnError`. References substitute exact values; they do not transform data.
+Scripts stop on the first failed step, unless that step sets `continueOnError`. `mcp-cli script` then exits with 1, and `run_script` marks its answer as an error. References substitute exact values; they do not transform data.
 
 ## 🔧 Configuration
 
@@ -319,7 +337,7 @@ The proxy reads both of these files when present:
 - `~/.mcp-compression-proxy/servers.json` for user-level servers and defaults.
 - `./servers.json` for project-specific additions and overrides.
 
-Servers and tool patterns from both files are combined. Project-level scalar settings override user-level settings. Configuration changes are watched and healthy backends remain connected when their definitions have not changed.
+Servers and tool patterns from both files are combined. A project's server takes the place of the user's server with the same name, and `{ "name": "github", "enabled": false }`, or `"github": { "disabled": true }`, turns that one off for the project. Project-level scalar settings override user-level settings. Configuration changes are watched and healthy backends remain connected when their definitions have not changed. When there is no configuration, or one that cannot be used, the proxy tells the client's agent why in its MCP `instructions`, and the servers start once the file is right.
 
 ### Local and remote servers
 
@@ -346,7 +364,7 @@ Each server must define exactly one transport: `command` for local stdio or `url
   "excludeTools": ["*__delete_*", "*__experimental*"],
   "noCompressTools": ["filesystem__write_file"],
   "cli": {
-    "payloadThreshold": 10000,
+    "payloadThreshold": 15000,
     "autoStartDaemon": true,
     "daemonLogLevel": "info"
   }
@@ -379,15 +397,16 @@ Local servers inherit the proxy's environment by default. Set `inheritEnv` to `f
 | `hardMaxConnectionAgeSeconds` | `28800`      | Drain a connection at this age and reopen it on demand             |
 | `authErrorPatterns`           | `[]`         | Identify authentication failures in errors or tool results         |
 | `authRetryTools`              | `[]`         | Name tools safe to retry once after authentication recovery        |
-| `cli.payloadThreshold`        | `10000`      | Store larger outputs in private local files                        |
+| `cli.payloadThreshold`        | `15000`      | Store outputs of more characters than this in private local files  |
+| `wholeOutputTools`            | `[]`         | Tools whose answers are returned whole, however long               |
 | `cli.autoStartDaemon`         | `true`       | Start the daemon when a CLI command needs it                       |
-| `cli.daemonLogLevel`          | `"info"`     | Set `debug`, `info`, `warn`, or `error` logging                    |
+| `cli.daemonLogLevel`          | `"info"`     | How much [it logs](#-troubleshooting), from `debug` to `error`     |
 | `cli.daemonIdleTimeout`       | `0`          | Seconds with no client before the daemon exits; `0` never          |
 | `backendMode`                 | `"local"`    | `"daemon"` runs backends in the shared daemon for every client     |
 | `shareIgnoreEnv`              | `[]`         | Variables that do not stop clients sharing a spawned server        |
 | `mcpServers[].share`          | see above    | `"session"`, `"project"` or `"global"` sharing between clients     |
 | `mcpServers[].cwd`            | client dir   | Working directory of a spawned server                              |
-| `toolExposure`                | `"full"`     | `"lazy"` lists discovery tools instead of every schema             |
+| `toolExposure`                | `"full"`     | `"lazy"` lists three discovery tools instead of every schema; `"auto"` does so only for a large catalog |
 | `pinnedTools`                 | `[]`         | Tools still listed directly in lazy exposure                       |
 | `search.limit`                | `15`         | Results returned by search                                         |
 | `search.learnFromUsage`       | `false`      | Record which result was used, to rank it higher next time          |
@@ -517,6 +536,9 @@ mcp-cli daemon logs -n 100
 - A wrong server or tool name is answered with the closest ones there are.
 - A listing that is missing a server's tools names that server and its error on stderr; `search_tools` returns the same as `unavailable`.
 - After changing daemon-specific settings, run `mcp-cli daemon restart`.
+- An error that the daemon "went away before it answered" means that it was stopped, killed or crashed during that call. Check what the call has done before repeating it; the next one works again.
+- The daemon logs to `~/.mcp-compression-proxy/daemon.log`, with dates and times in UTC. At `info` a client gets one entry when it attaches and one when it leaves; `debug` adds its backends and calls. A log of 2 MB is renamed to `daemon.log.1`, replacing the one before, and both can be read by you only.
+- A daemon that starts with the warning that the one before it "never shut down" found that one killed or crashed. A crash is logged with its reason; after a kill the log just stops.
 - Clear saved descriptions with `mcp-compression-proxy --clear-cache`.
 - Native MCP logs go to stderr so stdout remains valid JSON-RPC.
 - A restricted agent sandbox may block the daemon's Unix socket. Grant access to `~/.mcp-compression-proxy/` or run the CLI in the host environment.

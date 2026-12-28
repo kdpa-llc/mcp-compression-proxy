@@ -52,6 +52,7 @@ describe('a proxy started as a server of its own configuration', () => {
     const said = `${line}\n{"id":1}\n{"id`;
     input.write(said);
     expect(await refused).toBeUndefined();
+    expect(input.listenerCount('error')).toBe(0);
     expect(output.read()).toBeNull();
     // What is started for it can tell that something else came in between.
     expect(env[CONFIG_CHAIN_ENV]).toBe(`${own},-`);
@@ -64,6 +65,14 @@ describe('a proxy started as a server of its own configuration', () => {
     const { input, refused } = started();
     input.end();
     expect(await refused).toBe('the client left without a word');
+  });
+
+  it.each([[undefined], [new Error('EIO')]])('has no one to serve when its input breaks: %p', async (error) => {
+    const { input, refused } = started();
+    input.write('{"jsonrpc"');
+    input.destroy(error);
+    expect(await refused).toBe('the client left without a word');
+    expect(input.listenerCount('readable')).toBe(0);
   });
 
   it('is served to a proxy that read other files, and not looked at below none', async () => {

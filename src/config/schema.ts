@@ -1,3 +1,8 @@
+const INHERIT_ENV_CHOICES = [
+  { type: 'boolean', description: 'true or false' },
+  { type: 'array', items: { type: 'string' }, description: 'a list of names' },
+];
+
 /**
  * JSON Schema for MCP server configuration
  */
@@ -51,15 +56,18 @@ export const serverConfigSchema = {
           inheritEnv: {
             description:
               "Which of the proxy's own environment variables this server inherits. true = inherit all (default), false = inherit only the transport's safe defaults (PATH, HOME, ...), or an array of variable names to inherit. Values in `env` always take precedence. Overrides the top-level `inheritEnv`.",
-            oneOf: [{ type: 'boolean' }, { type: 'array', items: { type: 'string' } }],
+            oneOf: INHERIT_ENV_CHOICES,
           },
           enabled: {
             type: 'boolean',
-            description: 'Whether the server is enabled',
+            description:
+              'Whether the server is enabled. An entry with false needs nothing but a name: in a project file it turns off a server of the user-level one.',
           },
           timeout: {
             type: 'number',
-            description: 'Seconds to wait for this server to start and connect.',
+            description:
+              'Seconds to wait for this server to start and connect. 0, like no value, takes the "defaultTimeout".',
+            minimum: 0,
           },
           callTimeout: {
             type: 'number',
@@ -127,8 +135,17 @@ export const serverConfigSchema = {
         },
         required: ['name'],
         // Exactly one transport. `oneOf` also rejects an entry that sets both,
-        // so no extra `not` is needed to catch command+url.
-        oneOf: [{ required: ['command'] }, { required: ['url'] }],
+        // so no extra `not` is needed to catch command+url. The descriptions
+        // are what the loader answers a wrong entry with.
+        oneOf: [
+          { required: ['command'], description: 'started with "command"' },
+          { required: ['url'], description: 'reached at "url"' },
+          {
+            required: ['enabled'],
+            properties: { enabled: { const: false }, command: false, url: false },
+            description: 'turned off with "enabled": false',
+          },
+        ],
         // Deliberately permissive. A misspelled *required* key like "comand"
         // is already rejected by the oneOf above - neither command nor url
         // survives the typo - so strictness here would only add misspelled
@@ -209,9 +226,9 @@ export const serverConfigSchema = {
         payloadThreshold: {
           type: 'number',
           description:
-            'Character threshold for caching large tool outputs in private files. Default: 10000.',
+            'A tool output longer than this many characters is stored in a private file, and its beginning is returned with the call for the rest. Default: 15000.',
           minimum: 0,
-          default: 10000,
+          default: 15000,
         },
         autoStartDaemon: {
           type: 'boolean',
@@ -242,7 +259,7 @@ export const serverConfigSchema = {
     inheritEnv: {
       description:
         "Default environment inheritance for all servers (can be overridden per-server). true = pass the proxy's full environment to every backend server (default), false = pass only the transport's safe defaults (PATH, HOME, ...), or an array of variable names to pass through.",
-      oneOf: [{ type: 'boolean' }, { type: 'array', items: { type: 'string' } }],
+      oneOf: INHERIT_ENV_CHOICES,
     },
     shareIgnoreEnv: {
       type: 'array',
@@ -253,13 +270,19 @@ export const serverConfigSchema = {
     toolExposure: {
       type: 'string',
       description:
-        "How the native proxy presents backend tools. 'full' (default) lists every tool with its schema. 'lazy' lists only search_tools, get_tool and call_tool (plus pinnedTools), so schemas are loaded on demand like mcp-cli does.",
-      enum: ['full', 'lazy'],
+        "How the native proxy presents backend tools. 'full' (default) lists every tool with its schema, and the proxy's own tools. 'lazy' lists only search_tools, get_tool and call_tool (plus pinnedTools), so schemas are loaded on demand like mcp-cli does. 'auto' lists every tool and call_tool while the catalog is small, and what 'lazy' lists once it is not. What is not listed of the proxy's own tools is called through call_tool.",
+      enum: ['full', 'lazy', 'auto'],
     },
     pinnedTools: {
       type: 'array',
       description:
-        "Tool name patterns ('server__tool', wildcards allowed) still listed directly when toolExposure is 'lazy'.",
+        "Tool name patterns ('server__tool', wildcards allowed) still listed directly when toolExposure is 'lazy', or 'auto' over a large catalog.",
+      items: { type: 'string', minLength: 1 },
+    },
+    wholeOutputTools: {
+      type: 'array',
+      description:
+        "Tool name patterns ('server__tool', wildcards allowed) whose answers are returned whole however long they are, because they are always read in full: instructions, a document that was asked for. Shaping with want and where still works on them.",
       items: { type: 'string', minLength: 1 },
     },
     search: {
@@ -376,7 +399,7 @@ export type InheritEnv = boolean | string[];
 export type CompressionFallbackBehavior = 'original' | 'blank';
 
 /** How the native proxy presents backend tools. */
-export type ToolExposure = 'full' | 'lazy';
+export type ToolExposure = 'full' | 'lazy' | 'auto';
 
 /** Which clients of one daemon may share a backend. */
 export type ShareScope = 'session' | 'project' | 'global';
@@ -450,6 +473,7 @@ export type ServerConfigJSON = {
   compressionFallbackBehavior?: CompressionFallbackBehavior;
   toolExposure?: ToolExposure;
   pinnedTools?: string[];
+  wholeOutputTools?: string[];
   search?: SearchConfig;
   model?: ModelConfig;
   compressor?: CompressorConfig;
