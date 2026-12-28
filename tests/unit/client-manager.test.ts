@@ -259,6 +259,14 @@ describe('MCPClientManager', () => {
       expect(Client).toHaveBeenCalledTimes(2);
     });
 
+    it('keeps a connection whose hard limit is longer than a timer can be', async () => {
+      jest.useFakeTimers({ now: new Date('2026-09-02T00:00:00Z') });
+      const monthly = { softMaxConnectionAgeSeconds: 0, hardMaxConnectionAgeSeconds: 2_592_000 };
+      await clientManager.initializeServers([{ name: 'monthly', command: 'cmd', ...monthly }]);
+      await jest.advanceTimersByTimeAsync(86_400_000);
+      expect(clientManager.getServerStatuses()[0].state).toBe('ready');
+    });
+
     it('drains an active eight-hour connection and closes it after the last user releases', async () => {
       jest.useFakeTimers({ now: new Date('2026-09-02T00:00:00Z') });
 

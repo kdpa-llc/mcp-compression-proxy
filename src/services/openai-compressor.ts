@@ -1,4 +1,5 @@
 import type { CompressorConfig } from '../config/schema.js';
+import { LONGEST_TIMEOUT_MS } from '../utils/settled-within.js';
 import type { SamplingHost, SamplingResult } from './compression-sampler.js';
 
 export const DEFAULT_COMPRESSOR_TIMEOUT_SECONDS = 120;
@@ -16,7 +17,7 @@ type FetchFn = (input: string, init: RequestInit) => Promise<Response>;
  */
 export function openAiSamplingHost(config: CompressorConfig, fetchFn: FetchFn = fetch): SamplingHost {
   const endpoint = `${config.url.replace(/\/+$/, '')}/chat/completions`;
-  const timeoutMs = (config.timeout ?? DEFAULT_COMPRESSOR_TIMEOUT_SECONDS) * 1000;
+  const timeoutMs = Math.min((config.timeout ?? DEFAULT_COMPRESSOR_TIMEOUT_SECONDS) * 1000, LONGEST_TIMEOUT_MS);
 
   return {
     getClientCapabilities: () => ({ sampling: {} }),

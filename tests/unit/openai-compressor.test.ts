@@ -80,6 +80,16 @@ describe('openAiSamplingHost', () => {
     await expect(host.createMessage(params)).rejects.toThrow('timed out after 0.05s');
   });
 
+  it('waits when its limit is longer than a timer can be', async () => {
+    const fetchFn: FetchFn = async (_url, init) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (init.signal?.aborted) throw new Error('gave up at once');
+      return respond(200, { choices: [{ message: { content: 'short' } }] });
+    };
+    const host = openAiSamplingHost({ url: 'http://h', model: 'm', timeout: 2_592_000 }, fetchFn);
+    await expect(host.createMessage(params)).resolves.toMatchObject({ content: { text: 'short' } });
+  });
+
   it('drives the existing compression sampler end to end', async () => {
     const fetchFn = jest.fn<FetchFn>(async () =>
       respond(200, {

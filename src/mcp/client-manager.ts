@@ -922,7 +922,7 @@ export class MCPClientManager {
 
     connection.hardExpiryTimer = setTimeout(() => {
       this.beginDrain(slot, connection, 'hard-max-age');
-    }, hardAgeSeconds * 1000);
+    }, Math.min(hardAgeSeconds * 1000, LONGEST_TIMEOUT_MS));
     connection.hardExpiryTimer.unref?.();
   }
 
