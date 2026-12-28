@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
+import { CompressionCache } from '../../src/services/compression-cache.js';
 import { CompressionPersistence } from '../../src/services/compression-persistence.js';
 import type { Logger } from 'pino';
 import * as fs from 'fs/promises';
@@ -41,7 +42,7 @@ describe('CompressionPersistence', () => {
     it('should save and load cache successfully', async () => {
       const cache = new Map([
         [
-          'filesystem:read_file',
+          'filesystem\0read_file',
           {
             original: 'Read the complete contents of a file',
             compressed: 'Read file (text, max 10MB)',
@@ -49,7 +50,7 @@ describe('CompressionPersistence', () => {
           },
         ],
         [
-          'github:create_issue',
+          'github\0create_issue',
           {
             compressed: 'Create GH issue',
             compressedAt: '2024-01-02T00:00:00.000Z',
@@ -61,12 +62,12 @@ describe('CompressionPersistence', () => {
       const loaded = await persistence.load();
 
       expect(loaded.size).toBe(2);
-      expect(loaded.get('filesystem:read_file')).toEqual({
+      expect(loaded.get('filesystem\0read_file')).toEqual({
         original: 'Read the complete contents of a file',
         compressed: 'Read file (text, max 10MB)',
         compressedAt: '2024-01-01T00:00:00.000Z',
       });
-      expect(loaded.get('github:create_issue')).toEqual({
+      expect(loaded.get('github\0create_issue')).toEqual({
         compressed: 'Create GH issue',
         compressedAt: '2024-01-02T00:00:00.000Z',
       });
@@ -75,7 +76,7 @@ describe('CompressionPersistence', () => {
     it('round-trips rewrite kind and parameter descriptions', async () => {
       const cache = new Map([
         [
-          'gh:list_issues',
+          'gh\0list_issues',
           {
             original: 'Gets issues.',
             compressed: 'List issues in one repository.',
@@ -84,15 +85,15 @@ describe('CompressionPersistence', () => {
             parameters: { state: 'open, closed or all' },
           },
         ],
-        ['fs:read', { compressed: 'Read.', compressedAt: '2026-09-23T00:00:00.000Z' }],
+        ['fs\0read', { compressed: 'Read.', compressedAt: '2026-09-23T00:00:00.000Z' }],
       ]);
 
       await persistence.save(cache);
       const loaded = await persistence.load();
 
-      expect(loaded.get('gh:list_issues')).toEqual(cache.get('gh:list_issues'));
-      expect(loaded.get('fs:read')).not.toHaveProperty('kind');
-      expect(loaded.get('fs:read')).not.toHaveProperty('parameters');
+      expect(loaded.get('gh\0list_issues')).toEqual(cache.get('gh\0list_issues'));
+      expect(loaded.get('fs\0read')).not.toHaveProperty('kind');
+      expect(loaded.get('fs\0read')).not.toHaveProperty('parameters');
     });
 
     it('should return empty cache when file does not exist', async () => {
@@ -102,7 +103,7 @@ describe('CompressionPersistence', () => {
 
     it('should create cache directory if it does not exist', async () => {
       const cache = new Map([
-        ['server:tool', { compressed: 'Test', compressedAt: '2024-01-01T00:00:00.000Z' }],
+        ['server\0tool', { compressed: 'Test', compressedAt: '2024-01-01T00:00:00.000Z' }],
       ]);
 
       await persistence.save(cache);
@@ -111,10 +112,46 @@ describe('CompressionPersistence', () => {
       expect(stat.isDirectory()).toBe(true);
     });
 
+    it('keeps names with colons whole on disk', async () => {
+      const names = [
+        ['srv', 'admin'],
+        ['srv', 'admin:users:list'],
+        ['srv', 'admin:users:drop'],
+        ['plugin:data', 'hex'],
+        ['plugin', 'data:hex'],
+      ];
+      const written = new CompressionCache(mockLogger, persistence);
+      for (const [server, tool] of names) written.saveCompressed(server, tool, `${tool} of ${server}`, 'long');
+      await written.saveToDisk();
+
+      const read = new CompressionCache(mockLogger, persistence);
+      await read.loadFromDisk();
+      expect(read.getAllCached()).toEqual(names.map(([serverName, toolName]) => ({ serverName, toolName })));
+      for (const [server, tool] of names) {
+        expect(read.getCompressedDescription(server, tool, 'long')).toBe(`${tool} of ${server}`);
+      }
+    });
+
+    it('leaves out what earlier releases filed under one name when they cut others at a colon', async () => {
+      const entry = (toolName: string, compressedDescription: string) => ({
+        serverName: 'srv',
+        toolName,
+        compressedDescription,
+        compressedAt: '2024-01-01T00:00:00.000Z',
+      });
+      const compressions = [entry('admin', 'Drop users.'), entry('read', 'Read.'), entry('admin', 'List users.')];
+      await fs.mkdir(testCacheDir, { recursive: true });
+      await fs.writeFile(
+        path.join(testCacheDir, 'cache.json'),
+        JSON.stringify({ version: 1, lastUpdated: '2024-01-01T00:00:00.000Z', compressions })
+      );
+      expect([...(await persistence.load()).keys()]).toEqual(['srv\0read']);
+    });
+
     it('should handle cache with special characters in names', async () => {
       const cache = new Map([
         [
-          'server-with-dash:tool_with_underscore',
+          'server-with-dash\0tool_with_underscore',
           { compressed: 'Test', compressedAt: '2024-01-01T00:00:00.000Z' },
         ],
       ]);
@@ -122,7 +159,7 @@ describe('CompressionPersistence', () => {
       await persistence.save(cache);
       const loaded = await persistence.load();
 
-      expect(loaded.get('server-with-dash:tool_with_underscore')).toEqual({
+      expect(loaded.get('server-with-dash\0tool_with_underscore')).toEqual({
         compressed: 'Test',
         compressedAt: '2024-01-01T00:00:00.000Z',
       });
@@ -139,10 +176,10 @@ describe('CompressionPersistence', () => {
 
     it('should overwrite existing cache file', async () => {
       const cache1 = new Map([
-        ['server1:tool1', { compressed: 'Version 1', compressedAt: '2024-01-01T00:00:00.000Z' }],
+        ['server1\0tool1', { compressed: 'Version 1', compressedAt: '2024-01-01T00:00:00.000Z' }],
       ]);
       const cache2 = new Map([
-        ['server2:tool2', { compressed: 'Version 2', compressedAt: '2024-01-02T00:00:00.000Z' }],
+        ['server2\0tool2', { compressed: 'Version 2', compressedAt: '2024-01-02T00:00:00.000Z' }],
       ]);
 
       await persistence.save(cache1);
@@ -151,15 +188,15 @@ describe('CompressionPersistence', () => {
       const loaded = await persistence.load();
 
       expect(loaded.size).toBe(1);
-      expect(loaded.get('server2:tool2')).toBeDefined();
-      expect(loaded.get('server1:tool1')).toBeUndefined();
+      expect(loaded.get('server2\0tool2')).toBeDefined();
+      expect(loaded.get('server1\0tool1')).toBeUndefined();
     });
   });
 
   describe('version handling', () => {
     it('should include version in saved file', async () => {
       const cache = new Map([
-        ['server:tool', { compressed: 'Test', compressedAt: '2024-01-01T00:00:00.000Z' }],
+        ['server\0tool', { compressed: 'Test', compressedAt: '2024-01-01T00:00:00.000Z' }],
       ]);
 
       await persistence.save(cache);
@@ -173,7 +210,7 @@ describe('CompressionPersistence', () => {
 
     it('should include lastUpdated in saved file', async () => {
       const cache = new Map([
-        ['server:tool', { compressed: 'Test', compressedAt: '2024-01-01T00:00:00.000Z' }],
+        ['server\0tool', { compressed: 'Test', compressedAt: '2024-01-01T00:00:00.000Z' }],
       ]);
 
       await persistence.save(cache);
@@ -220,7 +257,7 @@ describe('CompressionPersistence', () => {
   describe('clear', () => {
     it('should delete cache file', async () => {
       const cache = new Map([
-        ['server:tool', { compressed: 'Test', compressedAt: '2024-01-01T00:00:00.000Z' }],
+        ['server\0tool', { compressed: 'Test', compressedAt: '2024-01-01T00:00:00.000Z' }],
       ]);
 
       await persistence.save(cache);

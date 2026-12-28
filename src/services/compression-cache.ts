@@ -5,7 +5,7 @@ import type {
 } from '../types/compression.js';
 import type { CacheMetrics } from '../types/compression.js';
 import type { Logger } from 'pino';
-import { CompressionPersistence } from './compression-persistence.js';
+import { CompressionPersistence, cacheKey, splitCacheKey } from './compression-persistence.js';
 import { matchesIgnorePattern } from '../config/loader.js';
 import type { CompressionFallbackBehavior } from '../config/schema.js';
 
@@ -19,10 +19,7 @@ export interface DisplayPolicy {
   fallbackBehavior?: CompressionFallbackBehavior;
 }
 
-/**
- * In-memory cache for compressed tool descriptions
- * Key format: "serverName:toolName"
- */
+/** In-memory cache for compressed tool descriptions, by `cacheKey`. */
 export class CompressionCache {
   private cache: CompressedToolCache = {};
   /** Entries by tool name and original description; rebuilt after any change. */
@@ -76,17 +73,12 @@ export class CompressionCache {
     compressed: string;
     compressedAt: string;
   }> {
-    return Object.entries(this.cache).map(([key, value]) => {
-      const colon = key.indexOf(':');
-      return {
-        serverName: key.slice(0, colon),
-        // A tool's own name may hold more of them.
-        toolName: key.slice(colon + 1),
-        original: value.original,
-        compressed: value.compressed,
-        compressedAt: value.compressedAt,
-      };
-    });
+    return Object.entries(this.cache).map(([key, value]) => ({
+      ...splitCacheKey(key),
+      original: value.original,
+      compressed: value.compressed,
+      compressedAt: value.compressedAt,
+    }));
   }
 
   /**
@@ -95,13 +87,6 @@ export class CompressionCache {
    */
   private shouldBypassCompression(toolName: string, policy?: DisplayPolicy): boolean {
     return matchesIgnorePattern(toolName, policy?.noCompressPatterns ?? this.noCompressPatterns);
-  }
-
-  /**
-   * Generate cache key from server and tool name
-   */
-  private getKey(serverName: string, toolName: string): string {
-    return `${serverName}:${toolName}`;
   }
 
   /**
@@ -118,16 +103,16 @@ export class CompressionCache {
     toolName: string,
     liveOriginal?: string
   ): CachedDescription | undefined {
-    const own = this.cache[this.getKey(serverName, toolName)];
+    const own = this.cache[cacheKey(serverName, toolName)];
     if (liveOriginal === undefined || (own && (!own.original || own.original === liveOriginal))) {
       return own;
     }
     this.byContent ??= new Map(
       Object.entries(this.cache).flatMap(([key, entry]) =>
-        entry.original ? [[`${key.slice(key.indexOf(':') + 1)}\0${entry.original}`, entry] as const] : []
+        entry.original ? [[cacheKey(splitCacheKey(key).toolName, entry.original), entry] as const] : []
       )
     );
-    return this.byContent.get(`${toolName}\0${liveOriginal}`) ?? own;
+    return this.byContent.get(cacheKey(toolName, liveOriginal)) ?? own;
   }
 
   /**
@@ -141,7 +126,7 @@ export class CompressionCache {
     originalDescription?: string,
     options: { kind?: CachedDescription['kind']; parameters?: Record<string, string> } = {}
   ): void {
-    const key = this.getKey(serverName, toolName);
+    const key = cacheKey(serverName, toolName);
     this.byContent = undefined;
 
     this.cache[key] = {
@@ -273,7 +258,7 @@ export class CompressionCache {
    * disk write.
    */
   invalidate(serverName: string, toolName: string): boolean {
-    const key = this.getKey(serverName, toolName);
+    const key = cacheKey(serverName, toolName);
 
     if (!this.cache[key]) return false;
 
@@ -387,10 +372,7 @@ export class CompressionCache {
    * Get all cached tools
    */
   getAllCached(): Array<{ serverName: string; toolName: string }> {
-    return Object.keys(this.cache).map((key) => {
-      const [serverName, toolName] = key.split(':');
-      return { serverName, toolName };
-    });
+    return Object.keys(this.cache).map(splitCacheKey);
   }
 
   /**
