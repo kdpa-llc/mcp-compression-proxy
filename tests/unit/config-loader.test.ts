@@ -301,11 +301,11 @@ describe('Config Loader', () => {
         `root: has an unknown field "toolExposur". Did you mean 'toolExposure'`
       );
       // One mistake, one line: not what each of the choices misses.
-      const eitherOr = /servers\.json:\n {2}- \/mcpServers\/0: must have either "command" or "url"\n.*$/;
+      const eitherOr = /servers\.json:\n {2}- \/mcpServers\/0: must be started with "command" or reached at "url" or .*\n.*$/;
       expect(await problem({ mcpServers: [{ name: 'a' }] })).toMatch(eitherOr);
       expect(await problem({ mcpServers: [{ ...server, url: 'http://x' }] })).toMatch(eitherOr);
       expect(await problem({ mcpServers: [], inheritEnv: 'yes' })).toMatch(
-        /servers\.json:\n {2}- \/inheritEnv: must be boolean or a list of names\n.*$/
+        /servers\.json:\n {2}- \/inheritEnv: must be true or false or a list of names\n.*$/
       );
       expect(await problem({ mcpServers: [{ ...server, headers: {} }] })).toContain(
         `in ${join(process.cwd(), 'servers.json')}: "a" sets headers`
@@ -412,6 +412,44 @@ describe('Config Loader', () => {
       expect(() => loadJSONServers({ log })).toThrow('"files" with comand, name');
     });
 
+    it("lets a project replace one of the user's servers, or turn it off by its name", async () => {
+      mkdirSync(join(testDir, '.mcp-compression-proxy'), { recursive: true });
+      const user = join(testDir, '.mcp-compression-proxy', 'servers.json');
+      const server = (name: string) => ({ name, command: `user-${name}` });
+      writeFileSync(user, JSON.stringify({ mcpServers: ['a', 'b', 'c'].map(server) }));
+      const { loadJSONServers } = await importLoader();
+      const serversWith = (mcpServers: unknown) => {
+        writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers }));
+        return loadJSONServers({ log: () => undefined })?.servers;
+      };
+
+      const own = { name: 'c', command: 'project-c' };
+      const expected = [server('a'), { name: 'b', enabled: false }, own];
+      expect(serversWith([{ name: 'b', enabled: false }, own])).toEqual(expected);
+      expect(serversWith({ b: { disabled: true }, c: { command: 'project-c' } })).toEqual(expected);
+      // Only turning off goes by the name alone.
+      expect(() => serversWith([{ name: 'b', enabled: true }])).toThrow('turned off with "enabled": false');
+    });
+
+    it('warns of two servers with one name in the same file', async () => {
+      const mcpServers = [1, 2].map((number) => ({ name: 'x', command: `run-${number}` }));
+      writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers }));
+      const { loadJSONServers } = await importLoader();
+      const log = jest.fn();
+      expect(loadJSONServers({ log })?.servers).toEqual([{ name: 'x', command: 'run-2' }]);
+      expect(log).toHaveBeenCalledWith(expect.stringMatching(/WARNING: .*servers\.json has more than one server "x"/));
+    });
+
+    it('takes 0 as no limit of its own for starting a server, and nothing below', async () => {
+      const { loadJSONServers } = await importLoader();
+      const withTimeout = (timeout: number) => {
+        writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers: [{ name: 'x', command: 'y', timeout }] }));
+        return () => loadJSONServers({ log: () => undefined });
+      };
+      expect(withTimeout(0)).not.toThrow();
+      expect(withTimeout(-5)).toThrow('/mcpServers/0/timeout: must be >= 0');
+    });
+
     it('is not stopped by what other clients leave in such an object', async () => {
       const mcpServers = {
         remote: { command: '', url: 'https://docs.example/mcp', args: [], env: {}, autoApprove: true },
@@ -426,6 +464,8 @@ describe('Config Loader', () => {
       expect(loadJSONServers({ log })?.servers).toEqual([
         { name: 'remote', url: 'https://docs.example/mcp', autoApprove: true },
         { name: 'local', command: 'x', args: [] },
+        { name: 'draft', enabled: false },
+        { name: 'blank', enabled: false },
         { name: 'odd', command: 'x', disabled: 'true' },
       ]);
       expect(log).toHaveBeenCalledWith(expect.stringContaining('"odd" has unrecognized field(s): disabled'));

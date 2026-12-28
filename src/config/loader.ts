@@ -119,12 +119,8 @@ function describeRule({ keyword, message, params, parentSchema, schema }: ErrorO
       const known = Object.keys((parentSchema as { properties: object }).properties);
       return `has an unknown field "${unknown}".${didYouMean(unknown, known)}`;
     }
-    case 'oneOf': {
-      const choices = schema as { required?: string[]; type?: string }[];
-      return choices[0].required
-        ? `must have either ${choices.map(({ required }) => `"${required}"`).join(' or ')}`
-        : `must be ${choices.map(({ type }) => (type === 'array' ? 'a list of names' : type)).join(' or ')}`;
-    }
+    case 'oneOf':
+      return `must be ${(schema as { description: string }[]).map(({ description }) => description).join(' or ')}`;
     default:
       return message;
   }
@@ -153,7 +149,12 @@ function validateConfig(config: unknown, filePath: string, log: Log): ServerConf
     Object.keys(serverConfigSchema.properties.mcpServers.items.properties)
   );
 
+  const names = new Set<string>();
   for (const server of validated.mcpServers) {
+    if (names.has(server.name)) {
+      log(`[Config] WARNING: ${filePath} has more than one server "${server.name}"; the last one counts.`);
+    }
+    names.add(server.name);
     const unknown = Object.keys(server).filter((key) => !knownServerKeys.has(key));
 
     if (unknown.length > 0) {
@@ -224,25 +225,21 @@ function withoutEmpty(entry: Record<string, unknown>, fields: string[]): Record<
  */
 function withServerList(config: unknown): unknown {
   if (!isRecord(config) || !isRecord(config.mcpServers)) return config;
-  const mcpServers = Object.entries(config.mcpServers).flatMap(([name, server]) => {
-    if (!isRecord(server)) return [server];
+  const mcpServers = Object.entries(config.mcpServers).map(([name, server]) => {
+    if (!isRecord(server)) return server;
     const { disabled, httpUrl, timeout, ...others } = server;
     const rest = withoutEmpty(httpUrl === undefined ? others : { ...others, url: httpUrl }, ['command', 'url']);
-    // Turned off before it was complete; it must not stop the others.
-    if (disabled === true && rest.command === undefined && rest.url === undefined) return [];
     const limit =
       typeof timeout === 'number' && timeout >= LEAST_CALL_LIMIT
         ? { callTimeout: timeout > MOST_SECONDS ? timeout / 1000 : timeout }
         : timeout !== undefined && { timeout };
-    return [
-      {
-        // Anything else is left for the warning about fields that do nothing.
-        ...(typeof disabled === 'boolean' ? { enabled: !disabled } : disabled !== undefined && { disabled }),
-        ...limit,
-        ...withoutEmpty(rest, rest.url === undefined ? ['headers'] : ['args', 'env']),
-        name,
-      },
-    ];
+    return {
+      // Anything else is left for the warning about fields that do nothing.
+      ...(typeof disabled === 'boolean' ? { enabled: !disabled } : disabled !== undefined && { disabled }),
+      ...limit,
+      ...withoutEmpty(rest, rest.url === undefined ? ['headers'] : ['args', 'env']),
+      name,
+    };
   });
   return { ...config, mcpServers };
 }
@@ -448,7 +445,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     log(`[Config] Loaded project-level configuration from: ${paths.project}`);
     log(`[Config] Project config contains ${projectConfig.mcpServers.length} servers`);
 
-    // Append project servers
+    // Append project servers; one of the same name takes the place of the user's
     aggregatedServers = [...aggregatedServers, ...projectConfig.mcpServers];
 
     // Append project exclude patterns
@@ -519,6 +516,8 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
   if (!hasAnyConfig) {
     return null;
   }
+
+  aggregatedServers = [...new Map(aggregatedServers.map((server) => [server.name, server])).values()];
 
   // Log disabled servers
   const disabled = aggregatedServers.filter(s => s.enabled === false);

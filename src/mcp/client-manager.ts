@@ -216,7 +216,7 @@ export function resolveServerConfig(
 ): ResolvedServerConfig {
   return {
     ...server,
-    timeout: server.timeout ?? defaultTimeout,
+    timeout: server.timeout || defaultTimeout,
     inheritEnv: server.inheritEnv ?? defaultInheritEnv,
     softMaxConnectionAgeSeconds:
       server.softMaxConnectionAgeSeconds ??

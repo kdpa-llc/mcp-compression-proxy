@@ -323,7 +323,7 @@ The proxy reads both of these files when present:
 - `~/.mcp-compression-proxy/servers.json` for user-level servers and defaults.
 - `./servers.json` for project-specific additions and overrides.
 
-Servers and tool patterns from both files are combined. Project-level scalar settings override user-level settings. Configuration changes are watched and healthy backends remain connected when their definitions have not changed. When there is no configuration, or one that cannot be used, the proxy tells the client's agent why in its MCP `instructions`, and the servers start once the file is right.
+Servers and tool patterns from both files are combined. A project's server takes the place of the user's server with the same name, and `{ "name": "github", "enabled": false }`, or `"github": { "disabled": true }`, turns that one off for the project. Project-level scalar settings override user-level settings. Configuration changes are watched and healthy backends remain connected when their definitions have not changed. When there is no configuration, or one that cannot be used, the proxy tells the client's agent why in its MCP `instructions`, and the servers start once the file is right.
 
 ### Local and remote servers
 

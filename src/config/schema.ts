@@ -1,3 +1,8 @@
+const INHERIT_ENV_CHOICES = [
+  { type: 'boolean', description: 'true or false' },
+  { type: 'array', items: { type: 'string' }, description: 'a list of names' },
+];
+
 /**
  * JSON Schema for MCP server configuration
  */
@@ -51,15 +56,18 @@ export const serverConfigSchema = {
           inheritEnv: {
             description:
               "Which of the proxy's own environment variables this server inherits. true = inherit all (default), false = inherit only the transport's safe defaults (PATH, HOME, ...), or an array of variable names to inherit. Values in `env` always take precedence. Overrides the top-level `inheritEnv`.",
-            oneOf: [{ type: 'boolean' }, { type: 'array', items: { type: 'string' } }],
+            oneOf: INHERIT_ENV_CHOICES,
           },
           enabled: {
             type: 'boolean',
-            description: 'Whether the server is enabled',
+            description:
+              'Whether the server is enabled. An entry with false needs nothing but a name: in a project file it turns off a server of the user-level one.',
           },
           timeout: {
             type: 'number',
-            description: 'Seconds to wait for this server to start and connect.',
+            description:
+              'Seconds to wait for this server to start and connect. 0, like no value, takes the "defaultTimeout".',
+            minimum: 0,
           },
           callTimeout: {
             type: 'number',
@@ -127,8 +135,17 @@ export const serverConfigSchema = {
         },
         required: ['name'],
         // Exactly one transport. `oneOf` also rejects an entry that sets both,
-        // so no extra `not` is needed to catch command+url.
-        oneOf: [{ required: ['command'] }, { required: ['url'] }],
+        // so no extra `not` is needed to catch command+url. The descriptions
+        // are what the loader answers a wrong entry with.
+        oneOf: [
+          { required: ['command'], description: 'started with "command"' },
+          { required: ['url'], description: 'reached at "url"' },
+          {
+            required: ['enabled'],
+            properties: { enabled: { const: false }, command: false, url: false },
+            description: 'turned off with "enabled": false',
+          },
+        ],
         // Deliberately permissive. A misspelled *required* key like "comand"
         // is already rejected by the oneOf above - neither command nor url
         // survives the typo - so strictness here would only add misspelled
@@ -242,7 +259,7 @@ export const serverConfigSchema = {
     inheritEnv: {
       description:
         "Default environment inheritance for all servers (can be overridden per-server). true = pass the proxy's full environment to every backend server (default), false = pass only the transport's safe defaults (PATH, HOME, ...), or an array of variable names to pass through.",
-      oneOf: [{ type: 'boolean' }, { type: 'array', items: { type: 'string' } }],
+      oneOf: INHERIT_ENV_CHOICES,
     },
     shareIgnoreEnv: {
       type: 'array',
