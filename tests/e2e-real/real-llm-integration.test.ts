@@ -344,7 +344,7 @@ describe('Real LLM E2E Integration', () => {
 
     // Verify description contains key instructions
     expect(getTool!.description).toContain('compress');
-    expect(getTool!.description).toContain('mcp-compression-proxy__cache_compressed_tools');
+    expect(getTool!.description).toContain('cache_compressed_tools');
 
     // Ask LLM to understand the workflow
     const llmUnderstanding = await ollamaClient.chat(
