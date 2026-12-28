@@ -981,6 +981,11 @@ describe('Config Loader', () => {
         expect(sameSymlink?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-project']);
 
         // Handles missing user config file gracefully when comparing against project config
+        // A client with an environment of its own does not get the file this process was started with
+        const withOtherEnv = loadJSONServers({ cwd: testDir, env: {} });
+        expect(withOtherEnv?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-project']);
+        expect(getConfigPath({ env: {} })).toBe(join(testDir, '.mcp-compression-proxy', 'servers.json'));
+
         const missingUser = loadJSONServers({ configPath: join(customDir, 'missing.json'), cwd: testDir });
         expect(missingUser?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-project']);
       } finally {

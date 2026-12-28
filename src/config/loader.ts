@@ -289,10 +289,8 @@ export interface ConfigContext {
 }
 
 function resolveUserConfigPath(context: ConfigContext): string {
-  const explicit =
-    context.configPath?.trim() ||
-    context.env?.MCP_PROXY_CONFIG?.trim() ||
-    process.env.MCP_PROXY_CONFIG?.trim();
+  // A client that names no file means its default one, whatever this process was started with.
+  const explicit = context.configPath?.trim() || (context.env ?? process.env).MCP_PROXY_CONFIG?.trim();
   if (explicit) {
     return resolve(context.cwd ?? process.cwd(), explicit);
   }
