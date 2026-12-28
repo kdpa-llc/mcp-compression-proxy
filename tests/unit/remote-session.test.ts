@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
 import type { AddressInfo } from 'net';
 import { MCPClientManager } from '../../src/mcp/client-manager.js';
+import { callToolWithAuthRecovery } from '../../src/mcp/tool-call-executor.js';
+import type { MCPServerConfig } from '../../src/types/index.js';
 import { makeLogger } from '../helpers/daemon-fixture.js';
 
 interface Refusal {
@@ -86,13 +88,13 @@ describe('a remote server that no longer knows the session', () => {
     for (const close of closers.splice(0).reverse()) await close();
   });
 
-  async function connected(remote: Remote) {
+  async function connected(remote: Remote, config: Partial<MCPServerConfig> = {}) {
     const url = await remote.listen();
     closers.push(() => remote.close());
     const logger = makeLogger();
     const manager = new MCPClientManager(logger);
     closers.push(() => manager.disconnectAll());
-    await manager.initializeServers([{ name: 'remote', url }]);
+    await manager.initializeServers([{ name: 'remote', url, ...config }]);
     const call = (name: string) => manager.withClient('remote', ({ client }) => client.callTool({ name }));
     return { url, logger, manager, call };
   }
@@ -191,6 +193,16 @@ describe('a remote server that no longer knows the session', () => {
     remote.forget();
     await expect(call('a')).rejects.toThrow(refusal.message);
     expect(remote.opened).toBe(1);
+  });
+
+  it('runs a call once, though the refusal reads like a failed login', async () => {
+    const remote = new Remote();
+    const patterns = { authErrorPatterns: ['session not found'], authRetryTools: ['*'] };
+    const { logger, manager } = await connected(remote, patterns);
+    remote.forget();
+    expect(await callToolWithAuthRecovery(manager, logger, 'remote', 'read', {})).toEqual(text('read in session-2'));
+    expect(remote).toMatchObject({ ran: ['read'], opened: 2 });
+    expect(logger.warn).not.toHaveBeenCalledWith(expect.anything(), expect.stringContaining('uthentication'));
   });
 
   it('passes on why a call failed, and says so when no reason was given', async () => {
