@@ -200,6 +200,15 @@ describe('SessionManager', () => {
     });
   });
 
+  it('tells tools apart whose names hold a colon', () => {
+    const sessionId = sessionManager.createSession();
+    sessionManager.expandTool(sessionId, 'a:b', 'c');
+    expect(sessionManager.isToolExpanded(sessionId, 'a:b', 'c')).toBe(true);
+    expect(sessionManager.isToolExpanded(sessionId, 'a', 'b:c')).toBe(false);
+    expect(sessionManager.collapseTool(sessionId, 'a', 'b:c')).toBe(false);
+    expect(sessionManager.collapseTool(sessionId, 'a:b', 'c')).toBe(true);
+  });
+
   describe('isToolExpanded', () => {
     it('should return true for expanded tools', () => {
       const sessionId = sessionManager.createSession();

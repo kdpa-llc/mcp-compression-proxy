@@ -120,7 +120,8 @@ describe('CliRequests', () => {
     const { ask, fixture: current } = setup({ mcpServers: [{ name: 'mock', comand: 'node' }] });
     const response = await ask('tools');
     expect(response.error?.message).toContain('servers.json cannot be used');
-    expect(response.error?.message).toContain("must have required property 'command'");
+    expect(response.error?.message).toContain('must be started with "command"');
+    expect(response.error?.message).toContain('Found: "mock" with name, comand');
     // What was saved earlier can still be read, and status still answers.
     expect((await ask('payload-read', { id: 'x' })).error?.message).toContain('not found or expired');
     expect((await ask('daemon-status')).error).toBeUndefined();

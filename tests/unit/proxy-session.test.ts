@@ -546,6 +546,26 @@ describe('ProxySession', () => {
       expect(errors.map((result) => result.isError)).toEqual([true, true, true, true, true]);
     });
 
+    it('is not done while a description has changed since it was compressed', async () => {
+      const { call, cache } = await start({ sampling: () => 'no json here' });
+      cache.saveCompressed('fs', 'read_file', 'Read.', 'What it said before.');
+      const cached = textOf(
+        await call(`${P}cache_compressed_tools`, {
+          descriptions: [
+            { serverName: 'fs', toolName: 'write_file', description: 'Write a file.' },
+            { serverName: 'web', toolName: 'fetch', description: 'Fetch.' },
+          ],
+        })
+      );
+      expect(cached).toContain('Remaining tools to compress: 1\n');
+      expect(cached).not.toContain('All tools have been compressed');
+      expect(textOf(await call(`${P}compress_via_sampling`, {}))).toContain('Remaining: 1.');
+
+      await call(`${P}create_session`);
+      const expanded = textOf(await call(`${P}expand_tool`, { serverName: 'fs', toolName: 'read_file' }));
+      expect(expanded).toContain('Original: Read the complete contents of one file from disk.\nCompressed: Read.');
+    });
+
     it('keeps going when the cache cannot be saved', async () => {
       const { call } = await start({ persistence: { save: diskFull } });
       const result = await call(`${P}cache_compressed_tools`, {

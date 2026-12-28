@@ -153,21 +153,13 @@ export class StatsService {
         let originalChars = 0;
         let compressedChars = 0;
 
-        for (const tool of filtered) {
-          const original = this.compressionCache.getOriginalDescription(status.name, tool.name, tool.description) ??
-            tool.description ??
-            '';
-          const hasCompression = this.compressionCache.hasCompressed(status.name, tool.name, tool.description);
-          const compressed =
-            this.compressionCache.getCompressedDescription(status.name, tool.name, tool.description) ??
-            (hasCompression ? '' : tool.description ?? '');
-
-          if (hasCompression) {
+        for (const { name: toolName, description } of filtered) {
+          const { original, listed } = this.lengths({ serverName: status.name, toolName, description }, config);
+          if (this.compressionCache.hasCompressed(status.name, toolName, description)) {
             toolsCompressed += 1;
           }
-
-          originalChars += original.length;
-          compressedChars += compressed.length;
+          originalChars += original;
+          compressedChars += listed;
         }
 
         const toolsTotal = filtered.length;
@@ -221,7 +213,8 @@ export class StatsService {
 
     const payload: StatsPayload = {
       summary: {
-        serversConfigured: config.servers?.length || serverStatuses.length,
+        serversConfigured:
+          config.servers?.filter((server) => server.enabled !== false).length || serverStatuses.length,
         serversConnected: serverStats.filter((s) => s.connected).length,
         serversWithErrors: serverStats.filter((s) => !s.connected || s.error).length,
         toolsTotal: aggregateTotalTools,
@@ -276,6 +269,7 @@ export class StatsService {
    * enough to run on every `tools/list`.
    */
   computeCoverage(tools: ObservedTool[]): LiveCoverage {
+    const config = this.configLoader();
     let compressedTools = 0;
     let staleTools = 0;
     let originalChars = 0;
@@ -283,31 +277,17 @@ export class StatsService {
     let latestCompressedAt: string | undefined;
 
     for (const tool of tools) {
-      const cachedOriginal = this.compressionCache.getOriginalDescription(
-        tool.serverName,
-        tool.toolName,
-        tool.description
-      );
-      const original = cachedOriginal ?? tool.description ?? '';
-      const compressed = this.compressionCache.getCompressedDescription(
-        tool.serverName,
-        tool.toolName,
-        tool.description
-      );
+      const { original, listed } = this.lengths(tool, config);
+      originalChars += original;
+      compressedChars += listed;
 
-      originalChars += original.length;
-
-      if (compressed !== undefined) {
+      if (this.compressionCache.hasCompressed(tool.serverName, tool.toolName, tool.description)) {
         compressedTools += 1;
-        compressedChars += compressed.length;
         // The live description is already in hand here, so staleness costs no
         // extra listTools call - preserve that when touching this loop.
         if (this.compressionCache.isStale(tool.serverName, tool.toolName, tool.description)) {
           staleTools += 1;
         }
-      } else {
-        // Uncompressed tools still occupy their original description.
-        compressedChars += original.length;
       }
     }
 
@@ -328,6 +308,19 @@ export class StatsService {
       estimatedTokensSaved: this.calculateTokensSaved(originalChars, compressedChars),
       latestCompressedAt,
     };
+  }
+
+  /** How long a tool's description is, and how much of it a client gets listed. */
+  private lengths(tool: ObservedTool, config: ConfigResult): { original: number; listed: number } {
+    const { serverName, toolName, description } = tool;
+    const original =
+      this.compressionCache.getOriginalDescription(serverName, toolName, description) ?? description ?? '';
+    // Of a tool with a description there is always something to list, if only nothing.
+    const listed = this.compressionCache.getDescription(serverName, toolName, original, false, {
+      noCompressPatterns: config?.noCompressPatterns,
+      fallbackBehavior: config?.compressionFallbackBehavior,
+    }) as string;
+    return { original: original.length, listed: listed.length };
   }
 
   /**

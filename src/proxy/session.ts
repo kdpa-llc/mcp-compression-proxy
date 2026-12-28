@@ -769,18 +769,13 @@ export class ProxySession {
     // tool would issue one listTools round-trip per entry (up to 100 per call).
     const cache = this.services.compressionCache;
     const backendTools = await this.backendTools();
-    const originalsByKey = new Map(
-      backendTools.map((tool) => [`${tool.serverName}:${tool.toolName}`, tool.description])
-    );
     const coverageBefore = this.stats.computeCoverage(backendTools);
 
-    for (const { serverName, toolName, description } of toolsToCache) {
-      cache.saveCompressed(serverName, toolName, description, originalsByKey.get(`${serverName}:${toolName}`));
-    }
+    cache.saveDescriptions(toolsToCache, backendTools);
 
     // Recompute against the same snapshot to report before/after coverage
     const coverageAfter = this.stats.computeCoverage(backendTools);
-    const remainingTools = coverageAfter.uncompressedTools;
+    const remainingTools = coverageAfter.uncompressedTools + coverageAfter.staleTools;
 
     try {
       await cache.saveToDisk();
@@ -848,7 +843,7 @@ export class ProxySession {
     }
 
     this.sessions.expandTool(sessionId, serverName, toolName);
-    const original = cache.getOriginalDescription(serverName, toolName, live);
+    const original = live ?? cache.getOriginalDescription(serverName, toolName);
     const compressed = cache.getCompressedDescription(serverName, toolName, live);
     return text(
       `Tool ${serverName}:${toolName} expanded in session ${sessionId}.\n\nOriginal: ${original}\nCompressed: ${compressed}`
@@ -897,14 +892,8 @@ export class ProxySession {
 
     const { descriptions, batchesAttempted, batchesFailed } = await sampler.compress(uncompressed);
 
-    for (const entry of descriptions) {
-      const original = backendTools.find(
-        (tool) => tool.serverName === entry.serverName && tool.toolName === entry.toolName
-      )?.description;
-      compressionCache.saveCompressed(entry.serverName, entry.toolName, entry.description, original);
-    }
-
     if (descriptions.length > 0) {
+      compressionCache.saveDescriptions(descriptions, backendTools);
       try {
         await compressionCache.saveToDisk();
       } catch (error) {
@@ -913,6 +902,7 @@ export class ProxySession {
     }
 
     const coverageAfter = this.stats.computeCoverage(backendTools);
+    const remaining = coverageAfter.uncompressedTools + coverageAfter.staleTools;
     const failureNote =
       batchesFailed > 0
         ? `\n\n${batchesFailed} of ${batchesAttempted} sampling batches produced no usable result. Re-run to retry them, or fall back to the manual flow.`
@@ -921,8 +911,8 @@ export class ProxySession {
 
     return text(
       `Compressed ${descriptions.length} of ${uncompressed.length} tools using ${source}.\n\nCoverage: ${coverageBefore.compressedTools}/${coverageBefore.totalTools} (${coverageBefore.coveragePercent}%) → ${coverageAfter.compressedTools}/${coverageAfter.totalTools} (${coverageAfter.coveragePercent}%)\nEstimated tokens saved: ~${coverageAfter.estimatedTokensSaved}${failureNote}\n\n${
-        coverageAfter.uncompressedTools > 0
-          ? `Remaining: ${coverageAfter.uncompressedTools}. Call this tool again for the next batch.`
+        remaining > 0
+          ? `Remaining: ${remaining}. Call this tool again for the next batch.`
           : 'All tools have been compressed! 🎉'
       }`
     );

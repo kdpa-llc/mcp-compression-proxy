@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import type { SessionInfo } from '../types/compression.js';
 import type { Logger } from 'pino';
+import { cacheKey, splitCacheKey } from './compression-persistence.js';
 
 /**
  * Manages sessions for per-client tool expansion state
@@ -85,7 +86,7 @@ export class SessionManager {
       return false;
     }
 
-    const toolKey = `${serverName}:${toolName}`;
+    const toolKey = cacheKey(serverName, toolName);
 
     if (!session.expandedTools.includes(toolKey)) {
       session.expandedTools.push(toolKey);
@@ -111,7 +112,7 @@ export class SessionManager {
       return false;
     }
 
-    const toolKey = `${serverName}:${toolName}`;
+    const toolKey = cacheKey(serverName, toolName);
     const index = session.expandedTools.indexOf(toolKey);
 
     if (index !== -1) {
@@ -148,7 +149,7 @@ export class SessionManager {
     // expanded tools silently collapse back to compressed descriptions.
     session.lastAccessedAt = new Date().toISOString();
 
-    const toolKey = `${serverName}:${toolName}`;
+    const toolKey = cacheKey(serverName, toolName);
     return session.expandedTools.includes(toolKey);
   }
 
@@ -172,7 +173,10 @@ export class SessionManager {
 
     return {
       expandedToolsCount: session.expandedTools.length,
-      expandedTools: session.expandedTools,
+      expandedTools: session.expandedTools.map((key) => {
+        const { serverName, toolName } = splitCacheKey(key);
+        return `${serverName}:${toolName}`;
+      }),
     };
   }
 

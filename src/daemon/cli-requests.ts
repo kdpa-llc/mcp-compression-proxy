@@ -600,15 +600,7 @@ export class CliRequests {
     const pending = tools.filter(needsWork).slice(0, limit);
     const sampler = new CompressionSampler(logger, openAiSamplingHost(compressor));
     const { descriptions, batchesAttempted, batchesFailed } = await sampler.compress(pending);
-    const originals = new Map(tools.map((tool) => [`${tool.serverName}:${tool.toolName}`, tool.description]));
-    for (const entry of descriptions) {
-      compressionCache.saveCompressed(
-        entry.serverName,
-        entry.toolName,
-        entry.description,
-        originals.get(`${entry.serverName}:${entry.toolName}`)
-      );
-    }
+    compressionCache.saveDescriptions(descriptions, tools);
     if (descriptions.length > 0) await compressionCache.saveToDisk();
     return {
       result: {

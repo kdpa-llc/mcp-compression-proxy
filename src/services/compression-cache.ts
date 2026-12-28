@@ -5,6 +5,8 @@ import type {
 } from '../types/compression.js';
 import type { CacheMetrics } from '../types/compression.js';
 import type { Logger } from 'pino';
+import type { SampledDescription } from './compression-sampler.js';
+import type { ObservedTool } from './stats-service.js';
 import { CompressionPersistence, cacheKey, splitCacheKey } from './compression-persistence.js';
 import { matchesIgnorePattern } from '../config/loader.js';
 import type { CompressionFallbackBehavior } from '../config/schema.js';
@@ -148,10 +150,20 @@ export class CompressionCache {
     );
   }
 
+  /** Save what was written for some of these tools, each next to the description its server gives now. */
+  saveDescriptions(written: SampledDescription[], tools: ObservedTool[]): void {
+    const originals = new Map(
+      tools.map((tool) => [cacheKey(tool.serverName, tool.toolName), tool.description])
+    );
+    for (const { serverName, toolName, description } of written) {
+      this.saveCompressed(serverName, toolName, description, originals.get(cacheKey(serverName, toolName)));
+    }
+  }
+
   /**
    * Get description for a tool (session-aware)
    * - If tool matches noCompress pattern: always use original (display-only bypass)
-   * - If tool is expanded in session: use original
+   * - If tool is expanded in session: use original, as its server gives it now
    * - If compressed exists: use compressed
    * - Otherwise: apply the configured fallback behavior
    */
@@ -172,7 +184,7 @@ export class CompressionCache {
 
     // If tool is expanded in session, use original description
     if (isExpandedInSession) {
-      return entry?.original || originalDescription;
+      return originalDescription ?? entry?.original;
     }
 
     const compressed = entry?.compressed;

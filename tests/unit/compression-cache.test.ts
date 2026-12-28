@@ -105,6 +105,32 @@ describe('CompressionCache', () => {
       expect(result).toBe(original);
     });
 
+    it('shows an expanded tool as its server describes it now', () => {
+      cache.saveCompressed('fs', 'read', 'Read.', 'What it said before.');
+      expect(cache.getDescription('fs', 'read', 'What it says now.', true)).toBe('What it says now.');
+      // Without a description of its server, the one that was compressed is all there is.
+      expect(cache.getDescription('fs', 'read', undefined, true)).toBe('What it said before.');
+    });
+
+    it('keeps each description written with the one it was written from', () => {
+      cache.saveDescriptions(
+        [
+          { serverName: 'a:b', toolName: 'c', description: 'First.' },
+          { serverName: 'a', toolName: 'b:c', description: 'Second.' },
+          { serverName: 'gone', toolName: 'd', description: 'Third.' },
+        ],
+        [
+          { serverName: 'a:b', toolName: 'c', description: 'The first, at length.' },
+          { serverName: 'a', toolName: 'b:c', description: 'The second, at length.' },
+        ]
+      );
+      expect(cache.getCacheEntries().map(({ original, compressed }) => [original, compressed])).toEqual([
+        ['The first, at length.', 'First.'],
+        ['The second, at length.', 'Second.'],
+        [undefined, 'Third.'],
+      ]);
+    });
+
     it('should return fallback original description if no compression exists', () => {
       const serverName = 'unknown';
       const toolName = 'unknown_tool';

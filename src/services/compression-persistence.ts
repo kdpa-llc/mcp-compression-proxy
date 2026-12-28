@@ -24,9 +24,10 @@ interface PersistedCompressionCache {
   }>;
 }
 
-/** The key of a cached entry. Names may hold colons and slashes, but not this. */
+/** Between the parts of a tool's key. Names may hold colons and slashes, but not this. */
 const SEPARATOR = '\0';
 
+/** One key per tool: what is kept by server and tool name is kept by this. */
 export function cacheKey(serverName: string, toolName: string): string {
   return `${serverName}${SEPARATOR}${toolName}`;
 }

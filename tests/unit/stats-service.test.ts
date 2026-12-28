@@ -183,6 +183,47 @@ describe('StatsService', () => {
     expect(stats.summary.originalChars).toBe('Search code everywhere.'.length);
   });
 
+  it.each([
+    // [settings, characters listed of 23 and 40, tokens saved]
+    ['compressed descriptions, and the others whole', {}, 7 + 40, 4],
+    ['whole what is not to be compressed', { noCompressPatterns: ['gh__search'] }, 23 + 40, 0],
+    ['nothing for the others when asked to', { compressionFallbackBehavior: 'blank' as const }, 7, 14],
+  ])('counts what a client is listed: %s', async (_what, settings, listed, saved) => {
+    const tools = [tool('search', 'Search code everywhere.'), tool('later', 'x'.repeat(40))];
+    cache.saveCompressed('gh', 'search', 'Search.', 'Search code everywhere.');
+    const service = new StatsService(mockLogger, fakeBackends({ gh: tools }), cache, sessionManager, () => ({
+      servers: [],
+      excludePatterns: [],
+      noCompressPatterns: [],
+      ...settings,
+    }));
+
+    const { summary } = await service.getStats();
+    expect(summary).toMatchObject({ toolsCompressed: 1, originalChars: 63, compressedChars: listed });
+    expect(summary.estimatedTokensSaved).toBe(saved);
+
+    const observed = tools.map(({ name, description }) => ({ serverName: 'gh', toolName: name, description }));
+    expect(service.computeCoverage(observed)).toMatchObject({
+      compressedTools: 1,
+      originalChars: 63,
+      compressedChars: listed,
+      estimatedTokensSaved: saved,
+    });
+  });
+
+  it('leaves servers that are turned off out of those it counts', async () => {
+    const servers = [
+      { name: 'on', command: 'node' },
+      { name: 'off', command: 'node', enabled: false },
+    ];
+    const service = new StatsService(mockLogger, fakeBackends({ on: [] }), cache, sessionManager, () => ({
+      servers,
+      excludePatterns: [],
+      noCompressPatterns: [],
+    }));
+    expect((await service.getStats()).summary.serversConfigured).toBe(1);
+  });
+
   it('reports a server that does not answer without waiting for it forever', async () => {
     jest.useFakeTimers();
     try {
