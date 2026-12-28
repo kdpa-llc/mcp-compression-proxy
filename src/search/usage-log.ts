@@ -1,4 +1,5 @@
-import { appendFileSync, closeSync, openSync, readSync, renameSync, statSync, writeFileSync } from 'fs';
+import { appendFileSync, closeSync, openSync, readSync, statSync } from 'fs';
+import { replacePrivateFile } from '../utils/private-file.js';
 import { tokenize } from './text.js';
 
 /**
@@ -150,19 +151,14 @@ export class UsageLog {
   }
 
   /**
-   * Rewrite the file with only the newest records once it has grown well past
-   * the bound. Written beside it and renamed over it, so a reader never sees
-   * half a file; a choice another process appends between the read and the
-   * rename is lost, which learning can afford.
+   * Replace the file with only the newest records once it has grown well past
+   * the bound. A choice another process appends in between is lost, which
+   * learning can afford.
    */
   private trimIfNeeded(): void {
     const records = this.load();
     if (!this.position || this.position.lines <= MAX_USAGE_RECORDS + USAGE_TRIM_SLACK) return;
-    const temp = `${this.filePath}.${process.pid}.tmp`;
-    writeFileSync(temp, records.map((entry) => JSON.stringify(entry)).join('\n') + '\n', {
-      mode: 0o600,
-    });
-    renameSync(temp, this.filePath);
+    replacePrivateFile(this.filePath, records.map((entry) => JSON.stringify(entry) + '\n').join(''));
   }
 
   /**

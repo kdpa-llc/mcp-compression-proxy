@@ -83,13 +83,12 @@ async function ownBackends() {
     usageLogFile: join(runtimePaths.baseDir, 'search-usage.jsonl'),
   };
   const close = async () => {
-    try {
-      await pool.close();
-    } catch (error) {
-      logger.error({ error }, 'Error while disconnecting backend servers');
+    // Side by side: a client may give all of this no more than four seconds.
+    const [backends] = await Promise.allSettled([pool.close(), models.closeAll()]);
+    if (backends.status === 'rejected') {
+      logger.error({ error: backends.reason }, 'Error while disconnecting backend servers');
     }
     payloadStore.destroy();
-    await models.closeAll();
   };
   return { pool, models, services, close };
 }
