@@ -2,6 +2,7 @@ import type { CompressorConfig } from '../config/schema.js';
 import { withReason } from '../utils/connection-error.js';
 import { connectionSecrets, redactError } from '../utils/redact.js';
 import { LONGEST_TIMEOUT_MS } from '../utils/settled-within.js';
+import { beginning } from '../utils/whole-cut.js';
 import type { SamplingHost, SamplingResult } from './compression-sampler.js';
 
 export const DEFAULT_COMPRESSOR_TIMEOUT_SECONDS = 120;
@@ -69,7 +70,7 @@ export function openAiSamplingHost(config: CompressorConfig, fetchFn: FetchFn = 
         const body = await response.text();
         if (!response.ok) {
           // Cleaned before it is cut, which could leave half of a key.
-          const said = String(redactError(body, secrets)).slice(0, 200);
+          const said = beginning(String(redactError(body, secrets)), 200);
           throw new Error(`Compressor endpoint returned ${response.status}: ${said}`);
         }
 

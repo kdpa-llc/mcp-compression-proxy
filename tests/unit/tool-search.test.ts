@@ -235,6 +235,9 @@ describe('ToolSearch', () => {
     const plain = await searchOver([long]).search('long_tool');
     expect(plain.hits[0].description).toHaveLength(60);
     expect(plain.hits[0].description.endsWith('...')).toBe(true);
+    // Not in the middle of a character, half of which is no text.
+    const emoji = { ...long, description: `${'x'.repeat(56)}📁${'x'.repeat(9)}` };
+    expect((await searchOver([emoji]).search('long_tool')).hits[0].description).toBe(`${'x'.repeat(56)}📁...`);
 
     const compressed = await new ToolSearch({ list: async () => [long] }, {
       getCompressedDescription: () => 'Short.',

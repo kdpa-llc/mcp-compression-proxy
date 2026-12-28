@@ -407,6 +407,12 @@ describe('helpers', () => {
     expect(chunkText('short')).toEqual(['short']);
   });
 
+  it('cuts no character in two', () => {
+    const chunks = chunkText(`x${'😀'.repeat(300)}`, 200, 21);
+    expect(chunks.length).toBeGreaterThan(3);
+    expect(chunks.map((chunk) => Buffer.from(chunk).toString())).toEqual(chunks);
+  });
+
   it('splits text into paragraphs, else lines', () => {
     expect(splitBlocks('a\n\nb\n')).toEqual(['a', 'b']);
     expect(splitBlocks('a\nb\n')).toEqual(['a', 'b']);

@@ -236,6 +236,9 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   once for anything longer.
 - **Decode sockets with `LineSplitter`, not `chunk.toString()`.** A character
   cut by a chunk boundary turns into U+FFFD.
+- **Cut text that an agent or a model reads with `wholeCut` or `beginning`**
+  (`src/utils/whole-cut.ts`). An emoji takes two code units, and an API may refuse
+  the whole conversation that holds half of one.
 - **`skills/mcp-cli/` is shipped and user-facing.** It must match the real
   CLI: a renamed command or flag is a broken skill. `mcp-cli install-skill`
   copies it; `describe` is the no-API-key path for compressing and rewriting

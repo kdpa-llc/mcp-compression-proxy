@@ -13,6 +13,7 @@ import {
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { replacePrivateFile } from '../utils/private-file.js';
+import { beginning, wholeCut } from '../utils/whole-cut.js';
 
 /**
  * An answer longer than this is stored, and its beginning returned.
@@ -161,9 +162,7 @@ export function storedOutput(
   shown: number,
   reader: OutputReader
 ): { text: string; stored: StoredOutput } {
-  // Not through the middle of a character that takes two code units.
-  const cut = Math.min(Math.max(0, shown), output.length);
-  const start = output.slice(0, /[\uD800-\uDBFF]/.test(output.charAt(cut - 1)) ? cut - 1 : cut);
+  const start = beginning(output, Math.max(0, shown));
   const { next, returns, hint } = readOn(reference, start.length, reader);
   const path = reader.path?.(reference.id);
   const size = path
@@ -348,14 +347,14 @@ export class PayloadStore {
     options: { offset?: number; length?: number; all?: boolean } = {}
   ): PayloadReadResult {
     const content = this.contentOf(id);
-    const offset = Math.min(
-      Math.max(0, Math.trunc(options.offset ?? 0)),
-      content.length
+    const offset = wholeCut(
+      content,
+      Math.min(Math.max(0, Math.trunc(options.offset ?? 0)), content.length)
     );
     const requestedLength = options.all
       ? content.length - offset
       : Math.max(1, Math.trunc(options.length ?? DEFAULT_PAYLOAD_READ_LENGTH));
-    const nextOffset = Math.min(offset + requestedLength, content.length);
+    const nextOffset = wholeCut(content, Math.min(offset + requestedLength, content.length));
 
     return {
       id,
@@ -419,7 +418,7 @@ export class PayloadStore {
         offset,
         line,
         match: found[0],
-        context: content.slice(contextStart, contextEnd),
+        context: content.slice(wholeCut(content, contextStart), wholeCut(content, contextEnd)),
       });
     }
 

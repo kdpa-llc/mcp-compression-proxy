@@ -247,7 +247,7 @@ describe('PayloadInterceptor', () => {
     it('does not cut a character in two, and shows nothing when asked to', () => {
       const store = new PayloadStore();
       const cut = store.capture(`ab${'😀'.repeat(4)}`, 0, { shown: 3, reader }).stored!;
-      expect(cut).toMatchObject({ shown: 2, start: 'ab', next: { arguments: { offset: 2 } } });
+      expect(cut).toMatchObject({ shown: 4, start: 'ab😀', next: { arguments: { offset: 4 } } });
 
       const { output, stored } = store.capture('abcdef', 0, { reader });
       expect(output).toBe(`[0 of 6 chars shown. Rest: read {"id":"${stored!.id}","offset":0}]`);
@@ -292,6 +292,27 @@ describe('PayloadInterceptor', () => {
         })
       );
 
+      store.destroy();
+    });
+
+    it('cuts no character in two, wherever a page or a context begins and ends', () => {
+      const store = new PayloadStore();
+      const output = 'a😀b😀😀c';
+      const { id } = store.capture(output, 0).reference!;
+      for (let length = 1; length <= output.length; length++) {
+        const pages: string[] = [];
+        for (let offset = 0, eof = false; !eof; ) {
+          const page = store.read(id, { offset, length });
+          pages.push(page.content);
+          ({ nextOffset: offset, eof } = page);
+        }
+        expect(pages.join('')).toBe(output);
+        // Half a character does not survive being written out.
+        expect(pages.map((page) => Buffer.from(page).toString())).toEqual(pages);
+      }
+      expect(store.read(id, { offset: 2, length: 1 })).toMatchObject({ offset: 3, content: 'b', nextOffset: 4 });
+      expect(store.read(id, { offset: 5, all: true })).toMatchObject({ offset: 6, content: '😀c', eof: true });
+      expect(store.find(id, 'b', { contextChars: 1 }).matches[0].context).toBe('b😀');
       store.destroy();
     });
 

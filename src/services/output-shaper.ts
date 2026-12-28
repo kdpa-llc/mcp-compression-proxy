@@ -1,6 +1,7 @@
 import { Bm25Index } from '../search/bm25.js';
 import { centerFor, centeredCosine } from '../models/embedding-index.js';
 import type { ModelBackend } from '../models/types.js';
+import { beginning, wholeCut } from '../utils/whole-cut.js';
 
 /**
  * Reduce a tool's output to what the caller asked for, before it reaches the
@@ -324,7 +325,7 @@ export async function rankItems(
     try {
       const considered = items.slice(0, MAX_EMBEDDED_ITEMS);
       const vectors = await model.embed(
-        considered.map((item) => itemText(item).slice(0, EMBED_ITEM_CHARS))
+        considered.map((item) => beginning(itemText(item), EMBED_ITEM_CHARS))
       );
       const [query] = await model.embed([where]);
       if (query && vectors.length === considered.length) {
@@ -397,11 +398,11 @@ export function chunkText(text: string, size = EXTRACT_CHUNK_CHARS, overlap = EX
     let end = Math.min(text.length, start + size);
     if (end < text.length) {
       const newline = text.lastIndexOf('\n', end);
-      if (newline > start + size / 2) end = newline;
+      end = newline > start + size / 2 ? newline : wholeCut(text, end);
     }
     chunks.push(text.slice(start, end));
     if (end >= text.length) break;
-    start = Math.max(end - overlap, start + 1);
+    start = wholeCut(text, Math.max(end - overlap, start + 1));
   }
   return chunks;
 }
