@@ -186,6 +186,10 @@ describe('server config schema', () => {
       ).toBe(true);
     });
 
+    it.each(['full', 'lazy', 'auto'])('accepts toolExposure %s', (toolExposure) => {
+      expect(validate({ ...base, toolExposure })).toBe(true);
+    });
+
     it.each([
       { toolExposure: 'minimal' },
       { pinnedTools: [''] },

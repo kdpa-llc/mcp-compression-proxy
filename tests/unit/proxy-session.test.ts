@@ -229,6 +229,50 @@ describe('ProxySession', () => {
       expect(await signal()).toBe(1);
     });
 
+    it('lists every tool in auto exposure while the catalog is small, and gives that up only once', async () => {
+      const { client, servers, signal } = await watching({
+        config: { toolExposure: 'auto', pinnedTools: ['docs__*'] },
+      });
+      const names = async () => (await client.listTools()).tools.map((entry) => entry.name);
+      const discovery = [`${P}search_tools`, `${P}get_tool`, `${P}call_tool`, 'docs__read'];
+      // Of the proxy's own, only the tool the others are reached through.
+      expect(await names()).toEqual([`${P}call_tool`, 'docs__read', 'web__open']);
+
+      // Longer than it may start with, but not by enough to change the list for.
+      servers.web = [tool('open', 'x'.repeat(4500))];
+      expect(await signal()).toBe(1);
+      expect(await names()).toEqual([`${P}call_tool`, 'docs__read', 'web__open']);
+
+      // A good deal longer: what lazy exposure lists.
+      servers.more = [tool('big', 'x'.repeat(2000))];
+      expect(await signal()).toBe(1);
+      expect(await names()).toEqual(discovery);
+
+      // And never back, or a client would rebuild its prompt each time.
+      delete servers.more;
+      servers.web = [tool('open', 'Open.')];
+      expect(await signal()).toBe(0);
+      expect(await names()).toEqual(discovery);
+    });
+
+    it('starts auto exposure with the discovery tools over a large catalog, not counting pinned tools', async () => {
+      const servers = { docs: [tool('read', 'x'.repeat(5000))], web: [tool('open', 'Open.')] };
+      const large = await start({ servers, config: { toolExposure: 'auto' } });
+      expect((await large.client.listTools()).tools.map((entry) => entry.name)).toEqual([
+        `${P}search_tools`,
+        `${P}get_tool`,
+        `${P}call_tool`,
+      ]);
+
+      // A pinned tool is listed either way, so it does not weigh on the choice.
+      const pinned = await start({ servers, config: { toolExposure: 'auto', pinnedTools: ['docs__read'] } });
+      expect((await pinned.client.listTools()).tools.map((entry) => entry.name)).toEqual([
+        `${P}call_tool`,
+        'docs__read',
+        'web__open',
+      ]);
+    });
+
     it('does not start watching for a client that left while its first listing was made', async () => {
       const { client, session, backends, watched } = await watching();
       const { withClient } = backends;
@@ -360,9 +404,8 @@ describe('ProxySession', () => {
     it('lists only discovery tools and pinned tools in lazy exposure', async () => {
       const { client } = await start({ config: { toolExposure: 'lazy', pinnedTools: ['web__*'] } });
       const names = (await client.listTools()).tools.map((entry) => entry.name);
-      expect(names).toEqual(
-        expect.arrayContaining([`${P}search_tools`, `${P}get_tool`, `${P}read_output`, 'web__fetch'])
-      );
+      // Nothing else of the proxy's own: every definition listed is paid for in every session.
+      expect(names).toEqual([`${P}search_tools`, `${P}get_tool`, `${P}call_tool`, 'web__fetch']);
       expect(names).not.toContain('fs__read_file');
       expect(names).not.toContain(`${P}get_uncompressed_tools`);
     });
@@ -478,6 +521,51 @@ describe('ProxySession', () => {
         textOf(await call(`${P}call_tool`, { server: 'web', tool: 'fetch', where: 't7', limit: 1 }))
       );
       expect(shaped).toMatchObject({ data: [{ id: 7, title: 't7' }], source: { chars: answer.length } });
+    });
+
+    it("reaches the proxy's own tools through call_tool where they are not listed", async () => {
+      const big = 'word '.repeat(60);
+      const own = 'mcp-compression-proxy';
+      const { call } = await start({
+        config: { toolExposure: 'lazy', cli: { payloadThreshold: 50 } },
+        exclude: [`${P}stats`],
+        respond: () => ({ content: [{ type: 'text', text: big }] }),
+      });
+      const result = await call(`${P}call_tool`, { server: 'web', tool: 'fetch' });
+      const { payload } = result.structuredContent as {
+        payload: { id: string; next: { tool: string; arguments: Record<string, unknown> } };
+      };
+      // read_output is not listed here, so the rest is asked of the tool that is.
+      const read = { server: own, tool: 'read_output', arguments: { id: payload.id, offset: 10 } };
+      expect(payload.next).toEqual({ tool: `${P}call_tool`, arguments: read });
+      expect(textOf(result)).toBe(
+        `${big.slice(0, 10)}\n[10 of 300 chars shown. Rest: ${P}call_tool ${JSON.stringify(read)}]`
+      );
+      expect(textOf(await call(payload.next.tool, payload.next.arguments))).toBe(
+        `${big.slice(10)}\n[10-300 of 300 chars]`
+      );
+
+      // The others are listed and described on request, less any that are excluded.
+      const listed = JSON.parse(textOf(await call(`${P}get_tool`, { server: own })));
+      const names = listed.tools.map((entry: { tool: string }) => entry.tool);
+      expect(names).toEqual(
+        expect.arrayContaining(['run_script', 'find_output', 'shape_output', 'suggest_tool', 'expand_tool'])
+      );
+      expect(names).toHaveLength(19);
+      expect(names).not.toContain('stats');
+      const described = JSON.parse(textOf(await call(`${P}get_tool`, { server: own, tool: 'find_output' })));
+      expect(described.inputSchema.required).toEqual(['id', 'query']);
+
+      const found = await call(`${P}call_tool`, {
+        server: own,
+        tool: `${P}find_output`,
+        arguments: { id: payload.id, query: 'word', maxMatches: 1 },
+        want: { totalChars: 'integer', truncated: 'boolean' },
+      });
+      expect(JSON.parse(textOf(found)).data).toEqual({ totalChars: 300, truncated: true });
+      expect((await call(`${P}call_tool`, { server: own, tool: 'stats' })).isError).toBe(true);
+      // A name that worked before still does, listed or not.
+      expect(textOf(await call(`${P}read_output`, { id: payload.id, length: 4 }))).toMatch(/^word\n\[0-4 of 300/);
     });
 
     it('reports failures, excluded tools and malformed names as tool errors', async () => {

@@ -141,19 +141,21 @@ Check the result with `mcp-compression-proxy__audit_compression` (or `mcp-cli au
 
 ### Lazy tool exposure
 
-Set `"toolExposure": "lazy"` to list a few discovery tools instead of every backend schema:
+Set `"toolExposure": "lazy"` to list three discovery tools instead of every backend schema:
 
 | Tool                                  | Does                                                        |
 | ------------------------------------- | ----------------------------------------------------------- |
 | `mcp-compression-proxy__search_tools` | Ranked search over every backend tool                       |
 | `mcp-compression-proxy__get_tool`     | One tool's description, schemas and annotations             |
 | `mcp-compression-proxy__call_tool`    | Call it, optionally with `want`/`where` to shape the result |
-| `mcp-compression-proxy__suggest_tool` | Candidate tools, and a proposed call with the local model   |
-| `mcp-compression-proxy__shape_output` | Shape a saved large output                                  |
 
-`read_output`, `find_output`, `run_script` and `stats` stay listed. Tools matching `pinnedTools` (for example `"filesystem__read_file"`) are still listed directly, so frequent ones need no lookup. This is the `mcp-cli` flow over plain MCP, for clients that cannot run shell commands.
+Tools matching `pinnedTools` (for example `"filesystem__read_file"`) are still listed directly, so frequent ones need no lookup. This is the `mcp-cli` flow over plain MCP, for clients that cannot run shell commands.
 
-In the default full exposure, `call_tool` and `shape_output` are also listed, so any client can ask for a shaped result.
+Nothing else of the proxy's own is listed, and nothing is out of reach. `call_tool` runs the proxy's other tools as tools of the server `mcp-compression-proxy`: `read_output`, `find_output`, `shape_output`, `run_script`, `suggest_tool`, `stats` and the compression tools. `get_tool` with only that server lists them, and an answer that was stored names the exact call that reads on. Their full names keep working for a client that calls them anyway.
+
+`"toolExposure": "auto"` decides by size. While the definitions that lazy exposure would hide come to no more than 4,000 characters, every backend tool is listed with `call_tool` alone, because looking a tool up would cost more than listing it. A larger catalog is listed as in lazy exposure. The choice is made when the tools are first listed. It is given up only for the lazy list, when servers that connect later take the hidden definitions past 6,000 characters, and never taken back: a client that lists its tools again rebuilds the prompt it had cached.
+
+In the default full exposure every tool of the proxy's own is listed beside the backends', `call_tool` and `shape_output` among them, so any client can ask for a shaped result.
 
 ### One daemon for every client
 
@@ -174,7 +176,7 @@ By default each MCP client starts its own proxy, and each proxy starts its own c
 | ---------------- | ---------------------------------------------------------- | ------------------------------------------ |
 | Eager MCP client | Every advertised name, description, and input schema       | Nothing additional                         |
 | Native proxy     | Names, shorter cached descriptions, and every input schema | Full description on request                |
-| Native, lazy     | A handful of discovery tools and any pinned tools          | The selected tool's description and schema |
+| Native, lazy     | Three discovery tools and any pinned tools                 | The selected tool's description and schema |
 | Progressive CLI  | A small command vocabulary and compact search results      | The selected tool's description and schema |
 
 Exact savings depend on the number of servers, their schema sizes, and which tools a task uses. The project intentionally does not claim a universal percentage: measure the complete tool definitions in your own stack rather than description text alone.
@@ -398,7 +400,7 @@ Local servers inherit the proxy's environment by default. Set `inheritEnv` to `f
 | `shareIgnoreEnv`              | `[]`         | Variables that do not stop clients sharing a spawned server        |
 | `mcpServers[].share`          | see above    | `"session"`, `"project"` or `"global"` sharing between clients     |
 | `mcpServers[].cwd`            | client dir   | Working directory of a spawned server                              |
-| `toolExposure`                | `"full"`     | `"lazy"` lists discovery tools instead of every schema             |
+| `toolExposure`                | `"full"`     | `"lazy"` lists three discovery tools instead of every schema; `"auto"` only for a catalog too large to list |
 | `pinnedTools`                 | `[]`         | Tools still listed directly in lazy exposure                       |
 | `search.limit`                | `15`         | Results returned by search                                         |
 | `search.learnFromUsage`       | `false`      | Record which result was used, to rank it higher next time          |

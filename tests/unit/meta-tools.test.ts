@@ -1,7 +1,7 @@
 import { describe, it, expect, jest, afterEach, afterAll } from '@jest/globals';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { PayloadStore } from '../../src/cli/payload-interceptor.js';
-import { MetaTools, META_TOOLS, LAZY_KEPT_MANAGEMENT_TOOLS } from '../../src/native/meta-tools.js';
+import { MetaTools, META_TOOLS, OWN_SERVER, type MetaToolDeps } from '../../src/native/meta-tools.js';
 import { ToolSearch } from '../../src/search/tool-search.js';
 import type { CallOptions } from '../../src/mcp/tool-call-executor.js';
 import type { CatalogTool } from '../../src/mcp/tool-catalog.js';
@@ -43,7 +43,7 @@ describe('MetaTools', () => {
     stores.splice(0).forEach((store) => store.destroy());
   });
 
-  function setup(model?: Partial<ModelBackend>) {
+  function setup(model?: Partial<ModelBackend>, extra: Partial<MetaToolDeps> = {}) {
     const payloadStore = new PayloadStore();
     stores.push(payloadStore);
     const catalog = {
@@ -79,28 +79,108 @@ describe('MetaTools', () => {
       model: () => model as ModelBackend | undefined,
       callBackend,
       executeText,
+      ...extra,
     });
     return { meta, usage, callBackend, executeText, compression, payloadStore };
   }
 
-  it('lists a lean set for lazy exposure and the wrapper call for full exposure', () => {
+  it('lists three tools for lazy exposure, one beside a small catalog, and the wrappers for full exposure', () => {
     const { meta } = setup();
+    const names = (mode?: Parameters<typeof meta.definitions>[0]) => meta.definitions(mode).map((tool) => tool.name);
 
-    expect(meta.definitions('lazy').map((tool) => tool.name)).toEqual([
-      META_TOOLS.searchTools,
-      META_TOOLS.getTool,
-      META_TOOLS.callTool,
-      META_TOOLS.suggestTool,
-      META_TOOLS.shapeOutput,
-    ]);
-    expect(meta.definitions('full').map((tool) => tool.name)).toEqual([
-      META_TOOLS.callTool,
-      META_TOOLS.shapeOutput,
-      META_TOOLS.auditCompression,
-    ]);
-    expect(LAZY_KEPT_MANAGEMENT_TOOLS).toContain('mcp-compression-proxy__read_output');
+    expect(names('lazy')).toEqual([META_TOOLS.searchTools, META_TOOLS.getTool, META_TOOLS.callTool]);
+    expect(names('direct')).toEqual([META_TOOLS.callTool]);
+    expect(names('full')).toEqual([META_TOOLS.callTool, META_TOOLS.shapeOutput, META_TOOLS.auditCompression]);
+    expect(names().sort()).toEqual(Object.values(META_TOOLS).sort());
     expect(meta.handles(META_TOOLS.getTool)).toBe(true);
     expect(meta.handles('gh__list_issues')).toBe(false);
+  });
+
+  describe("the proxy's own tools, as tools of its own server", () => {
+    const P = 'mcp-compression-proxy__';
+    const read = { name: `${P}read_output`, description: 'Read.', inputSchema: { type: 'object' as const, required: ['id'] } };
+    const stats = { name: `${P}stats`, description: 'Stats.', inputSchema: { type: 'object' as const } };
+
+    /** The proxy's tools, and a backend named like the proxy that has `backendHas` of its own. */
+    function withOwn(backendHas: string[] = []) {
+      const call = jest.fn(async (name: string, args: Record<string, unknown>): Promise<CallToolResult> => ({
+        content: [{ type: 'text', text: JSON.stringify({ name, args }) }],
+        ...(args.fail ? { isError: true } : {}),
+      }));
+      const catalog = {
+        list: async () => tools,
+        find: async (server: string, tool: string) =>
+          server === OWN_SERVER && backendHas.includes(tool) ? tools[0] : undefined,
+        describeUnknown,
+      };
+      return { ...setup(undefined, { catalog, own: { tools: () => [read, stats], call } }), call };
+    }
+
+    it('are called through call_tool by either name, and not counted as a backend tool that was chosen', async () => {
+      const { meta, call, callBackend, usage } = withOwn();
+      const args = { id: 'x' };
+
+      const short = await meta.call(META_TOOLS.callTool, { server: OWN_SERVER, tool: 'read_output', arguments: args });
+      expect(JSON.parse(text(short))).toEqual({ name: read.name, args });
+      // With whatever the caller waits by: its signal, its progress.
+      const options = { signal: new AbortController().signal };
+      await meta.call(META_TOOLS.callTool, { server: OWN_SERVER, tool: read.name, arguments: args }, options);
+      expect(call.mock.calls).toEqual([
+        [read.name, args, {}],
+        [read.name, args, options],
+      ]);
+      expect(callBackend).not.toHaveBeenCalled();
+      expect(usage.recordSelection).not.toHaveBeenCalled();
+
+      // Their answers can be shaped like any other, and a failure stays one.
+      const shaped = await meta.call(META_TOOLS.callTool, { server: OWN_SERVER, tool: 'stats', want: { name: 'string' } });
+      expect(JSON.parse(text(shaped))).toMatchObject({ data: { name: stats.name }, execution: 'completed' });
+      const failed = await meta.call(META_TOOLS.callTool, {
+        server: OWN_SERVER,
+        tool: 'stats',
+        arguments: { fail: true },
+        where: 'x',
+      });
+      expect(failed.isError).toBe(true);
+    });
+
+    it('are described and listed by get_tool', async () => {
+      const { meta, usage } = withOwn();
+      const described = await meta.call(META_TOOLS.getTool, { server: OWN_SERVER, tool: 'read_output' });
+      expect(JSON.parse(text(described))).toEqual({
+        server: OWN_SERVER,
+        tool: 'read_output',
+        description: 'Read.',
+        inputSchema: read.inputSchema,
+      });
+      expect(JSON.parse(text(await meta.call(META_TOOLS.getTool, { server: OWN_SERVER })))).toEqual({
+        server: OWN_SERVER,
+        tools: [
+          { tool: 'read_output', description: 'Read.' },
+          { tool: 'stats', description: 'Stats.' },
+        ],
+      });
+      expect(usage.recordSelection).not.toHaveBeenCalled();
+    });
+
+    it('leave to a backend what is not theirs: its own tools, and other names', async () => {
+      const { meta, call, callBackend } = withOwn(['stats']);
+      await meta.call(META_TOOLS.callTool, { server: OWN_SERVER, tool: 'stats' });
+      await meta.call(META_TOOLS.callTool, { server: OWN_SERVER, tool: 'unknown' });
+      await meta.call(META_TOOLS.callTool, { server: 'gh', tool: 'read_output' });
+      expect(callBackend.mock.calls.map(([server, tool]) => [server, tool])).toEqual([
+        [OWN_SERVER, 'stats'],
+        [OWN_SERVER, 'unknown'],
+        ['gh', 'read_output'],
+      ]);
+      expect(call).not.toHaveBeenCalled();
+
+      // Where the proxy's tools are all listed, there is nothing to reach this way.
+      const plain = setup();
+      await plain.meta.call(META_TOOLS.callTool, { server: OWN_SERVER, tool: 'read_output' });
+      expect(plain.callBackend).toHaveBeenCalledWith(OWN_SERVER, 'read_output', {}, undefined);
+      expect((await plain.meta.call(META_TOOLS.getTool, { server: OWN_SERVER })).isError).toBe(true);
+    });
   });
 
   it('searches, then describes a tool with its schema and annotations', async () => {

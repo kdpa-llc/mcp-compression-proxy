@@ -27,7 +27,7 @@ import { callToolWithAuthRecovery, type CallOptions } from '../mcp/tool-call-exe
 import type { ToolPath } from '../mcp/tool-path.js';
 import { withNameHint } from '../mcp/unknown-tool.js';
 import type { LocalModel } from '../models/local-model.js';
-import { LAZY_KEPT_MANAGEMENT_TOOLS, MetaTools } from '../native/meta-tools.js';
+import { MetaTools, OWN_SERVER } from '../native/meta-tools.js';
 import { ToolSearch } from '../search/tool-search.js';
 import { UsageLog } from '../search/usage-log.js';
 import type { DisplayPolicy } from '../services/compression-cache.js';
@@ -55,14 +55,29 @@ const PREFIX = 'mcp-compression-proxy__';
 
 type ToolArgs = Record<string, unknown>;
 
-/** A client of this proxy reads a stored output with the proxy's own tools. */
-const READER: OutputReader = {
-  read: (id, offset, all) => ({
-    tool: `${PREFIX}read_output`,
-    arguments: { id, offset, ...(all ? { all: true } : {}) },
-  }),
-  others: 'find_output searches it and shape_output picks fields from it, by the same id',
-};
+/**
+ * A client of this proxy reads a stored output with the proxy's own tools:
+ * by their names where they are listed, and else through call_tool.
+ */
+function outputReader(listed: boolean): OutputReader {
+  return {
+    read: (id, offset, all) => {
+      const args = { id, offset, ...(all ? { all: true } : {}) };
+      return listed
+        ? { tool: `${PREFIX}read_output`, arguments: args }
+        : { tool: `${PREFIX}call_tool`, arguments: { server: OWN_SERVER, tool: 'read_output', arguments: args } };
+    },
+    others: `${listed ? 'By the same id' : 'In the same call'}, find_output (query) searches it and shape_output (want, where) picks fields from it`,
+  };
+}
+
+/**
+ * In auto exposure every tool is listed while those lazy exposure would hide
+ * come to no more than this, as the backends define them. It is about what
+ * search_tools and get_tool cost to list, plus one search, one schema and the
+ * two calls they take: benchmarks/context has the numbers.
+ */
+export const AUTO_DIRECT_CHARS = 4000;
 
 function text(message: string, isError = false): CallToolResult {
   return { content: [{ type: 'text', text: message }], ...(isError ? { isError: true } : {}) };
@@ -149,6 +164,8 @@ export class ProxySession {
   private readonly pageSize: number;
   /** The tools the client last listed, per server; undefined until it asks. */
   private shown: Map<string, string> | undefined;
+  /** Whether auto exposure lists every tool; undefined until it has to choose. */
+  private direct: boolean | undefined;
   private stopWatching: (() => void) | undefined;
   private closed = false;
   /** Requests the client is still waiting for. */
@@ -203,6 +220,10 @@ export class ProxySession {
       embedder: () => this.model()?.embeddings,
       callBackend: (server, tool, args, call) => this.callAggregated(server, tool, args, call),
       executeText: (server, tool, args, call) => this.executeText(server, tool, args, call),
+      own: {
+        tools: () => this.visible([...managementTools(''), ...this.metaTools.definitions()]),
+        call: (name, args, call) => this.callTool(name, args, call),
+      },
     });
     // Anything unparseable or non-positive falls back rather than producing an
     // empty page forever.
@@ -259,11 +280,12 @@ export class ProxySession {
 
   /**
    * Index tool embeddings ahead of the first search. Lazy exposure searches on
-   * every discovery, so the first one should not pay for the whole catalog.
+   * every discovery, so the first one should not pay for the whole catalog;
+   * auto exposure may come to the same.
    */
   warmSearch(): void {
     const embeddings = this.model()?.embeddings;
-    if (!embeddings || this.view.config()?.toolExposure !== 'lazy') return;
+    if (!embeddings || (this.view.config()?.toolExposure ?? 'full') === 'full') return;
     this.view.catalog
       .list()
       .then((tools) => embeddings.warm(tools))
@@ -280,9 +302,39 @@ export class ProxySession {
     return this.view.config()?.cli?.payloadThreshold ?? DEFAULT_PAYLOAD_THRESHOLD;
   }
 
-  /** How this client is told to read on in a stored output. */
+  /** How this client is told to read on in a stored output: only full exposure lists read_output. */
   private reader(): OutputReader {
-    return READER;
+    return outputReader((this.view.config()?.toolExposure ?? 'full') === 'full');
+  }
+
+  private pinned(name: string): boolean {
+    return matchesIgnorePattern(name, this.view.config()?.pinnedTools ?? []);
+  }
+
+  /** Tools without those excludeTools hides, which may be the proxy's own. */
+  private visible(tools: Tool[]): Tool[] {
+    const excluded = this.view.backends.getExcludePatterns();
+    return tools.filter((tool) => !matchesIgnorePattern(tool.name, excluded));
+  }
+
+  /**
+   * How the tools are listed: all of them with the proxy's own (full), only
+   * the discovery tools and the pinned ones (lazy), or all of them with
+   * call_tool alone (direct). Auto exposure chooses between the last two by
+   * what lazy would hide, once: a client that lists again rebuilds the prompt
+   * it had cached, so the choice is only ever given up for lazy, when servers
+   * that came later make the list a good deal longer, and never taken back.
+   */
+  private exposure(tools: CatalogTool[]): 'full' | 'lazy' | 'direct' {
+    const asked = this.view.config()?.toolExposure ?? 'full';
+    if (asked !== 'auto') return asked;
+    const hidden = tools.reduce((chars, { serverName, toolName, description, inputSchema }) => {
+      const name = `${serverName}__${toolName}`;
+      return this.pinned(name) ? chars : chars + JSON.stringify({ name, description, inputSchema }).length;
+    }, 0);
+    const limit = this.direct ? AUTO_DIRECT_CHARS * 1.5 : AUTO_DIRECT_CHARS;
+    this.direct = this.direct !== false && hidden <= limit;
+    return this.direct ? 'direct' : 'lazy';
   }
 
   private displayPolicy(): DisplayPolicy {
@@ -419,12 +471,12 @@ export class ProxySession {
    */
   private listed(tools: CatalogTool[]): Map<string, string> {
     const config = this.view.config();
-    const lazy = config?.toolExposure === 'lazy';
+    const exposure = this.exposure(tools);
     const listed = new Map<string, string>([
       [
         '',
         JSON.stringify([
-          config?.toolExposure,
+          exposure,
           config?.excludePatterns,
           config?.noCompressPatterns,
           config?.compressionFallbackBehavior,
@@ -432,8 +484,7 @@ export class ProxySession {
       ],
     ]);
     for (const { serverName, outputSchema: _notListed, ...tool } of tools) {
-      const name = `${serverName}__${tool.toolName}`;
-      if (lazy && !matchesIgnorePattern(name, config.pinnedTools ?? [])) continue;
+      if (exposure === 'lazy' && !this.pinned(`${serverName}__${tool.toolName}`)) continue;
       listed.set(serverName, `${listed.get(serverName) ?? ''}${JSON.stringify(tool)}\n`);
     }
     return listed;
@@ -518,25 +569,19 @@ export class ProxySession {
       };
     });
 
-    const config = this.view.config();
-    const management = managementTools(liveStats);
-    // Lazy exposure lists a few discovery tools instead of every backend
-    // schema; pinnedTools keeps chosen backend tools listed directly.
-    const allTools =
-      config?.toolExposure === 'lazy'
-        ? [
-            ...this.metaTools.definitions('lazy'),
-            ...management.filter((tool) => LAZY_KEPT_MANAGEMENT_TOOLS.includes(tool.name)),
-            ...aggregatedTools.filter((tool) =>
-              matchesIgnorePattern(tool.name, config.pinnedTools ?? [])
-            ),
-          ]
-        : [...management, ...this.metaTools.definitions('full'), ...aggregatedTools];
+    // Lazy exposure lists three discovery tools instead of every backend
+    // schema; pinnedTools keeps chosen backend tools listed directly. What is
+    // not listed of the proxy's own is called through call_tool.
+    const exposure = this.exposure(backendTools);
+    const allTools = [
+      ...(exposure === 'full' ? managementTools(liveStats) : []),
+      ...this.metaTools.definitions(exposure),
+      ...(exposure === 'lazy' ? aggregatedTools.filter((tool) => this.pinned(tool.name)) : aggregatedTools),
+    ];
 
     // Backend tools are already filtered; this also lets excludeTools hide the
     // proxy's own management tools.
-    const excludePatterns = this.view.backends.getExcludePatterns();
-    const filteredTools = allTools.filter((tool) => !matchesIgnorePattern(tool.name, excludePatterns));
+    const filteredTools = this.visible(allTools);
 
     logger.debug(
       { count: filteredTools.length, excluded: allTools.length - filteredTools.length },

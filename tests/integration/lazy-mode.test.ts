@@ -66,25 +66,15 @@ describe('native proxy in lazy exposure', () => {
     rmSync(testHome, { recursive: true, force: true });
   });
 
-  it('lists discovery tools and pinned tools instead of every backend schema', async () => {
+  it('lists three discovery tools and the pinned tools instead of every backend schema', async () => {
     const { tools } = await client.listTools();
-    const names = tools.map((tool) => tool.name);
 
-    expect(names).toEqual(
-      expect.arrayContaining([
-        'mcp-compression-proxy__search_tools',
-        'mcp-compression-proxy__get_tool',
-        'mcp-compression-proxy__call_tool',
-        'mcp-compression-proxy__suggest_tool',
-        'mcp-compression-proxy__shape_output',
-        'mcp-compression-proxy__read_output',
-        'multi__tool_001',
-      ])
-    );
-    expect(names).not.toContain('multi__tool_000');
-    expect(names).not.toContain('multi__tool_003');
-    expect(names).not.toContain('mcp-compression-proxy__get_uncompressed_tools');
-    expect(names.length).toBeLessThan(12);
+    expect(tools.map((tool) => tool.name)).toEqual([
+      'mcp-compression-proxy__search_tools',
+      'mcp-compression-proxy__get_tool',
+      'mcp-compression-proxy__call_tool',
+      'multi__tool_001',
+    ]);
   });
 
   it('finds, describes and calls a tool that is not listed', async () => {
@@ -130,8 +120,17 @@ describe('native proxy in lazy exposure', () => {
     expect(shaped.data).toEqual({ items: [{ id: 1, title: 'Login fails with SSO' }] });
     expect(shaped.meta.items).toMatchObject({ total: 2, kept: 1 });
 
-    const source = textOf(await call('mcp-compression-proxy__read_output', { id: shaped.source.id, all: true }));
-    expect(source).toBe(`${output}\n[0-${output.length} of ${output.length} chars]`);
+    // The proxy's other tools are not listed here: they are called through call_tool,
+    // and by their own names by a client that can call what it was not listed.
+    const read = { id: shaped.source.id, all: true };
+    const whole = `${output}\n[0-${output.length} of ${output.length} chars]`;
+    const through = await call('mcp-compression-proxy__call_tool', {
+      server: 'mcp-compression-proxy',
+      tool: 'read_output',
+      arguments: read,
+    });
+    expect(textOf(through)).toBe(whole);
+    expect(textOf(await call('mcp-compression-proxy__read_output', read))).toBe(whole);
   });
 
   it('suggests a call, and runs it only for a confident read-only proposal', async () => {

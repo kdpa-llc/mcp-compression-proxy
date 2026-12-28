@@ -743,6 +743,24 @@ describe('Config Loader', () => {
       expect(result?.compressor).toBeUndefined();
     });
 
+    it.each([
+      ['auto', ['[Config] Tool exposure: auto (1 pinned pattern(s))']],
+      ['full', []],
+    ])('reads toolExposure %s, and says so when it is not the default', async (toolExposure, said) => {
+      writeFileSync(join(testDir, 'servers.json'), JSON.stringify({
+        toolExposure,
+        pinnedTools: ['plain__read'],
+        mcpServers: [{ name: 'plain', command: 'npx' }],
+      }));
+
+      const lines: string[] = [];
+      const { loadJSONServers } = await importLoader();
+      const result = loadJSONServers({ log: (line: string) => lines.push(line) });
+
+      expect(result?.toolExposure).toBe(toolExposure);
+      expect(lines.filter((line) => line.includes('Tool exposure'))).toEqual(said);
+    });
+
     it('uses maxConnectionAgeSeconds as a legacy soft-age alias', async () => {
       writeFileSync(join(testDir, 'servers.json'), JSON.stringify({
         maxConnectionAgeSeconds: 1800,

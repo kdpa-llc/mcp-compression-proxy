@@ -253,13 +253,13 @@ export const serverConfigSchema = {
     toolExposure: {
       type: 'string',
       description:
-        "How the native proxy presents backend tools. 'full' (default) lists every tool with its schema. 'lazy' lists only search_tools, get_tool and call_tool (plus pinnedTools), so schemas are loaded on demand like mcp-cli does.",
-      enum: ['full', 'lazy'],
+        "How the native proxy presents backend tools. 'full' (default) lists every tool with its schema, and the proxy's own tools. 'lazy' lists only search_tools, get_tool and call_tool (plus pinnedTools), so schemas are loaded on demand like mcp-cli does. 'auto' lists every tool and call_tool while the catalog is small, and what 'lazy' lists once it is not. What is not listed of the proxy's own tools is called through call_tool.",
+      enum: ['full', 'lazy', 'auto'],
     },
     pinnedTools: {
       type: 'array',
       description:
-        "Tool name patterns ('server__tool', wildcards allowed) still listed directly when toolExposure is 'lazy'.",
+        "Tool name patterns ('server__tool', wildcards allowed) still listed directly when toolExposure is 'lazy', or 'auto' over a large catalog.",
       items: { type: 'string', minLength: 1 },
     },
     wholeOutputTools: {
@@ -382,7 +382,7 @@ export type InheritEnv = boolean | string[];
 export type CompressionFallbackBehavior = 'original' | 'blank';
 
 /** How the native proxy presents backend tools. */
-export type ToolExposure = 'full' | 'lazy';
+export type ToolExposure = 'full' | 'lazy' | 'auto';
 
 /** Which clients of one daemon may share a backend. */
 export type ShareScope = 'session' | 'project' | 'global';

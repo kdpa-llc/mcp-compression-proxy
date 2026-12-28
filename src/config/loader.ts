@@ -607,8 +607,8 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     log(`[Config] Compression fallback behavior: ${compressionFallbackBehavior}`);
   }
 
-  if (toolExposure === 'lazy') {
-    log(`[Config] Tool exposure: lazy (${pinnedTools.length} pinned pattern(s))`);
+  if (toolExposure && toolExposure !== 'full') {
+    log(`[Config] Tool exposure: ${toolExposure} (${pinnedTools.length} pinned pattern(s))`);
   }
 
   if (model) {
