@@ -164,6 +164,9 @@ By default each MCP client starts its own proxy, and each proxy starts its own c
 - **Backends are shared when they are the same.** A backend is identified by what it runs - command, arguments, working directory, environment, URL, headers and its lifecycle settings - not by its name, so clients that describe the same server share one process even under different names. A different token or `AWS_PROFILE` gives a client its own. Shell bookkeeping such as `PWD`, `SHLVL` and `*_SESSION_ID` does not count; list more with `shareIgnoreEnv`.
 - **`share` scopes it per server.** Spawned servers default to `"project"`: shared by clients in the same directory, where they run. Remote servers default to `"global"`. Use `"session"` for a stateful server, such as a browser, that must not be shared between agents, or `"global"` with `cwd` for a spawned server that does not care where it runs.
 - **Everything else is shared once:** the compression cache, saved outputs, search learning and the local model process.
+- **No client owns the daemon.** It is not a child process of the proxy or `mcp-cli` command that started it, so a host that ends one client with all its processes leaves the daemon, and everyone else's tools, running.
+- **A client outlives the daemon.** When the daemon is killed or crashes, each proxy keeps its client connected and moves to the next daemon, starting one as soon as the client asks for something; requests made meanwhile wait. A call that was running is answered with an error saying that it may or may not have run, and is never sent a second time. If no daemon starts, or a third is lost within a minute, the proxy runs the backends itself from then on. What does not survive is what lived in the old daemon only: compression sessions with their expanded tools, and the state of stateful servers.
+- **Stop and restart.** `mcp-cli daemon stop` ends the daemon and its backends now, but not for good: attached clients stay connected, and the next request from one of them starts a daemon again. After `mcp-cli daemon restart` they move to the new daemon by themselves and are told if their tools have changed. Either one cuts off calls that are running, with the same error.
 - **Lifecycle.** A backend keeps running for a minute after its last client leaves, so a restarting client finds it warm. A daemon the proxy started exits after 30 minutes with no client (`MCP_DAEMON_IDLE_TIMEOUT`, or `cli.daemonIdleTimeout` for daemons started otherwise). A proxy of another version is refused, and the daemon exits once its own sessions end, making way for the new version. If no daemon can be used, the proxy runs its backends itself, as in the default mode.
 
 `mcp-cli daemon status` lists the servers of the current directory's configuration and how many backends and MCP sessions the daemon holds.
@@ -232,6 +235,7 @@ flowchart TD
 | `mcp-cli doctor`                                     | Validate configuration and backend health          |
 | `mcp-cli daemon status`                              | Show daemon and connection lifecycle state         |
 | `mcp-cli daemon logs [-n N] [-f]`                    | Read or follow daemon logs                         |
+| `mcp-cli daemon stop`                                | Stop the daemon until a command or client needs it |
 | `mcp-cli daemon restart`                             | Restart the local daemon                           |
 | `mcp-cli help [command]`                             | All commands, or one of them                       |
 
@@ -517,6 +521,7 @@ mcp-cli daemon logs -n 100
 - A wrong server or tool name is answered with the closest ones there are.
 - A listing that is missing a server's tools names that server and its error on stderr; `search_tools` returns the same as `unavailable`.
 - After changing daemon-specific settings, run `mcp-cli daemon restart`.
+- An error that the daemon "went away before it answered" means that it was stopped, killed or crashed during that call. Check what the call has done before repeating it; the next one works again.
 - Clear saved descriptions with `mcp-compression-proxy --clear-cache`.
 - Native MCP logs go to stderr so stdout remains valid JSON-RPC.
 - A restricted agent sandbox may block the daemon's Unix socket. Grant access to `~/.mcp-compression-proxy/` or run the CLI in the host environment.

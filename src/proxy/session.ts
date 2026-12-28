@@ -10,6 +10,7 @@ import {
   type ServerRequest,
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
+import { createHash } from 'crypto';
 import { readFileSync, writeFileSync } from 'fs';
 import { resolve } from 'path';
 import { matchesIgnorePattern } from '../config/loader.js';
@@ -134,8 +135,10 @@ export class ProxySession {
   private readonly search: ToolSearch;
   private readonly metaTools: MetaTools;
   private readonly pageSize: number;
-  /** The tools the client last listed, per server; undefined until it asks. */
+  /** The tools the client last listed, as a digest per server; undefined until it asks. */
   private shown: Map<string, string> | undefined;
+  /** Hears them each time, for a session that may have to take over from this one. */
+  onShown?: (shown: Map<string, string>) => void;
   private stopWatching: (() => void) | undefined;
   private closed = false;
   /** Requests the client is still waiting for. */
@@ -232,6 +235,14 @@ export class ProxySession {
 
   connect(transport: Transport): Promise<void> {
     return this.server.connect(transport);
+  }
+
+  /** Take over a client whose last session had shown it these tools. */
+  async resume(shown: Map<string, string>): Promise<void> {
+    this.shown = shown;
+    const tools = await this.backendTools();
+    this.watch();
+    this.announceChanges(tools);
   }
 
   /** Close the client connection and drop this session's state. Backends stay up. */
@@ -413,6 +424,9 @@ export class ProxySession {
       if (lazy && !matchesIgnorePattern(name, config.pinnedTools ?? [])) continue;
       listed.set(serverName, `${listed.get(serverName) ?? ''}${JSON.stringify(tool)}\n`);
     }
+    for (const [server, value] of listed) {
+      listed.set(server, createHash('sha256').update(value).digest('base64'));
+    }
     return listed;
   }
 
@@ -428,12 +442,23 @@ export class ProxySession {
       const last = shown.get(server);
       if (last !== undefined) listed.set(server, last);
     }
-    this.shown = listed;
     if (shown.size === listed.size && [...listed].every(([server, value]) => shown.get(server) === value)) {
       return false;
     }
     this.requestRelisting();
+    this.show(listed);
     return true;
+  }
+
+  private show(listed: Map<string, string>): void {
+    this.shown = listed;
+    this.onShown?.(listed);
+  }
+
+  private watch(): void {
+    // The client may have left while the servers were being asked.
+    if (this.closed) return;
+    this.stopWatching ??= this.view.catalog.onChange((tools) => this.announceChanges(tools));
   }
 
   private requestRelisting(): void {
@@ -454,11 +479,8 @@ export class ProxySession {
     const liveStats = this.stats.formatCoverage(this.stats.computeCoverage(backendTools));
     const policy = this.displayPolicy();
     if (cursor === undefined) {
-      this.shown = this.listed(backendTools);
-      // The client may have left while the servers were being asked.
-      if (!this.closed) {
-        this.stopWatching ??= this.view.catalog.onChange((tools) => this.announceChanges(tools));
-      }
+      this.show(this.listed(backendTools));
+      this.watch();
     }
 
     const aggregatedTools: Tool[] = backendTools.map((tool) => {

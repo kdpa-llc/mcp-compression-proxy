@@ -7,7 +7,13 @@ import { ClientView } from '../proxy/client-view.js';
 import { LAST_ANSWERS_MS, ProxySession } from '../proxy/session.js';
 import type { ProxyServices } from '../proxy/view.js';
 import { MAX_MESSAGE_BYTES } from '../utils/line-splitter.js';
-import { ATTACH_PROTOCOL, INPUT_ENDED, type AttachReply, type AttachRequest } from './protocol.js';
+import {
+  ATTACH_PROTOCOL,
+  INPUT_ENDED,
+  TOOLS_SHOWN,
+  type AttachReply,
+  type AttachRequest,
+} from './protocol.js';
 
 export interface SessionHostOptions {
   /** The daemon's package version; clients of another version are refused. */
@@ -68,11 +74,13 @@ export class SessionHost {
     const { logger } = this.options.services;
     socket.on('error', (error) => logger.debug({ error: error.message }, 'Session socket error'));
 
+    const { resume } = request;
     if (request.protocol !== ATTACH_PROTOCOL || request.version !== this.options.version) {
       // Another release is running now. Make way for it: at once when no one
-      // is attached, else once the last session here ends.
-      const stopping = this.sessions.size === 0;
-      this.retiring = true;
+      // is attached, else once the last session here ends. A client that lost
+      // its daemon is of the release before: this one came after it.
+      const stopping = !resume && this.sessions.size === 0;
+      this.retiring ||= !resume;
       this.refuse(socket, {
         code: 'version-mismatch',
         message: `This daemon runs version ${this.options.version}; the client runs ${request.version}.`,
@@ -130,11 +138,20 @@ export class SessionHost {
       await session.answered(LAST_ANSWERS_MS);
       socket.end();
     };
+    session.onShown = (shown) =>
+      void socket.write(
+        JSON.stringify({ jsonrpc: '2.0', method: TOOLS_SHOWN, params: { shown: Object.fromEntries(shown) } }) + '\n'
+      );
     // The transport gives up on input it cannot read, such as a message too long.
     session.server.onclose = () => void this.detach(id);
     const maxBufferSize = this.options.maxMessageBytes ?? MAX_MESSAGE_BYTES;
     await session.connect(new StdioServerTransport(input, socket, { maxBufferSize }));
     socket.resume();
+    if (resume?.shown) {
+      session
+        .resume(new Map(Object.entries(resume.shown)))
+        .catch((error) => logger.warn({ error, session: id }, 'Could not look for changed tools'));
+    }
   }
 
   /** End every session and let go of their backends. */

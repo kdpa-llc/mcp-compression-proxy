@@ -1,18 +1,34 @@
-import { describe, it, expect, jest, afterEach } from '@jest/globals';
+import { describe, it, expect, jest, afterEach, beforeEach } from '@jest/globals';
+import type { ChildProcess, SpawnOptions } from 'child_process';
+import { EventEmitter } from 'events';
 import net from 'net';
 import { PassThrough } from 'stream';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import fs, {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { text } from 'stream/consumers';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { ToolListChangedNotificationSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { attachToDaemon } from '../../src/daemon/bridge.js';
 import { connectToDaemon } from '../../src/daemon/connect.js';
-import { claimPidFile, launchDaemon } from '../../src/daemon/launcher.js';
-import { ATTACH_PROTOCOL, INPUT_ENDED, isAttachRequest, readLine, stringEnv } from '../../src/daemon/protocol.js';
+import { claimPidFile, launchDaemon, removeDaemonFiles } from '../../src/daemon/launcher.js';
+import { ATTACH_PROTOCOL, isAttachRequest, readLine, stringEnv, type Resume } from '../../src/daemon/protocol.js';
+import { Relay } from '../../src/daemon/relay.js';
 import { SessionHost } from '../../src/daemon/session-host.js';
+import { ProxySession } from '../../src/proxy/session.js';
 import { StreamClientTransport } from '../helpers/stream-transport.js';
 import { daemonFixture } from '../helpers/daemon-fixture.js';
+import { processTree } from '../helpers/process-tree.js';
 
 const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -104,17 +120,13 @@ describe('attachToDaemon', () => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
-  function bridgeOptions(socketPath: string, overrides: Record<string, unknown> = {}) {
-    return {
-      socketPath,
-      version: '1.0.0',
-      cwd: '/work',
-      env: { A: 'b' },
-      input: new PassThrough(),
-      output: new PassThrough(),
-      ...overrides,
-    };
-  }
+  const at = (socketPath: string, timeoutMs?: number) => ({
+    socketPath,
+    version: '1.0.0',
+    cwd: '/work',
+    env: { A: 'b' },
+    timeoutMs,
+  });
 
   async function daemonAt(reply: (line: string, socket: net.Socket) => void) {
     const dir = tempDir();
@@ -127,44 +139,39 @@ describe('attachToDaemon', () => {
   it('reports a missing daemon', async () => {
     const dir = tempDir();
     dirs.push(dir);
-    const result = await attachToDaemon(bridgeOptions(join(dir, 'none.sock')));
+    const result = await attachToDaemon(at(join(dir, 'none.sock')));
     expect(result).toMatchObject({ attached: false, reason: expect.stringContaining('ENOENT') });
   });
 
-  it('sends the attach request and relays both ways once attached', async () => {
+  it('sends the attach request and hands over the connection once attached', async () => {
     let received: unknown;
     const socketPath = await daemonAt((line, socket) => {
       received = JSON.parse(line);
       socket.write('{"type":"attached","session":"s1"}\nearly');
-      socket.on('data', (data) => {
-        socket.write(`echo:${data}`);
-        if (String(data).includes(INPUT_ENDED)) socket.end();
-      });
+      socket.once('data', (data) => socket.end(`echo:${data}`));
       socket.resume();
     });
-    const options = bridgeOptions(socketPath);
-    const output: string[] = [];
-    options.output.on('data', (chunk: Buffer) => output.push(chunk.toString()));
-
-    const result = await attachToDaemon(options);
-    expect(result).toMatchObject({ attached: true, session: 's1' });
-    expect(received).toEqual({ type: 'attach', protocol: ATTACH_PROTOCOL, version: '1.0.0', cwd: '/work', env: { A: 'b' } });
-
-    options.input.write('ping');
-    await tick();
-    expect(output.join('')).toBe('earlyecho:ping');
-
-    // The connection stays open for what the daemon still has to say.
-    options.input.end();
-    if (result.attached) await result.closed;
-    expect(output.join('')).toBe(`earlyecho:pingecho:\n{"jsonrpc":"2.0","method":"${INPUT_ENDED}"}\n`);
+    const result = await attachToDaemon({ ...at(socketPath), resume: { shown: { mock: 'digest' } } });
+    if (!result.attached) throw new Error(result.reason);
+    expect(result.session).toBe('s1');
+    expect(received).toEqual({
+      type: 'attach',
+      protocol: ATTACH_PROTOCOL,
+      version: '1.0.0',
+      cwd: '/work',
+      env: { A: 'b' },
+      resume: { shown: { mock: 'digest' } },
+    });
+    expect(result.rest.toString()).toBe('early');
+    result.stream.write('ping');
+    expect(await text(result.stream)).toBe('echo:ping');
   });
 
   it('passes on a refusal, and rejects an unreadable reply or none in time', async () => {
     const refusing = await daemonAt((_line, socket) =>
       socket.end('{"type":"refused","code":"version-mismatch","message":"old","daemonVersion":"0.9","stopping":true}\n')
     );
-    expect(await attachToDaemon(bridgeOptions(refusing))).toEqual({
+    expect(await attachToDaemon(at(refusing))).toEqual({
       attached: false,
       reason: 'old',
       code: 'version-mismatch',
@@ -172,13 +179,13 @@ describe('attachToDaemon', () => {
     });
 
     const garbled = await daemonAt((_line, socket) => socket.write('not json\n'));
-    expect(await attachToDaemon(bridgeOptions(garbled))).toMatchObject({
+    expect(await attachToDaemon(at(garbled))).toMatchObject({
       attached: false,
       reason: 'The daemon sent an unreadable reply',
     });
 
     const silent = await daemonAt(() => undefined);
-    expect(await attachToDaemon(bridgeOptions(silent, { timeoutMs: 20 }))).toMatchObject({
+    expect(await attachToDaemon(at(silent, 20))).toMatchObject({
       attached: false,
       reason: 'No reply within 20ms',
     });
@@ -201,14 +208,7 @@ describe('connectToDaemon', () => {
       servers.push(
         await fakeDaemon(socketPath, (_line, socket) => socket.write('{"type":"attached","session":"s"}\n'))
       );
-    const options = {
-      socketPath,
-      version: '1',
-      cwd: '/',
-      env: {},
-      input: new PassThrough(),
-      output: new PassThrough(),
-    };
+    const options = { socketPath, version: '1', cwd: '/', env: {} };
     return { socketPath, accept, options };
   }
 
@@ -233,6 +233,11 @@ describe('connectToDaemon', () => {
     expect(await connectToDaemon({ ...other.options, launch: async () => false })).toEqual({
       attached: false,
       reason: 'The daemon did not start; see its log',
+    });
+    const failing = async () => Promise.reject(new Error('spawn EAGAIN'));
+    expect(await connectToDaemon({ ...other.options, launch: failing })).toEqual({
+      attached: false,
+      reason: 'The daemon did not start; spawn EAGAIN',
     });
     expect(await connectToDaemon(other.options)).toMatchObject({ attached: false });
   });
@@ -302,116 +307,240 @@ describe('connectToDaemon', () => {
   });
 });
 
-describe('daemon launcher', () => {
-  const dirs: string[] = [];
+describe('the PID file', () => {
+  let dir: string;
+  let pidFile: string;
+  beforeEach(() => {
+    dir = tempDir();
+    pidFile = join(dir, 'daemon.pid');
+  });
   afterEach(() => {
-    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+    jest.restoreAllMocks();
+    rmSync(dir, { recursive: true, force: true });
   });
+  const named = () => readFileSync(pidFile, 'utf-8');
+  /** Every process but these is gone. */
+  const onlyAlive = (...pids: number[]) =>
+    jest.spyOn(process, 'kill').mockImplementation((pid) => {
+      if (pids.includes(pid as number)) return true;
+      throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+    });
 
-  it('claims the PID file once, and takes over one left by a dead daemon', () => {
-    const dir = tempDir();
-    dirs.push(dir);
-    const pidFile = join(dir, 'daemon.pid');
-
-    expect(claimPidFile(pidFile, process.pid)).toBe(true);
-    expect(readFileSync(pidFile, 'utf-8')).toBe(String(process.pid));
-    // The test process is alive, so another claimant is refused.
-    expect(claimPidFile(pidFile, 1234567)).toBe(false);
+  it('is claimed once, and taken over from a dead daemon', async () => {
+    onlyAlive(41, 42);
+    expect(await claimPidFile(pidFile, 41)).toBe(true);
+    expect(named()).toBe('41');
+    expect(await claimPidFile(pidFile, 42)).toBe(false);
     // Claiming again as the holder succeeds.
-    expect(claimPidFile(pidFile, process.pid)).toBe(true);
+    expect(await claimPidFile(pidFile, 41)).toBe(true);
 
-    writeFileSync(pidFile, '2147483646');
-    expect(claimPidFile(pidFile, 42)).toBe(true);
+    writeFileSync(pidFile, '40');
+    expect(await claimPidFile(pidFile, 42)).toBe(true);
     writeFileSync(pidFile, 'garbage');
-    expect(claimPidFile(pidFile, 43)).toBe(true);
-    expect(readFileSync(pidFile, 'utf-8')).toBe('43');
+    expect(await claimPidFile(pidFile, 43)).toBe(true);
+    expect(named()).toBe('43');
+    expect(readdirSync(dir)).toEqual(['daemon.pid']);
   });
 
-  it('treats a PID it may not signal as taken', () => {
-    const dir = tempDir();
-    dirs.push(dir);
-    const pidFile = join(dir, 'daemon.pid');
+  it('goes to one of all the daemons that find the same dead one', async () => {
+    const daemons = [51, 52, 53, 54, 55];
+    onlyAlive(...daemons);
+    writeFileSync(pidFile, '50');
+    const claims = await Promise.all(daemons.map((pid) => claimPidFile(pidFile, pid)));
+    expect(claims.filter(Boolean)).toHaveLength(1);
+    expect(named()).toBe(String(daemons[claims.indexOf(true)]));
+  });
+
+  it('is looked at by one process at a time, and a lock whose owner died is ignored', async () => {
+    onlyAlive(61);
+    writeFileSync(pidFile, '60');
+    const lock = `${pidFile}.lock`;
+    writeFileSync(lock, '');
+    const claiming = claimPidFile(pidFile, 61);
+    expect(named()).toBe('60');
+    rmSync(lock);
+    expect(await claiming).toBe(true);
+
+    // Gone by the time it is looked at.
+    writeFileSync(lock, '');
+    jest.spyOn(fs, 'statSync').mockImplementationOnce(() => {
+      rmSync(lock);
+      return undefined;
+    });
+    expect(await claimPidFile(pidFile, 61)).toBe(true);
+
+    for (const left of [Date.now() - 60_000, Date.now() + 60_000]) {
+      writeFileSync(lock, '');
+      utimesSync(lock, new Date(left), new Date(left));
+      expect(await claimPidFile(pidFile, 61)).toBe(true);
+    }
+    expect(readdirSync(dir)).toEqual(['daemon.pid']);
+  });
+
+  it('counts as taken by a process that may not be signalled', async () => {
     writeFileSync(pidFile, '777');
-    const kill = jest.spyOn(process, 'kill').mockImplementation(() => {
+    jest.spyOn(process, 'kill').mockImplementation(() => {
       throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
     });
-    try {
-      expect(claimPidFile(pidFile, 1)).toBe(false);
-    } finally {
-      kill.mockRestore();
-    }
+    expect(await claimPidFile(pidFile, 1)).toBe(false);
   });
 
-  it('refuses nothing it cannot write, and rethrows why', () => {
-    expect(() => claimPidFile(join(tmpdir(), 'no-such-dir-xyz', 'daemon.pid'))).toThrow('ENOENT');
+  it('does not count as taken by a dead process that nobody has collected', async () => {
+    const read = fs.readFileSync;
+    let state = 'S';
+    jest.spyOn(process, 'kill').mockReturnValue(true);
+    jest.spyOn(fs, 'readFileSync').mockImplementation(((path: string, encoding: 'utf-8') =>
+      path === '/proc/778/stat' ? `778 (node (x)) ${state} 1 778 778 0` : read(path, encoding)) as typeof read);
+    writeFileSync(pidFile, '778');
+    expect(await claimPidFile(pidFile, 1)).toBe(false);
+    state = 'Z';
+    expect(await claimPidFile(pidFile, 1)).toBe(true);
   });
 
-  it('gives up on a PID path it can neither read nor remove', () => {
-    const dir = tempDir();
-    dirs.push(dir);
-    // A directory where the file should be: exclusive create says it exists,
-    // reading it fails, and unlinking a directory fails too.
-    const pidFile = join(dir, 'daemon.pid');
+  it('is not claimed where it cannot be written, and the reason is passed on', async () => {
+    await expect(claimPidFile(join(dir, 'missing', 'daemon.pid'))).rejects.toThrow('ENOENT');
     mkdirSync(pidFile);
-    expect(claimPidFile(pidFile, 5)).toBe(false);
+    await expect(claimPidFile(pidFile, 5)).rejects.toThrow();
+    expect(existsSync(`${pidFile}.lock`)).toBe(false);
   });
 
-  it('starts a detached daemon and waits until it answers', async () => {
-    const dir = tempDir();
-    dirs.push(dir);
-    const socketPath = join(dir, 'd.sock');
-    const unref = jest.fn();
-    let server: { close: () => Promise<void> } | undefined;
-    const spawnFn = jest.fn((_command: string, _args: string[], _options: unknown) => {
-      setTimeout(async () => {
-        server = await fakeDaemon(socketPath, (line, socket) =>
-          socket.write(JSON.stringify({ id: JSON.parse(line).id, result: { running: true } }) + '\n')
-        );
-      }, 50);
-      return { unref } as never;
-    });
-    try {
-      expect(await launchDaemon({ daemonScript: 'daemon.js', socketPath, spawnFn, env: { X: '1' } })).toBe(true);
-      expect(spawnFn).toHaveBeenCalledWith(process.execPath, ['daemon.js'], {
-        detached: true,
-        stdio: 'ignore',
-        env: { X: '1' },
-      });
-      expect(unref).toHaveBeenCalled();
-    } finally {
-      await server?.close();
-    }
+  it("is removed with a daemon's other files, but not once another daemon has it", async () => {
+    const files = { pidFile, socketPath: join(dir, 'daemon.sock'), readyFile: join(dir, 'daemon.ready') };
+    const write = (pid: string) => Object.values(files).forEach((file) => writeFileSync(file, pid));
+    write('72');
+    await removeDaemonFiles(71, files);
+    expect(readdirSync(dir)).toHaveLength(3);
+    await removeDaemonFiles(72, files);
+    expect(readdirSync(dir)).toEqual([]);
+    write('not-a-number');
+    await removeDaemonFiles(undefined, files);
+    expect(readdirSync(dir)).toEqual([]);
+  });
+});
 
-    expect(
-      await launchDaemon({ daemonScript: 'daemon.js', socketPath: join(dir, 'never.sock'), spawnFn: () => ({ unref }) as never, timeoutMs: 200 })
-    ).toBe(false);
+describe('daemon launcher', () => {
+  let dir: string;
+  let options: { daemonScript: string; socketPath: string; pidFile: string; timeoutMs: number };
+  let server: { close: () => Promise<void> } | undefined;
+  beforeEach(() => {
+    dir = tempDir();
+    options = { daemonScript: 'daemon.js', socketPath: join(dir, 'd.sock'), pidFile: join(dir, 'd.pid'), timeoutMs: 5000 };
+  });
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await server?.close();
+    server = undefined;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A spawn whose child reports `event` a moment later. */
+  const spawning = (event: 'exit' | 'error', then: (command: string) => void) =>
+    jest.fn((command: string, _args: string[], _options: SpawnOptions) => {
+      const child = Object.assign(new EventEmitter(), { unref: jest.fn() });
+      setImmediate(() => child.emit(event, new Error('ENOENT')));
+      then(command);
+      return child as unknown as ChildProcess;
+    });
+  const answer = async () => {
+    server = await fakeDaemon(options.socketPath, (line, socket) =>
+      socket.write(JSON.stringify({ id: JSON.parse(line).id, result: { running: true } }) + '\n')
+    );
+  };
+  /** The PID file's holder is there for so many looks, and then gone. */
+  const holderGoneAfter = (looks: number) => {
+    const kill = jest.spyOn(process, 'kill').mockImplementation(() => {
+      if (kill.mock.calls.length <= looks) return true;
+      throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+    });
+    return kill;
+  };
+
+  it('has a shell start the daemon, detached, and waits until it answers', async () => {
+    const spawnFn = spawning('exit', () => void answer());
+    expect(await launchDaemon({ ...options, spawnFn, env: { X: '1' }, platform: 'linux' })).toBe(true);
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+    expect(spawnFn).toHaveBeenCalledWith('/bin/sh', ['-c', '"$0" "$@" &', process.execPath, 'daemon.js'], {
+      detached: true,
+      stdio: 'ignore',
+      env: { X: '1' },
+    });
+    expect((spawnFn.mock.results[0].value as ChildProcess).unref).toHaveBeenCalled();
+  });
+
+  it.each([
+    ['without a shell', 'linux' as const, 2],
+    ['on Windows', 'win32' as const, 1],
+  ])('starts the daemon itself %s', async (_where, platform, spawns) => {
+    const spawnFn = spawning('error', (command) => command === process.execPath && void answer());
+    expect(await launchDaemon({ ...options, spawnFn, platform })).toBe(true);
+    expect(spawnFn).toHaveBeenCalledTimes(spawns);
+    expect(spawnFn).toHaveBeenLastCalledWith(
+      process.execPath,
+      ['daemon.js'],
+      expect.objectContaining({ detached: true })
+    );
+  });
+
+  it('starts none while a living one holds the PID file, and one when it is gone', async () => {
+    writeFileSync(options.pidFile, '4242');
+    const looks = holderGoneAfter(3);
+    let looked = 0;
+    const spawnFn = spawning('exit', () => {
+      looked = looks.mock.calls.length;
+      void answer();
+    });
+    expect(await launchDaemon({ ...options, spawnFn })).toBe(true);
+    expect(looked).toBe(4);
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('only waits, without a script, for a daemon that others start', async () => {
+    const spawnFn = spawning('exit', () => undefined);
+    const waiting = launchDaemon({ ...options, daemonScript: undefined, spawnFn });
+    await answer();
+    expect(await waiting).toBe(true);
+    expect(spawnFn).not.toHaveBeenCalled();
+  });
+
+  it('gives up on a daemon that never answers, and at once on one that is gone again', async () => {
+    expect(await launchDaemon({ ...options, spawnFn: spawning('exit', () => undefined), timeoutMs: 200 })).toBe(false);
+
+    holderGoneAfter(2);
+    const spawnFn = spawning('exit', () => writeFileSync(options.pidFile, '4242'));
+    // Far longer than this test may take.
+    expect(await launchDaemon({ ...options, spawnFn, timeoutMs: 600_000 })).toBe(false);
+    expect(spawnFn).toHaveBeenCalledTimes(1);
   });
 });
 
 describe('daemon launcher, spawning for real', () => {
-  it('runs the script detached and sees it answer', async () => {
+  it('leaves the daemon running as no descendant of whoever started it', async () => {
     const dir = tempDir();
     const socketPath = join(dir, 'd.sock');
-    const script = join(dir, 'daemon.js');
-    // Answers one status request, then exits; exits anyway if none comes.
+    const pidFile = join(dir, 'd.pid');
+    const daemonScript = join(dir, "it's a daemon.js"); // a name the shell must not take apart
     writeFileSync(
-      script,
-      `const net = require('net');
-      setTimeout(() => process.exit(0), 10000).unref();
-      const server = net.createServer((socket) => {
+      daemonScript,
+      `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      setTimeout(() => process.exit(0), 20000);
+      require('net').createServer((socket) => {
         socket.once('data', (data) => {
           const { id } = JSON.parse(String(data).split('\\n')[0]);
-          socket.end(JSON.stringify({ id, result: { running: true } }) + '\\n', () => process.exit(0));
+          socket.end(JSON.stringify({ id, result: { running: true } }) + '\\n');
         });
-      });
-      server.listen(${JSON.stringify(socketPath)});`
+      }).listen(${JSON.stringify(socketPath)});`
     );
     try {
-      expect(await launchDaemon({ daemonScript: script, socketPath, timeoutMs: 10_000 })).toBe(true);
+      expect(await launchDaemon({ daemonScript, socketPath, pidFile })).toBe(true);
+      const daemon = Number(readFileSync(pidFile, 'utf-8'));
+      const ours = processTree(process.pid).map(({ pid }) => pid);
+      expect(ours).toContain(process.pid);
+      expect(ours).not.toContain(daemon);
+      process.kill(daemon, 'SIGKILL');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 15000);
+  }, 20000);
 });
 
 describe('SessionHost', () => {
@@ -446,22 +575,22 @@ describe('SessionHost', () => {
     return { host, fixture: current, onRetire };
   }
 
-  async function connect(fixture: Fixture, version = '1.0.0') {
+  async function connect(fixture: Fixture, version = '1.0.0', resume?: Resume) {
     const toDaemon = new PassThrough();
     const fromDaemon = new PassThrough();
-    const result = await attachToDaemon({
-      socketPath: fixture.socketPath,
-      version,
-      cwd: fixture.project,
-      env: fixture.env,
-      input: toDaemon,
-      output: fromDaemon,
-    });
-    if (!result.attached) return { result, client: undefined };
+    const { socketPath, project: cwd, env } = fixture;
+    const result = await attachToDaemon({ socketPath, version, cwd, env, resume });
+    if (!result.attached) return { result };
+    const relay = new Relay(toDaemon, fromDaemon);
+    void relay.use(result.stream, result.rest);
     const client = new Client({ name: 'test', version: '1.0.0' }, { capabilities: {} });
+    const told = new Promise<void>((resolve) =>
+      client.setNotificationHandler(ToolListChangedNotificationSchema, () => resolve())
+    );
     await client.connect(new StreamClientTransport(fromDaemon, toDaemon));
     closers.push(() => client.close());
-    return { result, client };
+    /** `told` resolves when the client is asked to list its tools again. */
+    return { result, relay, client, told };
   }
 
   const pidOf = async (client: Client) =>
@@ -514,6 +643,39 @@ describe('SessionHost', () => {
     expect(onRetire).toHaveBeenCalledTimes(1);
   });
 
+  it('stays for its clients when one of another version has only lost its own daemon', async () => {
+    const { fixture, onRetire } = await hostOn();
+    const older = await connect(fixture, '0.9.0', {});
+    expect(older.result).toMatchObject({ attached: false, code: 'version-mismatch', stopping: false });
+    expect(onRetire).not.toHaveBeenCalled();
+    expect((await connect(fixture)).result.attached).toBe(true);
+  }, 20000);
+
+  it('takes on a client with what its last session had shown it', async () => {
+    const { fixture } = await hostOn();
+    const { client, relay } = await connect(fixture);
+    await client?.listTools();
+    const { shown } = relay?.resume as Resume;
+    expect(Object.keys(shown ?? {})).toEqual(['', 'mock']);
+
+    const announced = () =>
+      jest.mocked(fixture.logger.info).mock.calls.filter(([message]) => String(message).startsWith('The tools changed'));
+    const same = await connect(fixture, '1.0.0', { shown });
+    await same.client?.listTools();
+    expect(announced()).toEqual([]);
+    const other = await connect(fixture, '1.0.0', { shown: { ...shown, mock: 'other tools' } });
+    await other.told;
+    expect(announced()).toHaveLength(1);
+
+    jest.spyOn(ProxySession.prototype, 'resume').mockRejectedValueOnce(new Error('no tools'));
+    const failing = await connect(fixture, '1.0.0', { shown });
+    expect(fixture.logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ error: new Error('no tools') }),
+      'Could not look for changed tools'
+    );
+    expect((await failing.client?.listTools())?.tools).not.toEqual([]);
+  }, 20000);
+
   it('serves a message sent right behind the attach request', async () => {
     const { fixture } = await hostOn();
     const socket = net.createConnection({ path: fixture.socketPath });
@@ -541,8 +703,9 @@ describe('SessionHost', () => {
     let received = '';
     output.on('data', (chunk) => (received += String(chunk)));
     const { socketPath, project: cwd, env } = fixture;
-    const attached = await attachToDaemon({ socketPath, version: '1.0.0', cwd, env, input, output });
+    const attached = await attachToDaemon({ socketPath, version: '1.0.0', cwd, env });
     if (!attached.attached) throw new Error(attached.reason);
+    const closed = new Relay(input, output).use(attached.stream, attached.rest);
     const clientInfo = { name: 'script', version: '1' };
     const line = (message: Record<string, unknown>) => JSON.stringify({ jsonrpc: '2.0', ...message });
     const call = (id: number, wait: number) =>
@@ -552,7 +715,7 @@ describe('SessionHost', () => {
         `${line({ method: 'notifications/initialized' })}\n`
     );
     const answers = () => received.trim().split('\n').map((text) => JSON.parse(text) as { id: number });
-    return { input, closed: attached.closed, call, answers };
+    return { input, closed, call, answers };
   }
 
   it('answers all that a client asked before it closed its input, then lets it go', async () => {
@@ -583,7 +746,7 @@ describe('SessionHost', () => {
   it('hangs up on a message longer than it reads, instead of never answering again', async () => {
     const { host, fixture } = await hostOn(undefined, 100_000);
     const { input, closed } = await script(fixture);
-    input.write('x'.repeat(200_000));
+    input.write(`${'x'.repeat(200_000)}\n`);
     await closed;
     await tick(50);
     expect(host.size).toBe(0);

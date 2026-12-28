@@ -15,10 +15,11 @@ import { answerInsteadOfStarting, unknownOptions } from './proxy/command-line.js
 import { refuseOwnProxy } from './proxy/own-backend.js';
 import { LAST_ANSWERS_MS, ProxySession } from './proxy/session.js';
 import { ClientView } from './proxy/client-view.js';
-import { lastGoodConfig } from './proxy/view.js';
-import { connectToDaemon } from './daemon/connect.js';
+import { lastGoodConfig, type ProxyServices } from './proxy/view.js';
+import { Connector } from './daemon/connector.js';
 import { launchDaemon } from './daemon/launcher.js';
 import { stringEnv } from './daemon/protocol.js';
+import { SessionHost } from './daemon/session-host.js';
 import { MAX_MESSAGE_BYTES } from './utils/line-splitter.js';
 import { loggerOptions } from './utils/logger.js';
 import { flushedWithin } from './utils/settled-within.js';
@@ -29,8 +30,8 @@ import { VERSION } from './version.js';
  * with LLM-based description compression.
  *
  * Runs its backends itself ("local"), or attaches to the shared daemon
- * ("daemon") and relays stdio to the session the daemon runs for it. Either
- * way the session is src/proxy/session.ts.
+ * ("daemon") and relays stdio to the session the daemon runs for it, or to the
+ * one after it. Either way the session is src/proxy/session.ts.
  */
 
 // To stderr (FD 2), keeping stdout clean for MCP JSON-RPC.
@@ -53,60 +54,8 @@ const remainingArgs = applyRuntimeFlags(process.argv.slice(2));
 const runtimePaths = getDaemonRuntimePaths();
 const config = lastGoodConfig(loadJSONServersCached, logger);
 
-/**
- * Attach to the shared daemon, starting it if needed, and relay stdio to the
- * session it runs for this client. Resolves false when that is not possible,
- * with nothing read from stdin, so the local proxy can take over.
- */
-async function runViaDaemon(): Promise<boolean> {
-  const managed = isManagedRouterConfigured(runtimePaths.baseDir);
-  const result = await connectToDaemon({
-    socketPath: runtimePaths.socketPath,
-    version: VERSION,
-    cwd: process.cwd(),
-    env: stringEnv(process.env),
-    input: process.stdin,
-    output: process.stdout,
-    // The managed router owns the socket there; never start a daemon over it.
-    launch: managed
-      ? undefined
-      : () =>
-          launchDaemon({
-            // dist/index.js -> dist/cli/daemon.js
-            daemonScript: fileURLToPath(new URL('./cli/daemon.js', import.meta.url)),
-            socketPath: runtimePaths.socketPath,
-            env: {
-              ...process.env,
-              MCP_DAEMON_IDLE_TIMEOUT:
-                process.env.MCP_DAEMON_IDLE_TIMEOUT ?? DEFAULT_DAEMON_IDLE_SECONDS,
-            },
-          }),
-  });
-
-  if (!result.attached) {
-    logger.warn(
-      { reason: result.reason, code: result.code },
-      'Could not use the shared daemon; running backend servers in this process'
-    );
-    return false;
-  }
-
-  logger.info({ session: result.session }, 'Attached to the shared daemon');
-  void result.closed.then(async () => {
-    logger.info('Daemon connection closed');
-    await flushedWithin(process.stdout, LAST_ANSWERS_MS);
-    process.exit(0);
-  });
-  // Nobody reads the answers any more.
-  process.stdout.on('error', () => process.exit(0));
-  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-    process.on(signal, () => process.exit(0));
-  }
-  return true;
-}
-
-/** Run the backends in this process and serve one session over stdio. */
-async function runLocal(): Promise<void> {
+/** What a session needs to run its backends in this process. */
+async function ownBackends() {
   // One client, so nothing to share and no reason to keep a dropped server up.
   const pool = new BackendPool(logger, { releaseGraceMs: 0 });
   const payloadStore = new PayloadStore({
@@ -120,20 +69,94 @@ async function runLocal(): Promise<void> {
     stateDir: runtimePaths.baseDir,
     logger,
   });
-
-  if (remainingArgs.includes('--clear-cache')) {
-    logger.info('Clearing compression cache...');
-    await compressionCache.clearAll();
-    logger.info('Cache cleared successfully');
-    process.exit(0);
-  }
-
   try {
     await compressionCache.loadFromDisk();
   } catch (error) {
     logger.warn({ error }, 'Failed to load cache, continuing with empty cache');
   }
+  const services: ProxyServices = {
+    logger,
+    payloadStore,
+    compressionCache,
+    models,
+    usageLogFile: join(runtimePaths.baseDir, 'search-usage.jsonl'),
+  };
+  const close = async () => {
+    try {
+      await pool.close();
+    } catch (error) {
+      logger.error({ error }, 'Error while disconnecting backend servers');
+    }
+    payloadStore.destroy();
+    await models.closeAll();
+  };
+  return { pool, models, services, close };
+}
 
+/**
+ * Attach to the shared daemon, starting it if needed, and relay stdio to the
+ * session it runs for this client. Resolves false when that is not possible,
+ * with nothing read from stdin, so the local proxy can take over.
+ */
+async function runViaDaemon(): Promise<boolean> {
+  const launch = (daemonScript?: string) => () =>
+    launchDaemon({
+      daemonScript,
+      socketPath: runtimePaths.socketPath,
+      pidFile: runtimePaths.pidFile,
+      env: {
+        ...process.env,
+        MCP_DAEMON_IDLE_TIMEOUT: process.env.MCP_DAEMON_IDLE_TIMEOUT ?? DEFAULT_DAEMON_IDLE_SECONDS,
+      },
+    });
+  // The managed router owns the socket there; never start a daemon over it.
+  const managed = isManagedRouterConfigured(runtimePaths.baseDir);
+  // dist/index.js -> dist/cli/daemon.js
+  const daemonScript = managed ? undefined : fileURLToPath(new URL('./cli/daemon.js', import.meta.url));
+  const connector = new Connector({
+    socketPath: runtimePaths.socketPath,
+    version: VERSION,
+    cwd: process.cwd(),
+    env: stringEnv(process.env),
+    input: process.stdin,
+    output: process.stdout,
+    logger,
+    launch: managed ? undefined : launch(daemonScript),
+    relaunch: launch(daemonScript),
+    runBackends: async () => {
+      const { pool, models, services, close } = await ownBackends();
+      const host = new SessionHost({ version: VERSION, pool, models, services });
+      return { host, hurry: () => pool.hurry(), close: () => host.closeAll().then(close) };
+    },
+    onEnd: () => process.exit(0),
+  });
+  const result = await connector.start();
+  if (!result.attached) {
+    logger.warn(
+      { reason: result.reason, code: result.code },
+      'Could not use the shared daemon; running backend servers in this process'
+    );
+    return false;
+  }
+
+  // Nobody reads the answers any more.
+  process.stdout.on('error', () => void connector.stop());
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(signal, () => void connector.stop());
+  }
+  return true;
+}
+
+/** Run the backends in this process and serve one session over stdio. */
+async function runLocal(): Promise<void> {
+  if (remainingArgs.includes('--clear-cache')) {
+    logger.info('Clearing compression cache...');
+    await new CompressionCache(logger).clearAll();
+    logger.info('Cache cleared successfully');
+    process.exit(0);
+  }
+
+  const { pool, models, services, close } = await ownBackends();
   const initial = config();
   if (initial) {
     const enabled = initial.servers.filter((server) => server.enabled !== false);
@@ -158,17 +181,10 @@ async function runLocal(): Promise<void> {
   // What is wrong with a configuration has been logged.
   if (instructions && !view.unusableConfig()) logger.warn(instructions);
 
-  const session = new ProxySession(
-    view,
-    {
-      logger,
-      payloadStore,
-      compressionCache,
-      models,
-      usageLogFile: join(runtimePaths.baseDir, 'search-usage.jsonl'),
-    },
-    { toolsPageSize: Number.parseInt(process.env.MCP_TOOLS_PAGE_SIZE ?? '', 10), instructions }
-  );
+  const session = new ProxySession(view, services, {
+    toolsPageSize: Number.parseInt(process.env.MCP_TOOLS_PAGE_SIZE ?? '', 10),
+    instructions,
+  });
   session.warmSearch();
 
   /**
@@ -184,14 +200,8 @@ async function runLocal(): Promise<void> {
     logger.info({ reason }, 'Shutting down');
 
     view.close();
-    try {
-      await pool.close();
-    } catch (error) {
-      logger.error({ error }, 'Error while disconnecting backend servers');
-    }
+    await close();
     await session.close();
-    payloadStore.destroy();
-    await models.closeAll();
     process.exit(0);
   };
 
