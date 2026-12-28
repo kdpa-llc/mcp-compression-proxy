@@ -2,7 +2,8 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'fs';
 import { dirname, join, relative } from 'path';
 import { NO_TIMEOUT, sendRequest, isDaemonRunning } from './ipc-client.js';
 import { existingConfigFiles } from '../config/config-chain.js';
-import { configFiles, loadJSONServers, type ConfigResult } from '../config/loader.js';
+import { configFiles, peekSetting } from '../config/config-files.js';
+import type { ConfigResult } from '../config/loader.js';
 import { didYouMean } from '../search/nearest.js';
 import type { UnavailableServer } from '../mcp/tool-catalog.js';
 import type { ServerStatus, ToolEntry, ToolInfoResult } from '../types/index.js';
@@ -83,12 +84,7 @@ function warnUnavailable(unavailable: UnavailableServer[] | undefined): void {
 
 /** Whether a command may start the daemon, as cli.autoStartDaemon says. */
 export function mayStartDaemon(): boolean {
-  try {
-    return loadJSONServers({ log: () => undefined })?.cli?.autoStartDaemon !== false;
-  } catch {
-    // The daemon starts regardless of a broken config and reports it better.
-    return true;
-  }
+  return peekSetting((config) => config.cli?.autoStartDaemon) !== false;
 }
 
 /** What the parser found, and the usual reason: a shell that took the quotes away. */
@@ -657,6 +653,8 @@ export async function handleDoctor(socketPath: string): Promise<void> {
   // Uncached on purpose: a doctor reports what is on disk right now.
   // A schema error throws, and an unformatted stack trace here would bury the
   // one thing the user came for.
+  // Loaded only here: no other command needs what checks a configuration.
+  const { loadJSONServers } = await import('../config/loader.js');
   let config: ConfigResult;
   const warnings: string[] = [];
   try {

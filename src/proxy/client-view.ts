@@ -1,5 +1,6 @@
 import type { Logger } from 'pino';
-import { configFiles, createConfigLoader, type ConfigResult } from '../config/loader.js';
+import { configFiles } from '../config/config-files.js';
+import { createConfigLoader, type ConfigResult } from '../config/loader.js';
 import type { BackendPool, ClientContext, PooledBackends } from '../mcp/backend-pool.js';
 import { LIST_WAIT_MS, ToolCatalog } from '../mcp/tool-catalog.js';
 import type { ModelRegistry } from '../models/model-registry.js';

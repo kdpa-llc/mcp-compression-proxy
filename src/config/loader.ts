@@ -1,6 +1,6 @@
 import { readFileSync, existsSync, statSync, realpathSync } from 'fs';
-import { join, resolve } from 'path';
-import { configHomeDirectory } from './home-directory.js';
+import { resolve } from 'path';
+import { configFiles, type ConfigContext } from './config-files.js';
 import { describeJsonError } from './json-error.js';
 import { didYouMean } from '../search/nearest.js';
 import type { MCPServerConfig } from '../types/index.js';
@@ -21,13 +21,6 @@ import Ajv, { type ErrorObject } from 'ajv';
 // verbose: errors carry the value they are about; see describeInvalid.
 const ajv = new Ajv({ allErrors: true, verbose: true });
 const validate = ajv.compile(serverConfigSchema);
-
-/**
- * Get home directory (testable)
- */
-function homedir(): string {
-  return configHomeDirectory.get();
-}
 
 /**
  * Expands environment variables in a string.
@@ -291,33 +284,6 @@ function loadJSONConfig(filePath: string, env: NodeJS.ProcessEnv, log: Log): Ser
   }
 }
 
-/**
- * Whose configuration to read. Each field defaults to this process's own;
- * a daemon passes each client's, so a client started in another project, or
- * with other variables exported, gets the configuration it would have read
- * itself. The user-level file is always this user's: a daemon only serves
- * clients of the user it runs as.
- */
-export interface ConfigContext {
-  /** Directory holding the project-level servers.json. */
-  cwd?: string;
-  /** Variables `${VAR}` references expand from. */
-  env?: NodeJS.ProcessEnv;
-  /** Explicit user-level servers.json path (overrides MCP_PROXY_CONFIG and default). */
-  configPath?: string;
-  /** Receives what loading has to report; stderr by default. */
-  log?: (line: string) => void;
-}
-
-function resolveUserConfigPath(context: ConfigContext): string {
-  // A client that names no file means its default one, whatever this process was started with.
-  const explicit = context.configPath?.trim() || (context.env ?? process.env).MCP_PROXY_CONFIG?.trim();
-  if (explicit) {
-    return resolve(context.cwd ?? process.cwd(), explicit);
-  }
-  return join(homedir(), '.mcp-compression-proxy', 'servers.json');
-}
-
 function isSameConfigFile(firstPath: string, secondPath: string): boolean {
   if (resolve(firstPath) === resolve(secondPath)) {
     return true;
@@ -327,18 +293,6 @@ function isSameConfigFile(firstPath: string, secondPath: string): boolean {
   } catch {
     return false;
   }
-}
-
-/**
- * The files a configuration is read from, whether or not they exist.
- * User-level: context.configPath, MCP_PROXY_CONFIG, or ~/.mcp-compression-proxy/servers.json
- * Project-level: ./servers.json
- */
-export function configFiles(context: ConfigContext): { user: string; project: string } {
-  return {
-    user: resolveUserConfigPath(context),
-    project: join(context.cwd ?? process.cwd(), 'servers.json'),
-  };
 }
 
 /**
@@ -714,24 +668,7 @@ export function clearConfigCache(): void {
   ownConfig = createConfigLoader({});
 }
 
-/**
- * Get the path that would be used for config
- * (for migration script purposes)
- */
+/** The user-level file, whether or not it exists. */
 export function getConfigPath(context: ConfigContext = {}): string {
-  return resolveUserConfigPath(context);
-}
-
-/**
- * Get the daemon Unix socket path
- */
-export function getSocketPath(): string {
-  return join(homedir(), '.mcp-compression-proxy', 'daemon.sock');
-}
-
-/**
- * Get the daemon PID file path
- */
-export function getPidFilePath(): string {
-  return join(homedir(), '.mcp-compression-proxy', 'daemon.pid');
+  return configFiles(context).user;
 }

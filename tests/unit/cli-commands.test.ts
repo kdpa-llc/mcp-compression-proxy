@@ -10,8 +10,10 @@ jest.mock('../../src/cli/ipc-client.js', () => ({
   NO_TIMEOUT: 0,
 }));
 
-jest.mock('../../src/config/loader.js', () => ({
-  loadJSONServers: jest.fn(),
+jest.mock('../../src/config/loader.js', () => ({ loadJSONServers: jest.fn() }));
+
+jest.mock('../../src/config/config-files.js', () => ({
+  peekSetting: jest.fn(),
   configFiles: () => ({ user: __filename, project: '/nowhere/servers.json' }),
 }));
 
@@ -44,7 +46,9 @@ import {
   unknownCommand,
   commandHelp,
 } from '../../src/cli/commands.js';
+import { peekSetting } from '../../src/config/config-files.js';
 import { loadJSONServers } from '../../src/config/loader.js';
+import type { ServerConfigJSON } from '../../src/config/schema.js';
 
 const mockSendRequest = sendRequest as jest.MockedFunction<typeof sendRequest>;
 const mockIsDaemonRunning = isDaemonRunning as jest.MockedFunction<typeof isDaemonRunning>;
@@ -1069,27 +1073,15 @@ describe('CLI commands', () => {
   });
 
   describe('mayStartDaemon', () => {
-    const config = { servers: [], excludePatterns: [], noCompressPatterns: [] };
-
     it.each([
-      ['no configuration', null, true],
-      ['no preference', config, true],
-      ['autoStartDaemon: true', { ...config, cli: { autoStartDaemon: true } }, true],
-      ['autoStartDaemon: false', { ...config, cli: { autoStartDaemon: false } }, false],
-    ])('with %s', (_name, loaded, expected) => {
-      mockLoadConfig.mockImplementation((context) => {
-        context?.log?.('kept off the terminal');
-        return loaded;
-      });
+      ['no preference', {}, true],
+      ['autoStartDaemon: true', { cli: { autoStartDaemon: true } }, true],
+      ['autoStartDaemon: false', { cli: { autoStartDaemon: false } }, false],
+    ])('with %s', (_name, config, expected) => {
+      (peekSetting as jest.Mock).mockImplementation((setting) =>
+        (setting as (config: ServerConfigJSON) => unknown)(config as ServerConfigJSON)
+      );
       expect(mayStartDaemon()).toBe(expected);
-      expect(stderrLines).toEqual([]);
-    });
-
-    it('lets the daemon report a configuration it cannot read', () => {
-      mockLoadConfig.mockImplementation(() => {
-        throw new Error('Invalid JSON');
-      });
-      expect(mayStartDaemon()).toBe(true);
     });
   });
 

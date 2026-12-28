@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { existsSync, realpathSync } from 'fs';
-import { configFiles, type ConfigContext } from './loader.js';
+import { configFiles, type ConfigContext } from './config-files.js';
 
 /**
  * Set for every spawned server: which config files the proxies above it read.
