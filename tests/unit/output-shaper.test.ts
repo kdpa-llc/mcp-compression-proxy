@@ -270,6 +270,43 @@ describe('shapeOutput on JSON', () => {
     });
   });
 
+  describe('with items that have a key of the same name as their list', () => {
+    const shaped = async (output: unknown, want: unknown, where: string) =>
+      (await shapeOutput(JSON.stringify(output), { want, where })).data;
+
+    it('filters the list that want names', async () => {
+      const output = { data: [{ id: 1, data: 'login fails' }, { id: 2, data: 'invoice sent' }] };
+      const want = { data: [{ id: 'integer', data: 'string' }] };
+      expect(await shaped(output, want, 'login')).toEqual({ data: [{ id: 1, data: 'login fails' }] });
+      // Here it is another list, and a longer one.
+      const repos = [{ name: 'login', issues: 5 }, { name: 'docs', issues: 0 }, { name: 'auth', issues: 1 }];
+      const two = issues.slice(0, 2);
+      expect(await shaped({ repos, issues: two }, { issues: [{ title: 'string' }] }, 'sso')).toEqual({
+        issues: [{ title: 'Login fails with SSO' }],
+      });
+    });
+
+    it('filters the outer list of nested ones, unless want asks for more that only items have', async () => {
+      const output = {
+        items: [
+          { name: 'auth', items: [{ name: 'login' }] },
+          { name: 'docs', items: [{ name: 'readme' }] },
+        ],
+      };
+      expect(await shaped(output, { items: [{ name: 'string' }] }, 'login')).toEqual({ items: [{ name: 'auth' }] });
+      expect(await shaped(output, { name: 'string', items: [{ name: 'string' }] }, 'login')).toEqual([
+        { name: 'auth', items: [{ name: 'login' }] },
+      ]);
+    });
+
+    it('takes a shape for that of an item when both have all of it', async () => {
+      const output = { title: 'Issues', labels: ['auth', 'docs'], items: issues };
+      expect(await shaped(output, { title: 'string', labels: ['string'] }, 'readme')).toEqual([
+        { title: 'Typo in README', labels: ['docs'] },
+      ]);
+    });
+  });
+
   it('does not filter the lists inside a single record', async () => {
     const result = await shapeOutput(JSON.stringify(issues[0]), { want: { title: 'string' }, where: 'login' });
     expect(result.data).toEqual({ title: 'Login fails with SSO' });

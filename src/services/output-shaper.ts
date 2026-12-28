@@ -489,20 +489,27 @@ interface Reading {
  * An object or a type describes the output, unless there is a filter: then
  * {"title": "string"} may as well describe each item of a list in it, and
  * means whichever has more of those keys. What names a list of the output, as
- * {"issues": [{...}]} does, describes the output, and filters that list.
+ * {"issues": [{...}]} does, describes the output, and filters that list, though
+ * each issue may have a list of "issues" as well.
  */
 function readingOf(value: unknown, want: unknown, where: string | undefined): Reading {
   const itemShape = Array.isArray(want) ? want[0] : want;
   const list = findList(value, itemShape);
+  const named = namedLists(value, want);
+  const more = isRecord(want) ? keysFound(value, want) - keysFound(list?.items[0], want) : -1;
   const whole = where
-    ? isRecord(want) && keysFound(value, want) > keysFound(list?.items[0], want)
+    ? more > 0 || (more === 0 && named.some(({ items }) => items === list?.items))
     : itemShape === want;
-  return { whole, itemShape, lists: whole ? namedLists(value, want) : list ? [list] : [] };
+  return { whole, itemShape, lists: whole ? named : list ? [list] : [] };
 }
 
-/** How many of the keys of a shape something has. */
+/** How many of the keys of a shape something has, not counting a plain value where the shape goes on. */
 function keysFound(value: unknown, shape: Record<string, unknown>): number {
-  return isRecord(value) ? Object.keys(shape).filter((key) => lookup(value, key).found).length : 0;
+  if (!isRecord(value)) return 0;
+  return Object.entries(shape).filter(([key, part]) => {
+    const { found, value: held } = lookup(value, key);
+    return found && (typeof part === 'string' || typeof held === 'object');
+  }).length;
 }
 
 /**
