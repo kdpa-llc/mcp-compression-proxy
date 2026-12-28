@@ -1053,8 +1053,10 @@ export class ProxySession {
         steps,
         // A step's own progress would count from zero again each time, so the
         // client is told how many steps are done instead.
-        (serverName, toolName, stepArgs) =>
-          this.executeText(serverName, toolName, stepArgs, { signal: options.signal }),
+        async (server, tool, stepArgs) => {
+          const place = await this.metaTools.named({ server, tool });
+          return this.executeText(place.server, place.tool, stepArgs, { signal: options.signal });
+        },
         payloadStore,
         threshold,
         (output, spec) =>

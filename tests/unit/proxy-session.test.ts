@@ -927,6 +927,18 @@ describe('ProxySession', () => {
       const invalid = await call(`${P}run_script`, { steps: 'nope' });
       expect(invalid.isError).toBe(true);
     });
+
+    it('runs a script whose steps name a tool the way it is listed', async () => {
+      const { call } = await start({
+        respond: (server, name) => ({ content: [{ type: 'text', text: `${name} of ${server}` }] }),
+      });
+      const steps = [
+        { id: 'a', server: 'web', tool: 'web__fetch' },
+        { id: 'b', server: 'fs', tool: 'read_file' },
+      ];
+      const { steps: done } = JSON.parse(textOf(await call(`${P}run_script`, { steps })));
+      expect(done.map(({ output }: { output: string }) => output)).toEqual(['fetch of web', 'read_file of fs']);
+    });
   });
 
   describe('search warm-up', () => {

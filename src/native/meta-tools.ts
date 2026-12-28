@@ -183,7 +183,7 @@ export class MetaTools {
    * Which tool is meant. A model sees tools listed as `server__tool` as well,
    * and may pass that name as the tool, with the server or without.
    */
-  private async named(args: Record<string, unknown>): Promise<ToolPath> {
+  async named(args: Record<string, unknown>): Promise<ToolPath> {
     const { catalog } = this.deps;
     const server = String(args.server ?? '');
     const tool = String(args.tool ?? '');
