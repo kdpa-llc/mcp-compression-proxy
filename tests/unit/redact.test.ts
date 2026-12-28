@@ -26,6 +26,11 @@ describe('connectionSecrets', () => {
       expect.arrayContaining(['abc=def', 'dXNlcjE6cGFzcw==', 'k%20ey1', 'k ey1', 'p%40ss%zz', 'AbCdEfGhIjKlMnOp'])
     );
     expect(connectionSecrets({ url: 'https://user1:p%40ssword@host.example' })).toContain('p@ssword');
+    expect(connectionSecrets({ url: 'https://key-1@host.example' })).toEqual(['key-1']);
+    // Only the first colon ends the name.
+    expect(connectionSecrets({ url: 'https://user1:ab:c%2F:de@host.example' })).toEqual(
+      expect.arrayContaining(['user1', 'ab:c%2F:de', 'ab:c/:de', 'ab%3Ac%2F%3Ade'])
+    );
     const inHeader = (value: string) => connectionSecrets({ headers: { Authorization: value } });
     expect(inHeader('Bearer user1234;longsecret')).toContain('user1234;longsecret');
     expect(inHeader('Digest username="bob1", response="abcdef1234567"')).toEqual(

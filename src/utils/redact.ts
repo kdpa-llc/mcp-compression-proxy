@@ -28,9 +28,10 @@ export function connectionSecrets({ url, headers }: Pick<MCPServerConfig, 'url' 
     // Quoted by itself, a value may still be encoded.
     secrets.push(...search.slice(1).split('&').map((pair) => pair.slice(pair.indexOf('=') + 1)));
     secrets.push(...pathname.split('/').filter(looksGenerated));
-    // As the config file gives them, before the URL encodes them.
-    const [, userInfo = ''] = /^[^:]+:\/\/([^/?#]*)@/.exec(url) ?? [];
-    secrets.push(...userInfo.split(':'), ...userInfo.split(':').map(decoded));
+    // As the config file gives them, before the URL encodes them. A password
+    // may hold colons of its own.
+    const [, ...userInfo] = /^[^:]+:\/\/([^/?#:]*)(?::([^/?#]*))?@/.exec(url) ?? [];
+    secrets.push(...userInfo.flatMap((given = '') => [given, decoded(given)]));
   } else if (url) {
     secrets.push(url);
   }
