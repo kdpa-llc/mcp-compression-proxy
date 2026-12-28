@@ -286,11 +286,21 @@ function shapeParams(shape: ShapeOptions): Record<string, unknown> {
   return params;
 }
 
+/** What a schema may say without meaning that there are arguments. */
+const SAYS_NO_ARGUMENTS = /^(\$schema|\$id|\$comment|type|title|description)$/;
+
+/** Whether a tool has arguments, in whichever way its schema names them: `properties`, `anyOf`, `$ref`... */
+function takesArguments(schema: object = {}): boolean {
+  return Object.entries(schema).some(
+    ([key, said]) =>
+      !SAYS_NO_ARGUMENTS.test(key) && Boolean(said) && (typeof said !== 'object' || Object.keys(said).length > 0)
+  );
+}
+
 /** Run without its arguments, a tool might do more than it was asked to. */
 async function refuseIfItTakesArguments(socketPath: string, server: string, tool: string): Promise<void> {
   const { error, result } = await sendRequest(socketPath, 'info', { server, tool });
-  const { properties = {} } = (result as { inputSchema?: { properties?: object } } | undefined)?.inputSchema ?? {};
-  if (!error && Object.keys(properties).length === 0) return;
+  if (!error && !takesArguments((result as { inputSchema?: object } | undefined)?.inputSchema)) return;
   console.error(
     error
       ? `Error: ${error.message}`

@@ -751,6 +751,10 @@ describe('CLI commands', () => {
 
     it.each([
       ['takes none', { inputSchema: { type: 'object' } }],
+      [
+        'takes none, in many words',
+        { inputSchema: { $schema: 'x', type: 'object', title: 'List', properties: {}, required: [], additionalProperties: false } },
+      ],
       ['says nothing of them', {}],
     ])('calls without the arguments that may still be on their way when the tool %s', async (_label, result) => {
       mockSendRequest.mockResolvedValueOnce({ id: '1', result });
@@ -760,7 +764,16 @@ describe('CLI commands', () => {
     });
 
     it.each([
-      [{ result: { inputSchema: { properties: { path: {} } } } }, /fs\/list takes arguments, .*not called.*Pass - /],
+      ...[
+        { properties: { path: {} } },
+        { anyOf: [{ properties: { path: {} } }, { properties: { id: {} } }] },
+        { $ref: '#/$defs/Arguments' },
+        { type: 'object', additionalProperties: { type: 'string' } },
+        { type: 'object', additionalProperties: true },
+      ].map((inputSchema): [object, RegExp] => [
+        { result: { inputSchema } },
+        /fs\/list takes arguments, .*not called.*Pass - /,
+      ]),
       [{ error: { code: -1, message: "Tool 'list' not found" } }, /Tool 'list' not found/],
     ])('does not call without them otherwise', async (answer, message) => {
       mockSendRequest.mockResolvedValueOnce({ id: '1', ...answer });
