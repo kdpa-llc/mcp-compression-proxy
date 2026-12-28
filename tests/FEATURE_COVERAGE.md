@@ -279,5 +279,4 @@ tools - are all covered by `user-journey.test.ts`.
 ## Recommendations
 
 1. **Low Priority:** Consider performance benchmarks for compression ratios
-2. **Maintenance:** Keep this document in step with new features; the counts
-   in `tests/README.md` are the source of truth for suite and test totals
+2. **Maintenance:** Keep this document in step with new features
