@@ -5,12 +5,17 @@ import type { Logger } from 'pino';
 import { NeedleBridge } from '../../src/models/needle-bridge.js';
 
 /** Only the process boundary is fake; readline and the bridge run unchanged. */
-function fakeChild(stdout = true) {
+function fakeChild(stdout = true, stubborn = false) {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(),
     stdout: stdout ? new PassThrough() : undefined,
     stderr: new PassThrough(),
-    kill: jest.fn(), ref: jest.fn(), unref: jest.fn(),
+    exitCode: null as number | null,
+    signalCode: null as string | null,
+    kill: jest.fn((signal?: string) => {
+      if (!stubborn) void Promise.resolve().then(() => leave(child, null, signal ?? 'SIGTERM'));
+    }),
+    ref: jest.fn(), unref: jest.fn(),
     written: [] as Array<{ id: number; method: string }>,
   });
   child.stdin.on('data', (chunk: Buffer) => {
@@ -19,6 +24,13 @@ function fakeChild(stdout = true) {
   return child;
 }
 type FakeChild = ReturnType<typeof fakeChild>;
+/** End as a process does: once, saying so when it is gone and when all it wrote was read. */
+function leave(child: FakeChild, code: number | null, signal: string | null): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  Object.assign(child, { exitCode: code, signalCode: signal });
+  child.emit('exit', code, signal);
+  child.emit('close', code, signal);
+}
 const say = (child: FakeChild, value: unknown) => child.stdout?.write(`${JSON.stringify(value)}\n`);
 const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
 function watch<T>(promise: Promise<T>) {
@@ -34,7 +46,11 @@ describe('NeedleBridge startup lifecycle', () => {
   const models: NeedleBridge[] = [];
   const children: FakeChild[] = [];
   const logger = { debug: jest.fn(), info: jest.fn(), warn: jest.fn() } as unknown as Logger;
-  const child = (stdout = true) => { const value = fakeChild(stdout); children.push(value); return value; };
+  const child = (stdout = true, stubborn = false) => {
+    const value = fakeChild(stdout, stubborn);
+    children.push(value);
+    return value;
+  };
   function bridge(spawn: () => FakeChild, idleTimeout = 0) {
     const spawnFn = jest.fn(spawn);
     const model = new NeedleBridge(
@@ -56,24 +72,27 @@ describe('NeedleBridge startup lifecycle', () => {
   });
 
   it('cancels startup once, rejects every waiter, and ignores late readiness and data', async () => {
-    const process = child();
+    const process = child(true, true);
     const { model, spawnFn } = bridge(() => process);
     const waits = [watch(model.embed(['a'])), watch(model.selectTool('b', [])),
       watch(model.extract('c', { name: 'item', description: '', parameters: {} }))];
     expect(spawnFn).toHaveBeenCalledTimes(1);
-    await model.close();
+    const closed = watch(model.close());
     await flush();
     expect(waits.map((wait) => wait.status)).toEqual(['rejected', 'rejected', 'rejected']);
     expect(waits.map((wait) => wait.error?.message)).toEqual(Array(3).fill('Model bridge is closed'));
     expect(process.kill).toHaveBeenCalledTimes(1);
     expect(process.stdin.writableEnded).toBe(true);
-    expect(jest.getTimerCount()).toBe(0);
     expect(process.stdout?.listenerCount('data')).toBe(0);
     say(process, { ready: true });
     say(process, { id: 1, result: { vectors: [] } });
     process.emit('error', new Error('late child error'));
     process.stdin.emit('error', new Error('late EPIPE'));
-    process.emit('exit', null, 'SIGTERM');
+    expect(closed.status).toBe('pending');
+    leave(process, null, 'SIGTERM');
+    await flush();
+    expect(closed.status).toBe('fulfilled');
+    expect(jest.getTimerCount()).toBe(0);
     await model.close();
     await flush();
     expect(process.written).toEqual([]);
@@ -125,7 +144,7 @@ describe('NeedleBridge startup lifecycle', () => {
     const { model } = bridge(() => process);
     const waiting = watch(model.embed(['a']));
     say(process, { ready: true });
-    process.emit('exit', 3, null);
+    leave(process, 3, null);
     await flush();
     expect(waiting.status).toBe('rejected');
     expect(waiting.error?.message).toContain('Local model bridge exited');
@@ -192,7 +211,7 @@ describe('NeedleBridge startup lifecycle', () => {
       const first = watch(model.embed(['a']));
       const second = watch(model.embed(['b']));
       if (failure === 'error') process.emit('error', new Error('synthetic start error'));
-      if (failure === 'exit') process.emit('exit', 2, null);
+      if (failure === 'exit') leave(process, 2, null);
       if (failure === 'fatal') say(process, { fatal: 'synthetic fatal' });
       if (failure === 'timeout') await jest.advanceTimersByTimeAsync(120_000);
       await flush();
@@ -207,7 +226,6 @@ describe('NeedleBridge startup lifecycle', () => {
       expect(spawnFn).toHaveBeenCalledTimes(1);
       say(process, { ready: true });
       process.emit('error', new Error('late error'));
-      process.emit('exit', 2, null);
       await model.close();
       expect(process.kill).toHaveBeenCalledTimes(1);
       expect(process.written).toEqual([]);
@@ -224,7 +242,7 @@ describe('NeedleBridge startup lifecycle', () => {
   });
 
   it('ignores late responses from a failed startup after a later child becomes ready', async () => {
-    const old = child();
+    const old = child(true, true);
     const current = child();
     let count = 0;
     const { model } = bridge(() => count++ === 0 ? old : current);
@@ -239,7 +257,7 @@ describe('NeedleBridge startup lifecycle', () => {
     const id = current.written[0].id;
     say(old, { ready: true });
     say(old, { id, error: { message: 'stale child response' } });
-    old.emit('exit', 1, null);
+    leave(old, 1, null);
     await flush();
     expect(waiting.status).toBe('pending');
     say(current, { id, result: { vectors: [] } });
@@ -248,7 +266,7 @@ describe('NeedleBridge startup lifecycle', () => {
   });
 
   it('ignores late responses from an idle-stopped child after a new start', async () => {
-    const old = child();
+    const old = child(true, true);
     const current = child();
     let count = 0;
     const { model } = bridge(() => count++ === 0 ? old : current, 1);
@@ -265,7 +283,7 @@ describe('NeedleBridge startup lifecycle', () => {
     await flush();
     const id = current.written[0].id;
     say(old, { id, error: { message: 'stale idle response' } });
-    old.emit('exit', 0, null);
+    leave(old, 0, null);
     await flush();
     expect(waiting.status).toBe('pending');
     say(current, { id, result: { vectors: [] } });
@@ -274,5 +292,126 @@ describe('NeedleBridge startup lifecycle', () => {
     await model.close();
     expect(current.kill).toHaveBeenCalledTimes(1);
     expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('replaces a process that has stopped answering', async () => {
+    const hung = child();
+    const next = child();
+    let count = 0;
+    const { model, spawnFn } = bridge(() => count++ === 0 ? hung : next);
+    const first = watch(model.embed(['a']));
+    say(hung, { ready: true });
+    await flush();
+    await jest.advanceTimersByTimeAsync(2_000);
+    const second = watch(model.embed(['b']));
+    await jest.advanceTimersByTimeAsync(3_000);
+
+    expect(first.error?.message).toBe('Local model request timed out after 5s');
+    // It would only have waited behind the request that never ends.
+    expect(second.error?.message).toBe('Local model bridge stopped answering');
+    expect(hung.kill).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+
+    const third = watch(model.embed(['c']));
+    say(next, { ready: true });
+    await flush();
+    say(next, { id: next.written[0].id, result: { vectors: [] } });
+    await flush();
+    expect(third).toMatchObject({ status: 'fulfilled', value: [] });
+    expect(spawnFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a process that is only slow', async () => {
+    const process = child();
+    const { model, spawnFn } = bridge(() => process);
+    const first = watch(model.embed(['a']));
+    const second = watch(model.embed(['b']));
+    say(process, { ready: true });
+    await flush();
+    await jest.advanceTimersByTimeAsync(4_000);
+    say(process, { id: process.written[0].id, result: { vectors: [] } });
+    await jest.advanceTimersByTimeAsync(1_000);
+    expect(first.status).toBe('fulfilled');
+    expect(second.error?.message).toBe('Local model request timed out after 5s');
+    expect(process.unref).toHaveBeenCalled();
+
+    // An answer that comes too late shows as well that the process works.
+    const third = watch(model.embed(['c']));
+    await flush();
+    say(process, { id: process.written[1].id, result: { vectors: [] } });
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(third.error?.message).toBe('Local model request timed out after 5s');
+    expect(process.kill).not.toHaveBeenCalled();
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('says why a process that ends at once could not start', async () => {
+    const process = child();
+    const { model } = bridge(() => process);
+    const waiting = watch(model.embed(['a']));
+    // The end of a process can be noticed before its last line is read.
+    process.exitCode = 1;
+    process.emit('exit', 1, null);
+    say(process, { fatal: 'cannot import needle' });
+    process.emit('close', 1, null);
+    await flush();
+    expect(waiting.error?.message).toBe('Local model unavailable: cannot import needle');
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('ends a process that does not stop when asked, and waits for that', async () => {
+    const process = child(true, true);
+    const { model } = bridge(() => process);
+    void watch(model.embed(['a']));
+    say(process, { ready: true });
+    await flush();
+
+    const closed = watch(model.close());
+    await jest.advanceTimersByTimeAsync(999);
+    expect(process.kill.mock.calls).toEqual([[]]);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(process.kill.mock.calls).toEqual([[], ['SIGKILL']]);
+    expect(closed.status).toBe('pending');
+    leave(process, null, 'SIGKILL');
+    await flush();
+    expect(closed.status).toBe('fulfilled');
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('does not wait forever for a process that nothing ends', async () => {
+    const process = child(true, true);
+    const { model } = bridge(() => process);
+    void watch(model.embed(['a']));
+    say(process, { ready: true });
+    await flush();
+
+    const closed = watch(model.close());
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(closed.status).toBe('fulfilled');
+    expect(jest.getTimerCount()).toBe(0);
+    leave(process, null, 'SIGKILL');
+  });
+
+  it('leaves no process behind that ignores the signal', async () => {
+    jest.useRealTimers();
+    const model = new NeedleBridge(
+      {
+        provider: 'needle', timeout: 5, command: process.execPath,
+        args: ['-e', `
+          process.on('SIGTERM', () => {});
+          setInterval(() => {}, 1000);
+          process.stdin.resume();
+          console.log(JSON.stringify({ ready: true }));
+          process.stdin.once('data', () =>
+            console.log(JSON.stringify({ id: 1, result: { vectors: [], pid: process.pid } })));
+        `],
+      },
+      '', logger
+    );
+    await model.embed(['a']);
+    const { pid } = (model as unknown as { child: { pid: number } }).child;
+    expect(() => process.kill(pid, 0)).not.toThrow();
+    await model.close();
+    expect(() => process.kill(pid, 0)).toThrow('ESRCH');
   });
 });

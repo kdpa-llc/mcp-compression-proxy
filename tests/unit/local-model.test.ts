@@ -497,7 +497,7 @@ describe('NeedleBridge process edges', () => {
 
     // Without a listener this emit throws, which in production is an uncaught exception.
     expect(() => child.stdin.emit('error', new Error('write EPIPE'))).not.toThrow();
-    child.emit('exit', null, 'SIGKILL');
+    child.emit('close', null, 'SIGKILL');
     await expect(pending).rejects.toThrow('Local model bridge exited (SIGKILL)');
     await model.close();
   });
