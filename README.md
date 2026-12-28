@@ -245,13 +245,21 @@ Pass `--no-auto-start` when a command should fail instead of starting the daemon
 
 ### Large outputs
 
-Tool results longer than 10,000 characters are stored under `~/.mcp-compression-proxy/payloads/` by default. The CLI returns a payload ID instead of flooding the agent's context:
+Tool results longer than 10,000 characters are stored under `~/.mcp-compression-proxy/payloads/` by default. In place of one the agent gets its beginning (a fifth of the limit: enough to see what it is), its full size and the exact call that returns the rest:
+
+```text
+# Release runbook
+...
+[Output saved to ~/.mcp-compression-proxy/payloads/mcp_output_4289....txt (31204 chars); 2000 shown. Next 10000: mcp-cli output read 4289... 2000. mcp-cli output find and mcp-cli output shape take the same id]
+```
 
 ```bash
 mcp-cli output find <payload-id> "needle"
-mcp-cli output read <payload-id> 0 10000
-mcp-cli output read <payload-id> 10000 all
+mcp-cli output read <payload-id> 2000        # the next 10,000 characters
+mcp-cli output read <payload-id> 2000 all    # everything after the beginning
 ```
+
+A native client is told the same in terms of its own tools, and in both `content` and `structuredContent`, because a client shows its model only one of them: `structuredContent.payload` holds `id`, `chars`, `shown`, `start` and `next`, the call to make as `{ tool, arguments }`. `read_output` returns the text as it is, followed by where the page lies and the call for the next one.
 
 Files a server embeds in its answer count as text here: `mcp-cli` prints them, and large ones are stored. Images, audio and other binary parts cannot be printed, so `mcp-cli` saves them in the same directory and prints the path. Native clients receive them unchanged.
 
@@ -271,7 +279,7 @@ mcp-cli call github/list_issues '{"owner":"o","repo":"r"}' \
 - Leaf types are `string`, `number`, `integer`, `boolean`, `object`, `array` or `any`; `open|closed` means one of those values; a trailing `?` makes a field optional.
 - JSON output is projected with no model: nothing is invented, missing fields come back as `null` and are listed in `meta.missing`.
 - `--where` ranks items by shared words, blended with meaning when the local model is configured, and keeps up to `--limit` (default 20). It can return nothing.
-- When a tool answers with a sentence and puts the data in `structuredContent`, the data is what gets shaped; the sentence comes along as `text`, or as `textPayload` when it is long. Where text and structured data name things differently, fields can be asked for by either.
+- When a tool answers with a sentence and puts the data in `structuredContent`, the data is what gets shaped; the sentence comes along as `text`, or when it is long as `textPayload`: its beginning and the call for the rest. Where text and structured data name things differently, fields can be asked for by either.
 - Text output needs the local model to extract fields; those answers are labelled `model-extraction` with the model's confidence.
 - The full output is always saved: `source.id` works with `output read`, `output find` and `output shape`.
 

@@ -77,7 +77,7 @@ describe('CliRequests', () => {
     expect((await ask('info', { server: 'mok', tool: 'tool_001' })).error?.message).toContain("Did you mean 'mock'?");
     const wrong = (await ask('call', { server: 'mock', tool: 'tool001' })).result as { output: string; isError: boolean };
     expect(wrong.isError).toBe(true);
-    expect((await ask('payload-read', { id: /ID: (\w+)/.exec(wrong.output)?.[1], all: true })).result).toMatchObject({
+    expect((await ask('payload-read', { id: /output read (\w+)/.exec(wrong.output)?.[1], all: true })).result).toMatchObject({
       content: expect.stringMatching(/\nDid you mean 'tool_001'/),
     });
 

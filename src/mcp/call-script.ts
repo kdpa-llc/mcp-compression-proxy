@@ -1,5 +1,6 @@
 import {
   DEFAULT_PAYLOAD_THRESHOLD,
+  type OutputReader,
   type PayloadReference,
   type PayloadStore,
 } from '../cli/payload-interceptor.js';
@@ -59,6 +60,8 @@ export interface CallScriptOptions {
   signal?: AbortSignal;
   /** Called between steps with how many are done and the last of them. */
   onStep?: (done: number, step: CallScriptStep) => void;
+  /** Who reads the result, and so how it is told to read on in a stored output. */
+  reader?: OutputReader;
 }
 
 /** What a finished step offers to references from later ones. */
@@ -264,8 +267,12 @@ export async function runCallScript(
       });
       const spec = shapes.get(step.id);
       if (spec && shape && !callResult.isError) {
-        const shaped = await shapeCallResult(callResult, spec, payloadStore, (source) =>
-          shape(source, spec)
+        const shaped = await shapeCallResult(
+          callResult,
+          spec,
+          payloadStore,
+          (source) => shape(source, spec),
+          options.reader
         );
         results.push({
           id: step.id,
@@ -276,7 +283,7 @@ export async function runCallScript(
           shaped,
         });
       } else {
-        const captured = captureCallResult(callResult, payloadStore, payloadThreshold);
+        const captured = captureCallResult(callResult, payloadStore, payloadThreshold, options.reader);
         results.push({
           id: step.id,
           server: step.server,

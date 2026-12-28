@@ -1,5 +1,5 @@
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js';
-import type { PayloadStore } from '../cli/payload-interceptor.js';
+import type { OutputReader, PayloadStore } from '../cli/payload-interceptor.js';
 import type { CallOptions } from '../mcp/tool-call-executor.js';
 import type { ToolCatalog, UnavailableServer } from '../mcp/tool-catalog.js';
 import type { ModelBackend } from '../models/types.js';
@@ -7,7 +7,8 @@ import type { ToolSearch } from '../search/tool-search.js';
 import type { UsageLog } from '../search/usage-log.js';
 import { CallSuggester } from '../services/call-suggester.js';
 import { auditCompression, requeueConfusable } from '../services/compression-audit.js';
-import { readShapeSpec, shapeAndStore, shapeCallResult } from '../services/shaped-call.js';
+import type { ShapeSpec } from '../services/output-shaper.js';
+import { readShapeSpec, shapeAndStore, shapeCallResult, type ShapedOutput } from '../services/shaped-call.js';
 import type { TextResult } from '../services/result-content.js';
 import { toolArguments } from '../utils/tool-arguments.js';
 
@@ -145,6 +146,8 @@ export interface MetaToolDeps {
   };
   payloadStore: PayloadStore;
   threshold(): number;
+  /** How the client reads on in a stored output; as mcp-cli does, unless told. */
+  reader?(): OutputReader;
   model(): ModelBackend | undefined;
   /** Embeddings for the audit, cached when the model has an index; defaults to model(). */
   embedder?(): Pick<ModelBackend, 'embed'> | undefined;
@@ -273,10 +276,19 @@ export class MetaTools {
     const executed = await this.deps.executeText(server, tool, toolArgs, options);
     if (executed.isError) return errorText(executed.output);
     return json(
-      await shapeCallResult(executed, spec, this.deps.payloadStore, (source) =>
-        shapeAndStore(source, spec, this.deps.payloadStore, this.deps.threshold(), this.deps.model())
+      await shapeCallResult(
+        executed,
+        spec,
+        this.deps.payloadStore,
+        (source) => this.shape(source, spec),
+        this.deps.reader?.()
       )
     );
+  }
+
+  private shape(source: string, spec: ShapeSpec): Promise<ShapedOutput> {
+    const { payloadStore, threshold, model, reader } = this.deps;
+    return shapeAndStore(source, spec, payloadStore, threshold(), model(), reader?.());
   }
 
   private async suggestTool(
@@ -304,6 +316,8 @@ export class MetaTools {
         { type: 'text', text: JSON.stringify({ suggestion }) },
         ...ran.content,
       ],
+      // A client that shows only this must still learn what was run.
+      ...(ran.structuredContent ? { structuredContent: { suggestion, ...ran.structuredContent } } : {}),
     };
   }
 
@@ -311,9 +325,7 @@ export class MetaTools {
     const spec = readShapeSpec(args);
     if (!spec) return errorText('Error: pass want and/or where');
     const content = this.deps.payloadStore.read(String(args.id ?? ''), { all: true }).content;
-    return json(
-      await shapeAndStore(content, spec, this.deps.payloadStore, this.deps.threshold(), this.deps.model())
-    );
+    return json(await this.shape(content, spec));
   }
 
   private async audit(args: Record<string, unknown>): Promise<CallToolResult> {

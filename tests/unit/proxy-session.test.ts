@@ -407,16 +407,34 @@ describe('ProxySession', () => {
       expect(backends.calls).toHaveLength(1);
     });
 
-    it('replaces a large result with a payload reference', async () => {
-      const big = 'x'.repeat(200);
+    it('gives the beginning of a large result, its size and the call for the rest, in both forms', async () => {
+      const big = Array.from({ length: 40 }, (_, line) => `line ${line}`).join('\n');
       const { call, payloads } = await start({
         config: { cli: { payloadThreshold: 50 } },
         respond: () => ({ content: [{ type: 'text', text: big }] }),
       });
       const result = await call('web__fetch', {});
-      const payload = (result.structuredContent as { payload: { id: string } }).payload;
-      expect(textOf(result)).toContain('Payload ID');
-      expect(payloads.read(payload.id, { all: true }).content).toBe(big);
+      const { payload } = result.structuredContent as {
+        payload: { id: string; next: { tool: string; arguments: Record<string, unknown> } };
+      };
+      const { id, next } = payload;
+
+      // A client shows its model one of the two, so neither is a bare pointer.
+      expect(payload).toEqual({
+        id,
+        chars: big.length,
+        shown: 10,
+        start: big.slice(0, 10),
+        next: { tool: `${P}read_output`, arguments: { id, offset: 10 } },
+      });
+      expect(textOf(result)).toBe(
+        `${big.slice(0, 10)}\n[10 of ${big.length} chars shown. Rest: ${P}read_output {"id":"${id}","offset":10}]`
+      );
+      expect(payloads.read(id, { all: true }).content).toBe(big);
+
+      // The call it names returns the rest as it is, and says that this is the end.
+      const rest = textOf(await call(next.tool, next.arguments));
+      expect(rest).toBe(`${big.slice(10)}\n[10-${big.length} of ${big.length} chars]`);
     });
 
     it('reports failures, excluded tools and malformed names as tool errors', async () => {
@@ -614,10 +632,13 @@ describe('ProxySession', () => {
       const { call, payloads } = await start();
       const saved = payloads.capture('alpha beta gamma'.repeat(10), 10).reference as { id: string };
 
-      const read = JSON.parse(textOf(await call(`${P}read_output`, { id: saved.id, length: 5 })));
-      expect(read.content).toBe('alpha');
-      const found = JSON.parse(textOf(await call(`${P}find_output`, { id: saved.id, query: 'gamma' })));
-      expect(found.matches.length).toBeGreaterThan(0);
+      const read = textOf(await call(`${P}read_output`, { id: saved.id, length: 5 }));
+      expect(read).toBe(`alpha\n[0-5 of 160 chars. Rest: ${P}read_output {"id":"${saved.id}","offset":5}]`);
+      const found = textOf(await call(`${P}find_output`, { id: saved.id, query: 'gamma' }));
+      expect(JSON.parse(found).matches.length).toBeGreaterThan(0);
+      // Answers a model reads are not indented.
+      expect(found).not.toContain('\n');
+      expect(textOf(await call(`${P}stats`, {}))).not.toContain('\n');
 
       expect((await call(`${P}read_output`, { id: 'missing' })).isError).toBe(true);
       expect((await call(`${P}find_output`, { id: 'missing', query: 'x' })).isError).toBe(true);
@@ -784,8 +805,14 @@ describe('ProxySession', () => {
       const large = await call('web__fetch');
       expect(large.content[0]).toEqual({ type: 'text', text: 'Found rows' });
       expect(large.content).toHaveLength(2);
-      const { payload } = large.structuredContent as { payload: { id: string } };
-      expect(JSON.parse(payloads.read(payload.id, { all: true }).content).rows).toHaveLength(50);
+      const { payload } = large.structuredContent as { payload: { id: string; start: string } };
+      const stored = payloads.read(payload.id, { all: true }).content;
+      expect(JSON.parse(stored).rows).toHaveLength(50);
+      // Whichever of the two a client shows, it has the beginning and the next call.
+      expect(payload).toMatchObject({ chars: stored.length, shown: 20, start: stored.slice(0, 20) });
+      expect(textOf({ content: [large.content[1]] })).toBe(
+        `${payload.start}\n[20 of ${stored.length} chars shown. Rest: ${P}read_output {"id":"${payload.id}","offset":20}]`
+      );
     });
 
     it.each([

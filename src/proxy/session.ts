@@ -13,7 +13,12 @@ import {
 import { readFileSync, writeFileSync } from 'fs';
 import { resolve } from 'path';
 import { matchesIgnorePattern } from '../config/loader.js';
-import { DEFAULT_PAYLOAD_THRESHOLD } from '../cli/payload-interceptor.js';
+import {
+  DEFAULT_PAYLOAD_THRESHOLD,
+  excerptChars,
+  pagePosition,
+  type OutputReader,
+} from '../cli/payload-interceptor.js';
 import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
 import { CallCancelledError } from '../mcp/client-manager.js';
 import type { CatalogTool } from '../mcp/tool-catalog.js';
@@ -48,6 +53,15 @@ export const DEFAULT_TOOLS_PAGE_SIZE = 100;
 const PREFIX = 'mcp-compression-proxy__';
 
 type ToolArgs = Record<string, unknown>;
+
+/** A client of this proxy reads a stored output with the proxy's own tools. */
+const READER: OutputReader = {
+  read: (id, offset, all) => ({
+    tool: `${PREFIX}read_output`,
+    arguments: { id, offset, ...(all ? { all: true } : {}) },
+  }),
+  others: 'find_output searches it and shape_output picks fields from it, by the same id',
+};
 
 function text(message: string, isError = false): CallToolResult {
   return { content: [{ type: 'text', text: message }], ...(isError ? { isError: true } : {}) };
@@ -183,6 +197,7 @@ export class ProxySession {
       },
       payloadStore,
       threshold: () => this.payloadThreshold(),
+      reader: () => this.reader(),
       model: () => this.model()?.backend,
       embedder: () => this.model()?.embeddings,
       callBackend: (server, tool, args, call) => this.callAggregated(server, tool, args, call),
@@ -264,6 +279,11 @@ export class ProxySession {
     return this.view.config()?.cli?.payloadThreshold ?? DEFAULT_PAYLOAD_THRESHOLD;
   }
 
+  /** How this client is told to read on in a stored output. */
+  private reader(): OutputReader {
+    return READER;
+  }
+
   private displayPolicy(): DisplayPolicy {
     const config = this.view.config();
     return {
@@ -297,22 +317,25 @@ export class ProxySession {
   }
 
   /**
-   * A result with its large parts replaced by payload references. Text and
-   * embedded files count together, since both end up in the client's context;
-   * images and links pass through beside the reference.
+   * A result with its large parts stored, and in their place their beginning,
+   * their size and the call that returns the rest. A client shows its model
+   * either the content or the structured content, so both say all of that.
+   * Text and embedded files count together, since both end up in the client's
+   * context; images and links pass through beside them.
    */
   private withinThreshold(result: CallToolResult): CallToolResult {
     const { payloadStore } = this.services;
     const threshold = this.payloadThreshold();
+    const excerpt = { shown: excerptChars(threshold), reader: this.reader() };
     const inline = inlineText(result);
     if (inline.length > threshold) {
       const data = structuredData(result);
       // The same data, but as JSON that can be shaped; an embedded file is not in it.
       const asJson = data?.relation === 'same' && !result.content.some((item) => item.type !== 'text' && isInlineText(item));
-      const text = payloadStore.capture(asJson ? JSON.stringify(data.value) : inline, 0);
+      const text = payloadStore.capture(asJson ? JSON.stringify(data.value) : inline, 0, excerpt);
       const kept =
         data?.relation === 'new'
-          ? payloadStore.capture(JSON.stringify(data.value), threshold)
+          ? payloadStore.capture(JSON.stringify(data.value), threshold, excerpt)
           : undefined;
       return {
         content: [
@@ -322,18 +345,18 @@ export class ProxySession {
         ],
         isError: result.isError,
         structuredContent: {
-          payload: text.reference,
-          ...(kept ? { structured: kept.reference ? { payload: kept.reference } : data?.value } : {}),
+          payload: text.stored,
+          ...(kept ? { structured: kept.stored ? { payload: kept.stored } : data?.value } : {}),
         },
       };
     }
     if (result.structuredContent === undefined) return result;
-    const structured = payloadStore.capture(JSON.stringify(result.structuredContent), threshold);
-    if (!structured.reference) return result;
+    const structured = payloadStore.capture(JSON.stringify(result.structuredContent), threshold, excerpt);
+    if (!structured.stored) return result;
     return {
       ...result,
       content: [...result.content, { type: 'text', text: structured.output }],
-      structuredContent: { payload: structured.reference },
+      structuredContent: { payload: structured.stored },
     };
   }
 
@@ -899,7 +922,7 @@ export class ProxySession {
     };
     try {
       const stats = await this.stats.getStats({ serverName, detailLevel });
-      return text(JSON.stringify(stats, null, 2));
+      return text(JSON.stringify(stats));
     } catch (error) {
       this.services.logger.error({ error, serverName }, 'Failed to compute stats');
       return text(`Error generating stats: ${errorMessage(error)}`, true);
@@ -914,7 +937,9 @@ export class ProxySession {
       all?: boolean;
     };
     try {
-      return text(JSON.stringify(this.services.payloadStore.read(id, { offset, length, all }), null, 2));
+      const page = this.services.payloadStore.read(id, { offset, length, all });
+      // As it is: quoted as JSON, a page of JSON comes out a fifth longer.
+      return text(`${page.content}\n${pagePosition(page, this.reader())}`);
     } catch (error) {
       return thrown(error);
     }
@@ -934,7 +959,7 @@ export class ProxySession {
         maxMatches,
         contextChars,
       });
-      return text(JSON.stringify(result, null, 2));
+      return text(JSON.stringify(result));
     } catch (error) {
       return thrown(error);
     }
@@ -953,14 +978,16 @@ export class ProxySession {
           this.executeText(serverName, toolName, stepArgs, { signal: options.signal }),
         payloadStore,
         threshold,
-        (output, spec) => shapeAndStore(output, spec, payloadStore, threshold, this.model()?.backend),
+        (output, spec) =>
+          shapeAndStore(output, spec, payloadStore, threshold, this.model()?.backend, this.reader()),
         {
           signal: options.signal,
           onStep: (done, step) =>
             options.onProgress?.({ progress: done, total: steps.length, message: `Finished step ${step.id}` }),
+          reader: this.reader(),
         }
       );
-      return text(JSON.stringify(result, null, 2));
+      return text(JSON.stringify(result));
     } catch (error) {
       return thrown(error);
     }

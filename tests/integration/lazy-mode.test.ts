@@ -130,10 +130,8 @@ describe('native proxy in lazy exposure', () => {
     expect(shaped.data).toEqual({ items: [{ id: 1, title: 'Login fails with SSO' }] });
     expect(shaped.meta.items).toMatchObject({ total: 2, kept: 1 });
 
-    const source = JSON.parse(
-      textOf(await call('mcp-compression-proxy__read_output', { id: shaped.source.id, all: true }))
-    );
-    expect(source.content).toBe(output);
+    const source = textOf(await call('mcp-compression-proxy__read_output', { id: shaped.source.id, all: true }));
+    expect(source).toBe(`${output}\n[0-${output.length} of ${output.length} chars]`);
   });
 
   it('suggests a call, and runs it only for a confident read-only proposal', async () => {

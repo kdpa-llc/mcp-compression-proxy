@@ -46,8 +46,27 @@ describe('shaped calls', () => {
     const shaped = await shapeAndStore(big, { want: [{ name: 'string' }] }, payloads, 100);
 
     expect(shaped.data).toBeUndefined();
-    expect(shaped.shapedPayload?.id).toBeDefined();
-    expect(shaped.meta.notes.join(' ')).toContain('stored as a payload');
+    // Not a bare id: where the answer begins, and the command for the rest of it.
+    const { id, chars } = shaped.shapedPayload!;
+    const answer = payloads.read(id, { all: true }).content;
+    expect(JSON.parse(answer)).toHaveLength(50);
+    expect(shaped.shapedPayload).toEqual({
+      id,
+      chars,
+      shown: 20,
+      start: answer.slice(0, 20),
+      next: `mcp-cli output read ${id} 20`,
+    });
+    expect(shaped.meta.notes.join(' ')).toContain('shapedPayload has its beginning and the call for the rest');
+  });
+
+  it('says how to read on in the terms of whoever asked', async () => {
+    const payloads = store();
+    const reader = { read: (id: string, offset: number) => ({ tool: 'read', arguments: { id, offset } }), others: '' };
+    const big = JSON.stringify(Array.from({ length: 50 }, (_unused, id) => ({ id })));
+    const shaped = await shapeAndStore(big, { want: [{ id: 'integer' }] }, payloads, 100, undefined, reader);
+    const { id } = shaped.shapedPayload!;
+    expect(shaped.shapedPayload?.next).toEqual({ tool: 'read', arguments: { id, offset: 20 } });
   });
 });
 
@@ -151,7 +170,15 @@ describe('a finished call whose output is not all data', () => {
     const long = 'note '.repeat(200);
     const shaped = await shape(resultOf(rows(1), long));
     expect(shaped).not.toHaveProperty('text');
-    expect(read(shaped.textPayload?.id)).toBe(long);
+    const { id } = shaped.textPayload!;
+    expect(read(id)).toBe(long);
+    expect(shaped.textPayload).toEqual({
+      id,
+      chars: 1000,
+      shown: 500,
+      start: long.slice(0, 500),
+      next: `mcp-cli output read ${id} 500`,
+    });
 
     const { capture } = payloads;
     jest.spyOn(payloads, 'capture').mockImplementation((output, threshold) => {
@@ -166,8 +193,14 @@ describe('a finished call whose output is not all data', () => {
     expect(captureCallResult(small, payloads, 1000)).toEqual({ output: small.output });
 
     const large = captureCallResult(resultOf(rows(50), 'Found 50'), payloads, 1000);
-    expect(large.output).toMatch(/^Found 50\n/);
-    expect(JSON.parse(read(large.reference?.id))).toEqual(rows(50));
+    const id = large.reference?.id;
+    // What the tool said, the beginning of its data, and the command for the rest.
+    expect(large.output.split('\n')).toEqual([
+      'Found 50',
+      JSON.stringify(rows(50)).slice(0, 200),
+      expect.stringMatching(new RegExp(`^\\[Output saved to .*; 200 shown\\. Rest: mcp-cli output read ${id} 200\\]$`)),
+    ]);
+    expect(JSON.parse(read(id))).toEqual(rows(50));
     expect(captureCallResult(resultOf(rows(50), ''), payloads, 1000).output).not.toMatch(/^\n/);
 
     const wordy = captureCallResult(resultOf(rows(1), 'word '.repeat(300)), payloads, 1000);
@@ -177,6 +210,7 @@ describe('a finished call whose output is not all data', () => {
     // Each part would fit, but not both.
     const both = captureCallResult(resultOf({ copy: 'x'.repeat(900) }, 'x'.repeat(900)), payloads, 1000);
     expect(both.output.length).toBeLessThan(1500);
+    expect(both.output).toContain('; 100 shown.');
     expect(JSON.parse(read(both.reference?.id))).toEqual({ copy: 'x'.repeat(900) });
 
     const plain = captureCallResult({ output: 'x'.repeat(2000) }, payloads, 1000);

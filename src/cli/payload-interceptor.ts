@@ -19,16 +19,69 @@ import { tmpdir } from 'os';
 export const DEFAULT_PAYLOAD_THRESHOLD = 10_000;
 export const DEFAULT_PAYLOAD_READ_LENGTH = 10_000;
 
+/**
+ * What is left of a stored output comes in one call while it is no more than
+ * this. Whoever asks for "the rest" of half a megabyte did not mean it, and is
+ * given a page and the tools that search instead.
+ */
+const REST_AT_ONCE = 2 * DEFAULT_PAYLOAD_READ_LENGTH;
+
+/**
+ * The share of the limit that is given of an answer over it. A fifth, 2,000
+ * characters by default, shows the outline of a document or the fields of the
+ * first items of a list, which is what it takes to decide between reading on,
+ * searching and shaping. Reading on starts where it ends, so those characters
+ * are never read twice, and are only spent in vain on an answer nobody wants.
+ */
+const EXCERPT_SHARE = 0.2;
+
+/** How much of an answer over `threshold` is given at once. */
+export function excerptChars(threshold: number): number {
+  return Math.floor(Math.max(0, threshold) * EXCERPT_SHARE);
+}
+
+/** A stored output as its reader is told of it: what reading, finding and shaping take. */
 export interface PayloadReference {
   id: string;
-  path: string;
   chars: number;
-  createdAt: number;
+}
+
+/** A call a reader can make next. */
+export interface NextCall {
+  tool: string;
+  arguments: Record<string, unknown>;
+}
+
+/**
+ * How a reader gets at stored outputs. mcp-cli runs commands and can open
+ * files; an MCP client calls the proxy's tools, by whatever names it lists.
+ */
+export interface OutputReader {
+  /** The call that reads one on from `offset`: a page, or with `all` everything after it. */
+  read(id: string, offset: number, all: boolean): NextCall | string;
+  /** The other ways to get at it, said when there is too much left to read on. */
+  others: string;
+  /** Where the file is, for a reader that can open it. */
+  path?(id: string): string;
+}
+
+/** What is given of a stored output in place of it. */
+export interface StoredOutput extends PayloadReference {
+  /** The characters of it that `start` holds. */
+  shown: number;
+  start: string;
+  /** The call that returns what follows. */
+  next: NextCall | string;
+  /** Other ways to get at it, when what follows is a lot. */
+  hint?: string;
 }
 
 export interface CapturedPayload {
+  /** The output, or its beginning with its size and the call for the rest. */
   output: string;
   reference?: PayloadReference;
+  /** The same as `output`, for a reader of structured content. */
+  stored?: StoredOutput;
 }
 
 export interface PayloadReadResult {
@@ -73,7 +126,57 @@ const MEDIA_EXTENSIONS: Record<string, string> = {
 };
 
 interface PayloadEntry extends PayloadReference {
-  hash: string;
+  path: string;
+  /** When it was last handed out: the oldest goes first. */
+  createdAt: number;
+}
+
+function callText(call: NextCall | string): string {
+  return typeof call === 'string' ? call : `${call.tool} ${JSON.stringify(call.arguments)}`;
+}
+
+/** The call that reads a stored output on from `offset`, and what it will return. */
+function readOn(reference: PayloadReference, offset: number, reader: OutputReader) {
+  const left = reference.chars - offset;
+  const atOnce = left <= REST_AT_ONCE;
+  return {
+    next: reader.read(reference.id, offset, atOnce && left > DEFAULT_PAYLOAD_READ_LENGTH),
+    returns: atOnce ? 'Rest' : `Next ${DEFAULT_PAYLOAD_READ_LENGTH}`,
+    hint: atOnce ? undefined : reader.others,
+  };
+}
+
+/**
+ * What a reader is given in place of an output that was stored: its
+ * beginning, its size and the exact call for the rest. Text and structured
+ * content say the same, since a client shows its model only one of them.
+ */
+export function storedOutput(
+  output: string,
+  reference: PayloadReference,
+  shown: number,
+  reader: OutputReader
+): { text: string; stored: StoredOutput } {
+  // Not through the middle of a character that takes two code units.
+  const cut = Math.min(Math.max(0, shown), output.length);
+  const start = output.slice(0, /[\uD800-\uDBFF]/.test(output.charAt(cut - 1)) ? cut - 1 : cut);
+  const { next, returns, hint } = readOn(reference, start.length, reader);
+  const path = reader.path?.(reference.id);
+  const size = path
+    ? `Output saved to ${path} (${reference.chars} chars); ${start.length} shown`
+    : `${start.length} of ${reference.chars} chars shown`;
+  return {
+    text: `${start}${start && '\n'}[${size}. ${returns}: ${callText(next)}${hint ? `. ${hint}` : ''}]`,
+    stored: { ...reference, shown: start.length, start, next, ...(hint ? { hint } : {}) },
+  };
+}
+
+/** Where a page of a stored output lies in it, and the call for the next one. */
+export function pagePosition(page: PayloadReadResult, reader: OutputReader): string {
+  const position = `${page.offset}-${page.nextOffset} of ${page.totalChars} chars`;
+  if (page.eof) return `[${position}]`;
+  const { next, returns } = readOn({ id: page.id, chars: page.totalChars }, page.nextOffset, reader);
+  return `[${position}. ${returns}: ${callText(next)}]`;
 }
 
 export interface PayloadStoreOptions {
@@ -95,6 +198,12 @@ export class PayloadStore {
   private readonly removeDirectoryOnDestroy: boolean;
   private readonly entries = new Map<string, PayloadEntry>();
   private payloadDir: string | undefined;
+  /** mcp-cli as a reader: it is told the file, and the commands that read it. */
+  readonly cli: OutputReader = {
+    read: (id, offset, all) => `mcp-cli output read ${id} ${offset}${all ? ' all' : ''}`,
+    others: 'mcp-cli output find and mcp-cli output shape take the same id',
+    path: (id) => this.pathOf(id),
+  };
 
   constructor(options: PayloadStoreOptions = {}) {
     this.maxEntries = Math.max(1, options.maxEntries ?? 100);
@@ -124,6 +233,11 @@ export class PayloadStore {
     return this.payloadDir;
   }
 
+  /** The file a stored output is, or would be, kept in. */
+  pathOf(id: string): string {
+    return join(this.getPayloadDir(), `mcp_output_${id}.txt`);
+  }
+
   private getEntry(id: string): PayloadEntry {
     if (!/^[a-f0-9]{16,64}$/.test(id)) {
       throw new Error(`Payload '${id}' not found or expired`);
@@ -131,16 +245,13 @@ export class PayloadStore {
 
     let entry = this.entries.get(id);
     if (!entry) {
-      const path = join(this.getPayloadDir(), `mcp_output_${id}.txt`);
+      const path = this.pathOf(id);
       if (existsSync(path)) {
-        const content = readFileSync(path, 'utf-8');
-        const stat = statSync(path);
         entry = {
           id,
           path,
-          chars: content.length,
-          createdAt: stat.mtimeMs,
-          hash: createHash('sha256').update(content).digest('hex'),
+          chars: readFileSync(path, 'utf-8').length,
+          createdAt: statSync(path).mtimeMs,
         };
         this.entries.set(id, entry);
       }
@@ -172,7 +283,6 @@ export class PayloadStore {
           path,
           chars: stat.size,
           createdAt: stat.mtimeMs,
-          hash: match[1],
         });
       } catch {
         /* another process removed it */
@@ -194,26 +304,42 @@ export class PayloadStore {
     }
   }
 
+  /**
+   * Store an output that is over the threshold. What is returned in its place
+   * is written for `excerpt.reader`, mcp-cli unless told otherwise, and begins
+   * with `excerpt.shown` characters of it.
+   */
   capture(
     output: string,
-    threshold = DEFAULT_PAYLOAD_THRESHOLD
+    threshold = DEFAULT_PAYLOAD_THRESHOLD,
+    excerpt: { shown?: number; reader?: OutputReader } = {}
   ): CapturedPayload {
     if (output.length <= threshold) {
       return { output };
     }
 
-    const hash = createHash('sha256').update(output).digest('hex');
-    const id = hash;
+    const reference = this.keep(output);
+    const { text, stored } = storedOutput(
+      output,
+      reference,
+      excerpt.shown ?? excerptChars(threshold),
+      excerpt.reader ?? this.cli
+    );
+    return { output: text, reference, stored };
+  }
+
+  /** Write an output to its file, or hand out again the one that holds it already. */
+  private keep(output: string): PayloadReference {
+    // The content names the file, so the same output is stored once.
+    const id = createHash('sha256').update(output).digest('hex');
+    const reference = { id, chars: output.length };
     const existing = this.entries.get(id);
-    if (existing && existing.hash === hash && existsSync(existing.path)) {
+    if (existing && existsSync(existing.path)) {
       // Handed out again, so not the next to go.
       const now = new Date();
       utimesSync(existing.path, now, now);
       existing.createdAt = now.getTime();
-      return {
-        output: this.referenceMessage(existing),
-        reference: existing,
-      };
+      return reference;
     }
     if (existing) {
       this.entries.delete(id);
@@ -224,8 +350,7 @@ export class PayloadStore {
       this.evictOldest();
     }
 
-    const filename = `mcp_output_${id}.txt`;
-    const path = join(this.getPayloadDir(), filename);
+    const path = this.pathOf(id);
     try {
       writeFileSync(path, output, {
         encoding: 'utf-8',
@@ -241,27 +366,8 @@ export class PayloadStore {
       utimesSync(path, now, now);
     }
 
-    const entry: PayloadEntry = {
-      id,
-      path,
-      chars: output.length,
-      createdAt: Date.now(),
-      hash,
-    };
-    this.entries.set(id, entry);
-
-    return {
-      output: this.referenceMessage(entry),
-      reference: entry,
-    };
-  }
-
-  private referenceMessage(reference: PayloadReference): string {
-    return (
-      `Output saved to ${reference.path} (${reference.chars} chars). ` +
-      `Payload ID: ${reference.id}. Use find_output or read_output to inspect it ` +
-      '(with mcp-cli: output find, output read).'
-    );
+    this.entries.set(id, { ...reference, path, createdAt: Date.now() });
+    return reference;
   }
 
   /**

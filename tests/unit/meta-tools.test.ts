@@ -193,6 +193,15 @@ describe('MetaTools', () => {
     const ran = await meta.call(META_TOOLS.suggestTool, { request: 'list issues in a/b', run: true });
     expect(callBackend).toHaveBeenCalledWith('gh', 'list_issues', { repo: 'a/b' }, undefined);
     expect(text(ran)).toContain('ran list_issues');
+    expect(ran).not.toHaveProperty('structuredContent');
+
+    // A client that shows only structured content must learn what was run too.
+    callBackend.mockResolvedValueOnce({ content: [{ type: 'text', text: 'ran' }], structuredContent: { rows: 2 } });
+    const structured = await meta.call(META_TOOLS.suggestTool, { request: 'list issues in a/b', run: true });
+    expect(structured.structuredContent).toEqual({
+      suggestion: expect.objectContaining({ proposal: expect.objectContaining({ tool: 'list_issues' }) }),
+      rows: 2,
+    });
 
     expect((await meta.call(META_TOOLS.suggestTool, {})).isError).toBe(true);
   });
