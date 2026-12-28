@@ -1,4 +1,5 @@
 import type { CompressorConfig } from '../config/schema.js';
+import { withReason } from '../utils/connection-error.js';
 import { connectionSecrets, redactError } from '../utils/redact.js';
 import { LONGEST_TIMEOUT_MS } from '../utils/settled-within.js';
 import type { SamplingHost, SamplingResult } from './compression-sampler.js';
@@ -61,6 +62,8 @@ export function openAiSamplingHost(config: CompressorConfig, fetchFn: FetchFn = 
             max_tokens: params.maxTokens,
             temperature: 0,
           }),
+        }).catch((error) => {
+          throw withReason(error);
         });
 
         const body = await response.text();

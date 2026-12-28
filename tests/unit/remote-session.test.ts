@@ -92,7 +92,7 @@ describe('a remote server that no longer knows the session', () => {
     closers.push(() => manager.disconnectAll());
     await manager.initializeServers([{ name: 'remote', url }]);
     const call = (name: string) => manager.withClient('remote', ({ client }) => client.callTool({ name }));
-    return { manager, call };
+    return { url, manager, call };
   }
 
   const text = (value: string) => ({ content: [{ type: 'text', text: value }] });
@@ -163,5 +163,32 @@ describe('a remote server that no longer knows the session', () => {
     remote.forget();
     await expect(call('a')).rejects.toThrow(refusal.message);
     expect(remote.opened).toBe(1);
+  });
+
+  it('passes on why a call failed, and says so when no reason was given', async () => {
+    const { manager } = await connected(new Remote());
+    const failing = async (error: Error) => {
+      await expect(manager.withClient('remote', () => Promise.reject(error))).rejects.toBe(error);
+      return manager.getServerStatuses()[0].lastError;
+    };
+    const failed = new TypeError('fetch failed', { cause: new Error('certificate has expired') });
+    expect(await failing(failed)).toBe('fetch failed: certificate has expired');
+    expect(failed.message).toBe('fetch failed: certificate has expired');
+    expect(await failing(new Error(''))).toBe('Unknown error');
+  });
+
+  it('says why it cannot be reached, for a call and for a first connection', async () => {
+    const remote = new Remote();
+    const { url, manager, call } = await connected(remote);
+    await remote.close();
+
+    const reason = `fetch failed: connect ECONNREFUSED ${new URL(url).host}`;
+    await expect(call('a')).rejects.toThrow(reason);
+    expect(manager.getServerStatuses()[0].lastError).toBe(reason);
+
+    const later = new MCPClientManager(makeLogger());
+    await later.initializeServers([{ name: 'remote', url }]);
+    expect(later.getServerStatuses()[0]).toMatchObject({ connected: false, lastError: reason });
+    await later.disconnectAll();
   });
 });

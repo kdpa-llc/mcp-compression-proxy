@@ -117,6 +117,14 @@ describe('openAiSamplingHost', () => {
     });
   });
 
+  it('says why the endpoint cannot be reached', async () => {
+    const cause = new Error('connect ECONNREFUSED 127.0.0.1:11434');
+    const host = openAiSamplingHost({ url: 'http://localhost:11434/v1', model: 'llama3.2' }, () =>
+      Promise.reject(new TypeError('fetch failed', { cause }))
+    );
+    await expect(host.createMessage(params)).rejects.toThrow('fetch failed: connect ECONNREFUSED 127.0.0.1:11434');
+  });
+
   it('times out a request that never answers', async () => {
     const fetchFn: FetchFn = (_url, init) =>
       new Promise((_resolve, reject) => {

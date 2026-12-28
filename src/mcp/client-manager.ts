@@ -10,7 +10,7 @@ import type {
 } from '../types/index.js';
 import type { Logger } from 'pino';
 import { matchesIgnorePattern, type ConfigResult } from '../config/loader.js';
-import { connectionSecrets, redactError } from '../utils/redact.js';
+import { connectionError } from '../utils/connection-error.js';
 import { MAX_MESSAGE_BYTES } from '../utils/line-splitter.js';
 import { LONGEST_TIMEOUT_MS } from '../utils/settled-within.js';
 import { SERVER_NAME, VERSION } from '../version.js';
@@ -160,12 +160,8 @@ function configFingerprint(config: MCPServerConfig): string {
  * what went wrong.
  */
 function describeError(error: unknown): string {
-  if (error instanceof Error) return error.message;
-
-  const message = (error as { message?: unknown } | null | undefined)?.message;
-  if (typeof message === 'string' && message !== '') return message;
-
-  return 'Unknown error';
+  const message = typeof error === 'string' ? error : (error as { message?: unknown } | null | undefined)?.message;
+  return typeof message === 'string' && message !== '' ? message : 'Unknown error';
 }
 
 function signalProcess(pid: number, signal: NodeJS.Signals): void {
@@ -489,7 +485,7 @@ export class MCPClientManager {
       // reaches past the class's own API.
       client.onclose = () => this.handleDrop(slot, connection);
       client.onerror = (thrown) => {
-        const error = redactError(thrown, connectionSecrets(config));
+        const error = connectionError(thrown, config);
         // Recorded, not acted on: transports report recoverable errors here
         // too. The close that follows a fatal one is what drives the retry,
         // and this leaves a cause behind for getServerStatuses().
@@ -508,7 +504,7 @@ export class MCPClientManager {
       );
       return connection;
     } catch (thrown) {
-      const error = redactError(thrown, connectionSecrets(config));
+      const error = connectionError(thrown, config);
       const errorMessage = describeError(error);
 
       // A timed-out connect leaves the spawned process running. Tear the
@@ -1088,7 +1084,7 @@ export class MCPClientManager {
   }
 
   private recordFailure(slot: ServerSlot, error: unknown): void {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = describeError(error);
     slot.lastError = message;
     slot.consecutiveFailures += 1;
 
@@ -1153,7 +1149,7 @@ export class MCPClientManager {
         // Refused for its session, before anything ran: any call may be repeated.
         if (mayRepeat) return this.lease(serverName, operation, false);
       }
-      const error = redactError(thrown, connectionSecrets(connection.config));
+      const error = connectionError(thrown, connection.config);
       if (!(error instanceof CallCancelledError)) this.recordFailure(slot, error);
       throw error;
     } finally {

@@ -207,8 +207,11 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   not list stays within reach through `call_tool`, as a tool of the server
   `mcp-compression-proxy` (`OwnTools`).
 - **An error from a connection or a config file may quote a credential.**
-  `redactError` (`src/utils/redact.ts`) and `describeJsonError` clean those at
-  the source; do not log or attach the original as `cause`.
+  `connectionError` (`src/utils/connection-error.ts`) and `describeJsonError`
+  clean those at the source; do not log or attach the original as `cause`. The
+  former also adds the reason that `fetch` keeps below its "fetch failed".
+- **Write files that proxies share with `replacePrivateFile`.** Another process
+  may be reading, and a full disk leaves a file written in place cut short.
 - **Log a thrown value as `error`.** `loggerOptions` (`src/utils/logger.ts`)
   serializes that key; a bare pino logger prints an `Error` there as `{}`.
 - **Pass `CallOptions` down every call path.** It carries the caller's
