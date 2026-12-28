@@ -430,8 +430,11 @@ describe('the PID file', () => {
       return claimPidFile(pidFile, 1);
     };
     expect(await claim()).toEqual({ claimed: false });
-    proc.cmdline = 'vim\0notes\0';
-    expect(await claim()).toEqual({ claimed: true, died: 778 });
+    // The second is what a part of the kernel shows.
+    for (const cmdline of ['vim\0notes\0', '']) {
+      proc.cmdline = cmdline;
+      expect(await claim()).toEqual({ claimed: true, died: 778 });
+    }
     Object.assign(proc, { stat: '778 (node (x)) Z 1 778 778 0', cmdline: '' });
     expect(await claim()).toEqual({ claimed: true, died: 778 });
     expect(ps).not.toHaveBeenCalled();

@@ -22,7 +22,10 @@ export function isAlive(pid: number): boolean {
   }
 }
 
-/** What a running process was started with; undefined where the system does not say. */
+/**
+ * What a running process was started with: nothing for a part of the Linux
+ * kernel, and undefined where the system does not say.
+ */
 function commandOf(pid: number): string | undefined {
   try {
     return readFileSync(`/proc/${pid}/cmdline`, 'utf-8');
@@ -49,7 +52,7 @@ function commandOf(pid: number): string | undefined {
  */
 function runsDaemon(pid: number): boolean {
   const command = commandOf(pid);
-  return !command || /daemon\.[jt]s\b/.test(command);
+  return command === undefined || /daemon\.[jt]s\b/.test(command);
 }
 
 /** Whether a PID is that of a daemon which is still there. */

@@ -208,7 +208,7 @@ describe('mcp-cli daemon lifecycle', () => {
 
   it('stops a daemon that was started this moment and does not answer yet', async () => {
     const dir = join(testHome, '.mcp-compression-proxy');
-    const script = join(testHome, 'slow-daemon.cjs');
+    const script = join(testHome, 'daemon.js');
     writeFileSync(
       script,
       `require('fs').writeFileSync(${JSON.stringify(join(dir, 'daemon.pid'))}, String(process.pid));
