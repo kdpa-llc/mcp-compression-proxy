@@ -34,12 +34,14 @@ describe('readStdinPayload', () => {
 
   it('waits for the rest of a payload that arrives in slow parts', async () => {
     const pipe = new PassThrough();
+    const listening = pipe.eventNames();
     pipe.write('{"text":"');
     const read = readStdinPayload(pipe, { quietMs });
     await pause(quietMs * 3);
     pipe.write('é"}');
     // Complete, so a writer that keeps the pipe open is not waited for.
     await expect(read).resolves.toBe('{"text":"é"}');
+    expect(pipe.eventNames()).toEqual(listening);
   });
 
   it('says that it waits, once, and does not wait for what can never be JSON', async () => {
@@ -96,6 +98,21 @@ describe('readStdinPayload', () => {
     await expect(read).rejects.toThrow('EIO');
     expect(before).toBe(1);
     expect(pipe.listenerCount('data')).toBe(0);
+  });
+
+  it('is done when the pipe is closed without an end, also before it listens', async () => {
+    const pipe = new PassThrough();
+    const read = readStdinPayload(pipe, { quietMs, wait: true });
+    pipe.write('{"a":1}');
+    await pause(1);
+    pipe.destroy();
+    await expect(read).resolves.toBe('{"a":1}');
+    expect(pipe.listenerCount('data')).toBe(0);
+
+    await expect(readStdinPayload(pipe, { quietMs, wait: true })).resolves.toBeUndefined();
+    const broken = new PassThrough().on('error', () => undefined);
+    broken.destroy(new Error('EIO'));
+    await expect(readStdinPayload(broken, { quietMs, wait: true })).rejects.toThrow('EIO');
   });
 
   it('gives a quiet pipe a second by default', async () => {

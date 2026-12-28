@@ -1,4 +1,4 @@
-import type { Readable, Writable } from 'stream';
+import { finished, type Readable, type Writable } from 'stream';
 import {
   CONFIG_CHAIN_ENV,
   endlessStart,
@@ -21,10 +21,9 @@ function firstLine(input: Readable): Promise<string | undefined> {
     const chunks: Buffer[] = [];
     const settle = (line: string | undefined) => {
       input.off('readable', take);
-      input.off('end', ended);
+      stopWatching();
       resolve(line);
     };
-    const ended = () => settle(undefined);
     const take = () => {
       // To the end each time, or there is no further event for the rest.
       for (let chunk: Buffer | null; (chunk = input.read()) !== null; ) {
@@ -37,7 +36,8 @@ function firstLine(input: Readable): Promise<string | undefined> {
       }
     };
     input.on('readable', take);
-    input.on('end', ended);
+    // However it is over: it may also break, or be closed without an end.
+    const stopWatching = finished(input, { writable: false }, () => settle(undefined));
   });
 }
 

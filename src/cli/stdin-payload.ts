@@ -1,4 +1,4 @@
-import type { Readable } from 'stream';
+import { finished, type Readable } from 'stream';
 
 /** How long a pipe may say nothing before we take it that nobody will write to it. */
 const QUIET_MS = 1000;
@@ -41,12 +41,12 @@ export function readStdinPayload(
 
     const settle = (finish: () => void): void => {
       clearTimeout(timer);
-      input.off('data', onData).off('end', onEnd).off('error', onError);
+      input.off('data', onData);
+      stopWatching();
       input.pause();
       finish();
     };
     const onEnd = (): void => settle(() => resolve(text.trim() || undefined));
-    const onError = (error: Error): void => settle(() => reject(error));
     let told = false;
     const whenQuiet = (): void => {
       const arrived = text.trim();
@@ -69,7 +69,12 @@ export function readStdinPayload(
     };
 
     input.setEncoding('utf-8');
-    input.on('data', onData).on('end', onEnd).on('error', onError);
+    input.on('data', onData);
+    // A pipe may also be closed, now or earlier, without a word of its end.
+    const stopWatching = finished(input, { writable: false }, (error) => {
+      if (error && error.code !== 'ERR_STREAM_PREMATURE_CLOSE') settle(() => reject(error));
+      else onEnd();
+    });
     restart();
   });
 }
