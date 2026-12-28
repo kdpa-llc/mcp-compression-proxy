@@ -1,6 +1,6 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type {
   ConnectionLifecycleDefaults,
@@ -231,6 +231,18 @@ export function resolveServerConfig(
     authErrorPatterns: [...(server.authErrorPatterns ?? defaults.authErrorPatterns ?? [])],
     authRetryTools: [...(server.authRetryTools ?? defaults.authRetryTools ?? [])],
   };
+}
+
+/**
+ * Whether a remote server refused a message because it no longer knows the
+ * session: it was restarted, or let the session expire. The transport stays
+ * open and goes on using that session, so every later message fails as well.
+ * 404 is what the protocol asks for; many servers follow the SDK's example,
+ * which answers 400.
+ */
+function isSessionUnknown(error: unknown, sessionId: string | undefined): boolean {
+  if (!(error instanceof StreamableHTTPError) || sessionId === undefined) return false;
+  return error.code === 404 || (error.code === 400 && /no valid session id/i.test(error.message));
 }
 
 /**
@@ -1085,9 +1097,17 @@ export class MCPClientManager {
    * Execute work under a lease. Invalidating the context drains this exact
    * generation, so concurrent recovery cannot accidentally close a newer one.
    */
-  async withClient<T>(
+  withClient<T>(
     serverName: string,
     operation: (context: ManagedClientContext) => Promise<T>
+  ): Promise<T> {
+    return this.lease(serverName, operation, true);
+  }
+
+  private async lease<T>(
+    serverName: string,
+    operation: (context: ManagedClientContext) => Promise<T>,
+    mayRepeat: boolean
   ): Promise<T> {
     const { slot, connection } = await this.acquireConnection(serverName);
     slot.lastAttemptAt = Date.now();
@@ -1113,6 +1133,11 @@ export class MCPClientManager {
       }
       return result;
     } catch (thrown) {
+      if (isSessionUnknown(thrown, connection.transport?.sessionId)) {
+        this.beginDrain(slot, connection, 'session-expired');
+        // Refused for its session, before anything ran: any call may be repeated.
+        if (mayRepeat) return this.lease(serverName, operation, false);
+      }
       const error = redactError(thrown, connectionSecrets(connection.config));
       if (!(error instanceof CallCancelledError)) this.recordFailure(slot, error);
       throw error;

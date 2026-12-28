@@ -1,0 +1,128 @@
+import { afterEach, describe, expect, it } from '@jest/globals';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
+import type { AddressInfo } from 'net';
+import { MCPClientManager } from '../../src/mcp/client-manager.js';
+import { makeLogger } from '../helpers/daemon-fixture.js';
+
+interface Refusal {
+  status: number;
+  message: string;
+}
+
+/** A remote server that keeps sessions, and can forget them. */
+class Remote {
+  /** How often a session was opened, and what ran in one. */
+  opened = 0;
+  readonly ran: string[] = [];
+  /** How it answers a session it does not know. */
+  refusal: Refusal = { status: 404, message: 'Session not found' };
+  stateless = false;
+  /** Forgets every session as soon as it is opened. */
+  forgetful = false;
+  private current: string | undefined;
+  private readonly server: Server = createServer((request, response) => void this.serve(request, response));
+
+  async listen(): Promise<string> {
+    await new Promise<void>((resolve) => this.server.listen(0, '127.0.0.1', resolve));
+    return `http://127.0.0.1:${(this.server.address() as AddressInfo).port}/mcp`;
+  }
+
+  /** What a restart amounts to. */
+  forget(): void {
+    this.current = undefined;
+  }
+
+  close(): Promise<unknown> {
+    return new Promise((resolve) => this.server.close(resolve));
+  }
+
+  private async serve(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (request.method !== 'POST') {
+      response.writeHead(405).end();
+      return;
+    }
+    let body = '';
+    for await (const chunk of request) body += String(chunk);
+    const { id, method, params } = JSON.parse(body);
+    const answer = (status: number, message: object, headers = {}) =>
+      response
+        .writeHead(status, { 'content-type': 'application/json', ...headers })
+        .end(JSON.stringify({ jsonrpc: '2.0', id: id ?? null, ...message }));
+
+    if (method === 'initialize') {
+      this.opened += 1;
+      this.current = `session-${this.opened}`;
+      const serverInfo = { name: 'remote', version: '1.0.0' };
+      const result = { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo };
+      answer(200, { result }, this.stateless ? {} : { 'mcp-session-id': this.current });
+      if (this.forgetful) this.forget();
+    } else if (this.stateless ? this.current === undefined : request.headers['mcp-session-id'] !== this.current) {
+      answer(this.refusal.status, { error: { code: -32000, message: this.refusal.message } });
+    } else if (id === undefined) {
+      response.writeHead(202).end();
+    } else {
+      this.ran.push(params.name);
+      answer(200, { result: { content: [{ type: 'text', text: `${params.name} in ${this.current}` }] } });
+    }
+  }
+}
+
+describe('a remote server that no longer knows the session', () => {
+  const closers: Array<() => Promise<unknown>> = [];
+  afterEach(async () => {
+    for (const close of closers.splice(0).reverse()) await close();
+  });
+
+  async function connected(remote: Remote) {
+    const url = await remote.listen();
+    closers.push(() => remote.close());
+    const manager = new MCPClientManager(makeLogger());
+    closers.push(() => manager.disconnectAll());
+    await manager.initializeServers([{ name: 'remote', url }]);
+    const call = (name: string) => manager.withClient('remote', ({ client }) => client.callTool({ name }));
+    return { manager, call };
+  }
+
+  const text = (value: string) => ({ content: [{ type: 'text', text: value }] });
+
+  it.each([
+    ['404, as the protocol asks', { status: 404, message: 'Session not found' }],
+    ["400, as the SDK's example does", { status: 400, message: 'Bad Request: No valid session ID provided' }],
+  ])('gets a new session for the calls it refused with %s, once for all of them', async (_name, refusal) => {
+    const remote = new Remote();
+    remote.refusal = refusal;
+    const { manager, call } = await connected(remote);
+    await expect(call('first')).resolves.toEqual(text('first in session-1'));
+
+    remote.forget();
+    await expect(Promise.all([call('a'), call('b'), call('c')])).resolves.toEqual(
+      ['a', 'b', 'c'].map((name) => text(`${name} in session-2`))
+    );
+    expect(remote.opened).toBe(2);
+    expect(remote.ran.sort()).toEqual(['a', 'b', 'c', 'first']);
+    expect(manager.getServerStatuses()).toEqual([expect.objectContaining({ connected: true, consecutiveFailures: 0 })]);
+  });
+
+  it('gives up on a server that refuses the new session too', async () => {
+    const remote = new Remote();
+    const { call } = await connected(remote);
+    remote.forget();
+    remote.forgetful = true;
+    await expect(call('a')).rejects.toThrow('Session not found');
+    expect(remote.opened).toBe(2);
+    expect(remote.ran).toEqual([]);
+  });
+
+  it.each([
+    ['a server without sessions is not found', true, { status: 404, message: 'No such page' }],
+    ['the request itself is wrong', false, { status: 400, message: 'Unknown argument' }],
+  ])('does not repeat a call when %s', async (_name, stateless, refusal) => {
+    const remote = new Remote();
+    remote.stateless = stateless;
+    remote.refusal = refusal;
+    const { call } = await connected(remote);
+    remote.forget();
+    await expect(call('a')).rejects.toThrow(refusal.message);
+    expect(remote.opened).toBe(1);
+  });
+});
