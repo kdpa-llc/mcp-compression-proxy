@@ -1,11 +1,24 @@
+export interface ToolPath {
+  server: string;
+  tool: string;
+}
+
 /**
- * Split `<server>/<tool>`. Some clients' files name servers with a slash,
- * like `github.com/owner/name`, so a server that exists decides where.
+ * Every way to read `<server>/<tool>`, or `<server>__<tool>`. Some clients'
+ * files name servers with a slash, like `github.com/owner/name`, so the
+ * servers that exist decide where to split; the longest name comes first.
  */
-export function splitToolPath(path: string, servers: string[]): { server: string; tool: string } {
-  const [known] = servers
-    .filter((name) => path.startsWith(`${name}/`))
+export function toolPaths(path: string, servers: string[], separator = '/'): ToolPath[] {
+  const known = servers
+    .filter((name) => path.startsWith(`${name}${separator}`))
     .sort((left, right) => right.length - left.length);
-  const server = known ?? path.split('/', 1)[0];
-  return { server, tool: path.slice(server.length + 1) };
+  return (known.length > 0 ? known : [path.split(separator, 1)[0]]).map((server) => ({
+    server,
+    tool: path.slice(server.length + separator.length),
+  }));
+}
+
+/** The likeliest of them, for callers that cannot look which tool exists. */
+export function splitToolPath(path: string, servers: string[]): ToolPath {
+  return toolPaths(path, servers)[0];
 }

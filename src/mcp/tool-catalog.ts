@@ -4,6 +4,7 @@ import type { Logger } from 'pino';
 import { didYouMean, unknownServer } from '../search/nearest.js';
 import { settledWithin } from '../utils/settled-within.js';
 import type { BackendAccess } from './backend-access.js';
+import { toolPaths, type ToolPath } from './tool-path.js';
 
 /**
  * Upper bound on `tools/list` pages read from one backend. A server that
@@ -87,7 +88,7 @@ interface CatalogBackends extends BackendAccess {
 export const LIST_WAIT_MS = 10_000;
 /** The same for a backend that last failed: a quick recovery is worth waiting for. */
 const RETRY_WAIT_MS = 2_000;
-/** The same when a failed call only wants to say which name may have been meant. */
+/** The same for a server that is only asked to rule something out or to find a similar name. */
 const HINT_WAIT_MS = 1_000;
 /** Between a sign of change and looking: backends rarely change alone. */
 const CHECK_DELAY_MS = 250;
@@ -124,8 +125,8 @@ interface Listing {
   previous?: CatalogTool[];
   failure?: { error: unknown };
   checkedAt?: number;
-  /** Which of all the answers so far that was; 0 before the first. */
-  answer: number;
+  /** Which of all requests so far that answered; 0 before the first. */
+  answered: number;
   /** The backend's tools revision this was read at. */
   revision?: number;
   request?: Request;
@@ -152,7 +153,7 @@ export class ToolCatalog {
   private revision = 0;
   private listings = new Map<string, Listing>();
   private listingsKey: string | undefined;
-  private answers = 0;
+  private requests = 0;
   private snapshot: { parts: CatalogTool[][]; tools: CatalogTool[] } = { parts: [], tools: [] };
   private readonly listeners = new Set<CatalogListener>();
   private stopWatching: (() => void) | undefined;
@@ -232,14 +233,14 @@ export class ToolCatalog {
    * One backend's non-excluded tools, waiting for it no longer than a listing
    * of all does. Throws when there are none to give.
    */
-  async listServer(serverName: string, maxAgeMs = this.ttlMs): Promise<CatalogTool[]> {
+  async listServer(serverName: string, maxAgeMs = this.ttlMs, staleMs = 0): Promise<CatalogTool[]> {
     for (;;) {
       await this.manager.waitForCatalogReady?.();
       const servers = this.manager.getConfiguredServerNames();
       if (!servers.includes(serverName)) throw new Error(unknownServer(serverName, servers));
       const key = this.useCurrentKey();
       const listing = this.listing(serverName);
-      await this.settle(serverName, listing, maxAgeMs, 0);
+      await this.settle(serverName, listing, maxAgeMs, staleMs);
       // Closing a replaced connection may reject its outstanding list. Retry
       // only after configuration changed; real current-backend errors surface.
       if (key !== this.cacheKey()) continue;
@@ -261,12 +262,39 @@ export class ToolCatalog {
     ) {
       return undefined;
     }
-    const answersBefore = this.answers;
+    const before = this.requests;
     const wanted = (tool: CatalogTool) => tool.toolName === toolName;
-    const known = (await this.listServer(serverName)).find(wanted);
-    if (known || this.listing(serverName).answer > answersBefore) return known;
-    // Listed a while ago; it may have gained the tool since.
-    return (await this.listServer(serverName, 0)).find(wanted);
+    let known = (await this.listServer(serverName, this.ttlMs, this.staleMs)).find(wanted);
+    // It may have gained the tool since it was last asked, or since a request
+    // was sent that is still under way; that one is waited for, then repeated.
+    for (let again = 0; again < 2 && !known && this.listing(serverName).answered <= before; again++) {
+      known = (await this.listServer(serverName, 0)).find(wanted);
+    }
+    return known;
+  }
+
+  /**
+   * The tool that `<server>/<tool>` or `<server>__<tool>` means. When names of
+   * several servers fit, the one that has such a tool is meant; when more than
+   * one has, nobody can tell, and running either could be the wrong one.
+   */
+  async locate(path: string, separator: string): Promise<ToolPath> {
+    const places = toolPaths(path, this.manager.getConfiguredServerNames(), separator);
+    if (places.length === 1) return places[0];
+    const has = new Set<ToolPath>();
+    const lookups = places.map(async (place) => {
+      if (!(await this.find(place.server, place.tool))) throw new Error('not there');
+      has.add(place);
+    });
+    await Promise.any(lookups).catch(() => undefined);
+    // One has it: a server that is slow to list must not hold back the call.
+    await settledWithin(Promise.allSettled(lookups), HINT_WAIT_MS);
+    const found = places.filter((place) => has.has(place));
+    if (found.length > 1) {
+      const meanings = found.map(({ server, tool }) => `'${tool}' of server '${server}'`).join(' or ');
+      throw new Error(`'${path}' may mean ${meanings}. Rename one of the servers in servers.json.`);
+    }
+    return found[0] ?? places[0];
   }
 
   /** Why `find` has nothing under a name, with the ones it may have meant. */
@@ -335,7 +363,7 @@ export class ToolCatalog {
     if (key !== this.listingsKey) {
       this.listingsKey = key;
       this.listings = new Map(
-        [...this.listings].map(([name, { previous }]) => [name, { previous, answer: 0 }])
+        [...this.listings].map(([name, { previous }]) => [name, { previous, answered: 0 }])
       );
     }
     return key;
@@ -344,7 +372,7 @@ export class ToolCatalog {
   private listing(serverName: string): Listing {
     let listing = this.listings.get(serverName);
     if (!listing) {
-      listing = { answer: 0 };
+      listing = { answered: 0 };
       this.listings.set(serverName, listing);
     }
     return listing;
@@ -384,6 +412,7 @@ export class ToolCatalog {
   private refresh(serverName: string, listing: Listing): Request {
     if (listing.request) return listing.request;
     const before = listing.tools;
+    const number = (this.requests += 1);
     const waitUntil = Date.now() + this.waitFor(serverName, listing);
     const promise = this.fetchServer(serverName)
       .then(
@@ -403,7 +432,7 @@ export class ToolCatalog {
       )
       .then(() => {
         listing.checkedAt = Date.now();
-        listing.answer = this.answers += 1;
+        listing.answered = number;
         listing.request = undefined;
         // Whoever asked was answered without these if there were none, or if
         // they came late. Other changes wait for a sign from the backend: some

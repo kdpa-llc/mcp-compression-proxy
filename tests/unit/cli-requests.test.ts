@@ -228,6 +228,41 @@ describe('CliRequests', () => {
     expect(audit.requeued).toBe(1);
   }, 20000);
 
+  it('tells the tools of servers apart whose names begin alike', async () => {
+    const tools = (...names: string[]) => ({
+      command: process.execPath,
+      args: [MOCK_SERVER],
+      env: { MOCK_TOOL_COUNT: String(names.length), MOCK_TOOL_NAMES: names.join(',') },
+    });
+    const { ask } = setup({ mcpServers: { a: tools('b/only', 'b/both'), 'a/b': tools('both', 'here') } });
+    const call = (tool: string) => ask('call', { server: 'a', tool, arguments: {} });
+    expect((await call('b/only')).result).toMatchObject({ output: 'b/only executed successfully' });
+    expect((await call('b/here')).result).toMatchObject({ output: 'here executed successfully' });
+    expect((await call('b/both')).error?.message).toBe(
+      "'a/b/both' may mean 'both' of server 'a/b' or 'b/both' of server 'a'. Rename one of the servers in servers.json."
+    );
+    // Neither has it: the more specific name is the likelier one.
+    expect((await ask('info', { server: 'a', tool: 'b/none' })).error?.message).toContain("not found on server 'a/b'");
+  }, 20000);
+
+  it('keeps apart what is written for names with colons', async () => {
+    const names = 'admin,admin:users:list,admin:users:drop';
+    const env = { MOCK_TOOL_COUNT: '3', MOCK_TOOL_NAMES: names };
+    const server = 'plugin:data:hex';
+    const { ask } = setup({ mcpServers: { [server]: { command: process.execPath, args: [MOCK_SERVER], env } } });
+    const proposals = names.split(',').map((tool) => ({ server, tool, description: `Does ${tool} and reports it.` }));
+    const applied = (await ask('describe', { action: 'apply', proposals })).result as { applied: string[] };
+    expect(applied.applied).toEqual(proposals.map(({ tool }) => `${server}/${tool}`));
+
+    const listed = (await ask('tools')).result as { tools: Array<{ tool: string; description: string }> };
+    expect(listed.tools.map(({ tool, description }) => [tool, description])).toEqual(
+      proposals.map(({ tool, description }) => [tool, description])
+    );
+    expect((await ask('describe', { action: 'revert', tool: `${server}/admin:users:list` })).result).toEqual({
+      reverted: [`${server}/admin:users:list`],
+    });
+  }, 20000);
+
   it('audits compressions and re-queues the confusable ones', async () => {
     const { ask, fixture } = setup(mockConfig({ mcpServers: [
       { name: 'mock', command: process.execPath, args: [MOCK_SERVER], env: { MOCK_TOOL_COUNT: '2' } },

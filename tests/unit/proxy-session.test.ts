@@ -396,6 +396,17 @@ describe('ProxySession', () => {
       expect(backends.calls).toEqual([{ server: 'fs', tool: 'a__b', args: { path: '/tmp' } }]);
     });
 
+    it('calls the tools of a server that has the separator in its name', async () => {
+      const { call, backends } = await start({
+        servers: { my: [tool('srv__both', 'x')], my__srv: [tool('read', 'x'), tool('both', 'x')] },
+      });
+      expect(textOf(await call('my__srv__read', {}))).toBe('ran my__srv/read');
+      const both = await call('my__srv__both', {});
+      expect(both.isError).toBe(true);
+      expect(textOf(both)).toContain('Rename one of the servers');
+      expect(backends.calls).toHaveLength(1);
+    });
+
     it('replaces a large result with a payload reference', async () => {
       const big = 'x'.repeat(200);
       const { call, payloads } = await start({

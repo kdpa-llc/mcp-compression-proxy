@@ -4,7 +4,7 @@ import { matchesIgnorePattern } from '../config/loader.js';
 import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
 import { CallCancelledError } from '../mcp/client-manager.js';
 import type { UnavailableServer } from '../mcp/tool-catalog.js';
-import { splitToolPath } from '../mcp/tool-path.js';
+import type { ToolPath } from '../mcp/tool-path.js';
 import { VOLATILE_ENV, type BackendPool, type ClientContext } from '../mcp/backend-pool.js';
 import { callToolWithAuthRecovery, type CallOptions } from '../mcp/tool-call-executor.js';
 import { withNameHint } from '../mcp/unknown-tool.js';
@@ -349,7 +349,7 @@ export class CliRequests {
         };
 
       case 'info': {
-        const [serverName, toolName] = this.serverAndTool(cli, params);
+        const { server: serverName, tool: toolName } = await this.locate(cli, params);
         const tool = await view.catalog.find(serverName, toolName);
         if (!tool) {
           const path = toolKey(serverName, toolName);
@@ -379,7 +379,7 @@ export class CliRequests {
       }
 
       case 'call': {
-        const [serverName, toolName] = this.serverAndTool(cli, params);
+        const { server: serverName, tool: toolName } = await this.locate(cli, params);
         const args = toolArguments(params.arguments);
         const spec = readShapeSpec(params);
         if (!view.backends.isToolExcluded(serverName, toolName)) {
@@ -502,10 +502,9 @@ export class CliRequests {
   }
 
   /** mcp-cli splits at the first slash without knowing the servers' names. */
-  private serverAndTool(cli: CliView, params: Record<string, unknown>): [server: string, tool: string] {
-    const path = `${String(params.server || '')}/${String(params.tool || '')}`;
-    const { server, tool } = splitToolPath(path, cli.view.backends.getConfiguredServerNames());
-    return [server, tool];
+  private locate(cli: CliView, params: Record<string, unknown>): Promise<ToolPath> {
+    const path = toolKey(String(params.server || ''), String(params.tool || ''));
+    return cli.view.catalog.locate(path, '/');
   }
 
   private unavailable(cli: CliView): { unavailable?: UnavailableServer[] } {

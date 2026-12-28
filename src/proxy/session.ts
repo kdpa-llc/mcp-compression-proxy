@@ -18,6 +18,7 @@ import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
 import { CallCancelledError } from '../mcp/client-manager.js';
 import type { CatalogTool } from '../mcp/tool-catalog.js';
 import { callToolWithAuthRecovery, type CallOptions } from '../mcp/tool-call-executor.js';
+import type { ToolPath } from '../mcp/tool-path.js';
 import { withNameHint } from '../mcp/unknown-tool.js';
 import type { LocalModel } from '../models/local-model.js';
 import { LAZY_KEPT_MANAGEMENT_TOOLS, MetaTools } from '../native/meta-tools.js';
@@ -550,22 +551,20 @@ export class ProxySession {
       return management(args, options);
     }
 
-    // Tool name format: "serverName__toolName". Split on the first separator
-    // only - backend tools are free to have "__" in their own names.
-    const separatorIndex = name.indexOf('__');
-    if (separatorIndex <= 0 || separatorIndex + 2 >= name.length) {
+    // Tool name format: "serverName__toolName"; either may have "__" in it.
+    let place: ToolPath;
+    try {
+      place = await this.view.catalog.locate(name, '__');
+    } catch (error) {
+      return text(`Error: ${(error as Error).message}`, true);
+    }
+    if (!place.server || !place.tool) {
       return text(
         `Error: Invalid tool name format. Expected "serverName__toolName", got "${name}"`,
         true
       );
     }
-
-    return this.callAggregated(
-      name.slice(0, separatorIndex),
-      name.slice(separatorIndex + 2),
-      args,
-      options
-    );
+    return this.callAggregated(place.server, place.tool, args, options);
   }
 
   private managementHandler(
