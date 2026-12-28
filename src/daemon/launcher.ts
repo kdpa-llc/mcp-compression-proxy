@@ -1,78 +1,179 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'child_process';
-import { readFileSync, unlinkSync, writeFileSync } from 'fs';
+import { readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { isDaemonRunning } from '../cli/ipc-client.js';
+import { settledWithin } from '../utils/settled-within.js';
 
 type SpawnFn = (command: string, args: string[], options: SpawnOptions) => ChildProcess;
 
-function alive(pid: number): boolean {
+/** Whether a process is still running. */
+export function isAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
     // EPERM: it exists but belongs to someone else, which still means taken.
     return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+  try {
+    // A dead process takes signals until its parent has collected it, and in a
+    // container without an init nobody collects a daemon.
+    return !/\) Z /.test(readFileSync(`/proc/${pid}/stat`, 'utf-8'));
+  } catch {
+    return true; // not Linux
+  }
+}
+
+/** The process a PID file names; undefined when there is none to read. */
+function holderOf(pidFile: string): number | undefined {
+  try {
+    const pid = Number.parseInt(readFileSync(pidFile, 'utf-8').trim(), 10);
+    return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether the PID file names a process that is still there. */
+function held(pidFile: string): boolean {
+  const holder = holderOf(pidFile);
+  return holder !== undefined && isAlive(holder);
+}
+
+/** Far longer than the lock is ever needed: whoever left it was killed holding it. */
+const STALE_LOCK_MS = 5000;
+
+/**
+ * Look at the PID file and change it with no other process doing the same.
+ *
+ * Clients that lose their daemon all start one at the same moment. Of two that
+ * find the same dead PID, the slower would remove the file that the faster has
+ * just written, and both daemons would run, one of them out of reach.
+ */
+async function exclusively<T>(pidFile: string, change: () => T): Promise<T> {
+  const lock = `${pidFile}.lock`;
+  for (;;) {
+    try {
+      writeFileSync(lock, '', { flag: 'wx', mode: 0o600 });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    const since = statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
+    // Either way: the clock may have been set back since.
+    if (Math.abs(Date.now() - since) > STALE_LOCK_MS) rmSync(lock, { force: true });
+    else await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  try {
+    return change();
+  } finally {
+    rmSync(lock, { force: true });
   }
 }
 
 /**
  * Take the daemon's PID file, or report that another live daemon holds it.
  *
- * Created exclusively, so of two daemons starting at once only one wins;
- * without this the second would unlink the first one's socket and listen in
- * its place, leaving the first running with no way to reach it. A file left
- * by a daemon that died is taken over.
+ * Of two daemons starting at once only one gets it; without this the second
+ * would unlink the first one's socket and listen in its place, leaving the
+ * first running with no way to reach it. A file left by a daemon that died is
+ * taken over.
  */
-export function claimPidFile(pidFile: string, pid = process.pid): boolean {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      writeFileSync(pidFile, String(pid), { flag: 'wx', mode: 0o600 });
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    }
-    let holder = Number.NaN;
-    try {
-      holder = Number.parseInt(readFileSync(pidFile, 'utf-8').trim(), 10);
-    } catch {
-      // Removed between our write and read: try again.
-    }
-    if (Number.isInteger(holder) && holder > 0 && holder !== pid && alive(holder)) {
-      return false;
-    }
-    try {
-      unlinkSync(pidFile);
-    } catch {
-      // Someone else cleaned it up first.
-    }
+export function claimPidFile(pidFile: string, pid = process.pid): Promise<boolean> {
+  return exclusively(pidFile, () => {
+    const holder = holderOf(pidFile);
+    if (holder !== undefined && holder !== pid && isAlive(holder)) return false;
+    rmSync(pidFile, { force: true });
+    writeFileSync(pidFile, String(pid), { flag: 'wx', mode: 0o600 });
+    return true;
+  });
+}
+
+/**
+ * Remove the files of a daemon that is gone or going, unless another one has
+ * taken its place. `pid` is undefined for a PID file that names no process.
+ */
+export function removeDaemonFiles(
+  pid: number | undefined,
+  { pidFile, socketPath, readyFile }: { pidFile: string; socketPath: string; readyFile: string }
+): Promise<void> {
+  return exclusively(pidFile, () => {
+    if (holderOf(pidFile) !== pid) return;
+    for (const file of [socketPath, readyFile, pidFile]) rmSync(file, { force: true });
+  });
+}
+
+/**
+ * Run a script as nobody's child, in its own session and process group.
+ *
+ * `detached` alone leaves it the child of whoever started it, and what cleans
+ * up after an MCP client finds processes by walking from parent to child: the
+ * daemon went with the client that happened to start it, and with the daemon
+ * every other client's tools. So a shell starts it and exits, which leaves it
+ * to init. That costs about 5 ms; another node in between costs 75.
+ */
+async function startOrphan(
+  script: string,
+  options: { env: NodeJS.ProcessEnv; spawnFn: SpawnFn; platform: NodeJS.Platform; waitMs: number }
+): Promise<void> {
+  // spawn, not fork: fork opens an IPC channel that keeps this process alive.
+  const run = (command: string, args: string[]) => {
+    const child = options.spawnFn(command, args, { detached: true, stdio: 'ignore', env: options.env });
+    child.unref();
+    return child;
+  };
+  // Windows has no such shell, and no init to take the daemon over.
+  if (options.platform !== 'win32') {
+    const shell = run('/bin/sh', ['-c', '"$0" "$@" &', process.execPath, script]);
+    let failed = false;
+    const over = new Promise<void>((resolve) => {
+      shell.once('exit', () => resolve());
+      shell.once('error', () => {
+        failed = true;
+        resolve();
+      });
+    });
+    await settledWithin(over, options.waitMs);
+    if (!failed) return;
   }
-  return false;
+  // Not found is reported as an event, which would end this process unheard.
+  run(process.execPath, [script]).once('error', () => undefined);
 }
 
 /**
  * Start a daemon in the background and wait until it answers on its socket.
- * Resolves false if it does not within the timeout. Safe to race: if another
- * daemon wins the PID file, this one exits and the other answers instead.
+ * Resolves false if it gives up, or does not answer within the timeout. Safe
+ * to race: if another daemon wins the PID file, this one exits and the other
+ * answers instead.
  */
 export async function launchDaemon(options: {
   daemonScript: string;
   socketPath: string;
+  pidFile: string;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   spawnFn?: SpawnFn;
+  platform?: NodeJS.Platform;
 }): Promise<boolean> {
-  const spawnFn = options.spawnFn ?? spawn;
-  // spawn, not fork: fork opens an IPC channel that keeps this process alive.
-  const child = spawnFn(process.execPath, [options.daemonScript], {
-    detached: true,
-    stdio: 'ignore',
-    env: options.env ?? process.env,
-  });
-  child.unref();
-
   const deadline = Date.now() + (options.timeoutMs ?? 15_000);
+  let started = false;
+  let claimed = false;
   while (Date.now() < deadline) {
     if (await isDaemonRunning(options.socketPath)) return true;
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    if (held(options.pidFile)) {
+      // It is starting, or on its way out. Before it is gone, one more daemon
+      // would only find the file taken and exit.
+      claimed = started;
+    } else if (claimed) {
+      return false; // it gave up, and its log says why
+    } else if (!started) {
+      started = true;
+      await startOrphan(options.daemonScript, {
+        env: options.env ?? process.env,
+        spawnFn: options.spawnFn ?? spawn,
+        platform: options.platform ?? process.platform,
+        waitMs: deadline - Date.now(),
+      });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
   }
   return false;
 }

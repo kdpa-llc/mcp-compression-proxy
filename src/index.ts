@@ -75,6 +75,7 @@ async function runViaDaemon(): Promise<boolean> {
             // dist/index.js -> dist/cli/daemon.js
             daemonScript: fileURLToPath(new URL('./cli/daemon.js', import.meta.url)),
             socketPath: runtimePaths.socketPath,
+            pidFile: runtimePaths.pidFile,
             env: {
               ...process.env,
               MCP_DAEMON_IDLE_TIMEOUT:

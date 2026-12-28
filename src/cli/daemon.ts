@@ -14,7 +14,7 @@ import { ModelRegistry } from '../models/model-registry.js';
 import type { ProxyServices } from '../proxy/view.js';
 import { SessionHost } from '../daemon/session-host.js';
 import { CliRequests, CliViews, cliViewFactory } from '../daemon/cli-requests.js';
-import { claimPidFile } from '../daemon/launcher.js';
+import { claimPidFile, removeDaemonFiles } from '../daemon/launcher.js';
 import { serveRequests } from '../daemon/serve-requests.js';
 import { isAttachRequest, readLine, stringEnv } from '../daemon/protocol.js';
 import { loggerOptions } from '../utils/logger.js';
@@ -84,7 +84,7 @@ async function startDaemon(): Promise<void> {
   // Two clients may start a daemon at the same moment; the PID file decides
   // which one runs. The other would otherwise take over the socket and strand
   // the first.
-  if (!claimPidFile(PID_FILE)) {
+  if (!(await claimPidFile(PID_FILE))) {
     logger.info('Another daemon is already running; exiting');
     process.exit(0);
   }
@@ -155,9 +155,7 @@ async function startDaemon(): Promise<void> {
   });
 
   // We hold the PID file, so any socket left here belongs to a dead daemon.
-  if (fs.existsSync(SOCKET_PATH)) {
-    fs.unlinkSync(SOCKET_PATH);
-  }
+  for (const file of [SOCKET_PATH, READY_FILE]) fs.rmSync(file, { force: true });
 
   const server = net.createServer((socket) => {
     socket.on('error', (error) => logger.debug({ error: error.message }, 'Socket error'));
@@ -247,13 +245,7 @@ async function startDaemon(): Promise<void> {
     } catch (error) {
       logger.error({ error }, 'Error while shutting down');
     }
-    for (const file of [SOCKET_PATH, PID_FILE, READY_FILE]) {
-      try {
-        fs.unlinkSync(file);
-      } catch {
-        /* ignore */
-      }
-    }
+    await removeDaemonFiles(process.pid, RUNTIME_PATHS).catch(() => undefined);
     logger.info('Daemon stopped');
     process.exit(0);
   }

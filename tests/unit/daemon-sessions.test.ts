@@ -1,18 +1,31 @@
-import { describe, it, expect, jest, afterEach } from '@jest/globals';
+import { describe, it, expect, jest, afterEach, beforeEach } from '@jest/globals';
+import type { ChildProcess, SpawnOptions } from 'child_process';
+import { EventEmitter } from 'events';
 import net from 'net';
 import { PassThrough } from 'stream';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import fs, {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { attachToDaemon } from '../../src/daemon/bridge.js';
 import { connectToDaemon } from '../../src/daemon/connect.js';
-import { claimPidFile, launchDaemon } from '../../src/daemon/launcher.js';
+import { claimPidFile, launchDaemon, removeDaemonFiles } from '../../src/daemon/launcher.js';
 import { ATTACH_PROTOCOL, INPUT_ENDED, isAttachRequest, readLine, stringEnv } from '../../src/daemon/protocol.js';
 import { SessionHost } from '../../src/daemon/session-host.js';
 import { StreamClientTransport } from '../helpers/stream-transport.js';
 import { daemonFixture } from '../helpers/daemon-fixture.js';
+import { processTree } from '../helpers/process-tree.js';
 
 const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -302,116 +315,224 @@ describe('connectToDaemon', () => {
   });
 });
 
-describe('daemon launcher', () => {
-  const dirs: string[] = [];
+describe('the PID file', () => {
+  let dir: string;
+  let pidFile: string;
+  beforeEach(() => {
+    dir = tempDir();
+    pidFile = join(dir, 'daemon.pid');
+  });
   afterEach(() => {
-    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+    jest.restoreAllMocks();
+    rmSync(dir, { recursive: true, force: true });
   });
+  const named = () => readFileSync(pidFile, 'utf-8');
+  /** Every process but these is gone. */
+  const onlyAlive = (...pids: number[]) =>
+    jest.spyOn(process, 'kill').mockImplementation((pid) => {
+      if (pids.includes(pid as number)) return true;
+      throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+    });
 
-  it('claims the PID file once, and takes over one left by a dead daemon', () => {
-    const dir = tempDir();
-    dirs.push(dir);
-    const pidFile = join(dir, 'daemon.pid');
-
-    expect(claimPidFile(pidFile, process.pid)).toBe(true);
-    expect(readFileSync(pidFile, 'utf-8')).toBe(String(process.pid));
-    // The test process is alive, so another claimant is refused.
-    expect(claimPidFile(pidFile, 1234567)).toBe(false);
+  it('is claimed once, and taken over from a dead daemon', async () => {
+    onlyAlive(41, 42);
+    expect(await claimPidFile(pidFile, 41)).toBe(true);
+    expect(named()).toBe('41');
+    expect(await claimPidFile(pidFile, 42)).toBe(false);
     // Claiming again as the holder succeeds.
-    expect(claimPidFile(pidFile, process.pid)).toBe(true);
+    expect(await claimPidFile(pidFile, 41)).toBe(true);
 
-    writeFileSync(pidFile, '2147483646');
-    expect(claimPidFile(pidFile, 42)).toBe(true);
+    writeFileSync(pidFile, '40');
+    expect(await claimPidFile(pidFile, 42)).toBe(true);
     writeFileSync(pidFile, 'garbage');
-    expect(claimPidFile(pidFile, 43)).toBe(true);
-    expect(readFileSync(pidFile, 'utf-8')).toBe('43');
+    expect(await claimPidFile(pidFile, 43)).toBe(true);
+    expect(named()).toBe('43');
+    expect(readdirSync(dir)).toEqual(['daemon.pid']);
   });
 
-  it('treats a PID it may not signal as taken', () => {
-    const dir = tempDir();
-    dirs.push(dir);
-    const pidFile = join(dir, 'daemon.pid');
+  it('goes to one of all the daemons that find the same dead one', async () => {
+    const daemons = [51, 52, 53, 54, 55];
+    onlyAlive(...daemons);
+    writeFileSync(pidFile, '50');
+    const claims = await Promise.all(daemons.map((pid) => claimPidFile(pidFile, pid)));
+    expect(claims.filter(Boolean)).toHaveLength(1);
+    expect(named()).toBe(String(daemons[claims.indexOf(true)]));
+  });
+
+  it('is looked at by one process at a time, and a lock whose owner died is ignored', async () => {
+    onlyAlive(61);
+    writeFileSync(pidFile, '60');
+    const lock = `${pidFile}.lock`;
+    writeFileSync(lock, '');
+    const claiming = claimPidFile(pidFile, 61);
+    expect(named()).toBe('60');
+    rmSync(lock);
+    expect(await claiming).toBe(true);
+
+    for (const left of [Date.now() - 60_000, Date.now() + 60_000]) {
+      writeFileSync(lock, '');
+      utimesSync(lock, new Date(left), new Date(left));
+      expect(await claimPidFile(pidFile, 61)).toBe(true);
+    }
+    expect(readdirSync(dir)).toEqual(['daemon.pid']);
+  });
+
+  it('counts as taken by a process that may not be signalled', async () => {
     writeFileSync(pidFile, '777');
-    const kill = jest.spyOn(process, 'kill').mockImplementation(() => {
+    jest.spyOn(process, 'kill').mockImplementation(() => {
       throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
     });
-    try {
-      expect(claimPidFile(pidFile, 1)).toBe(false);
-    } finally {
-      kill.mockRestore();
-    }
+    expect(await claimPidFile(pidFile, 1)).toBe(false);
   });
 
-  it('refuses nothing it cannot write, and rethrows why', () => {
-    expect(() => claimPidFile(join(tmpdir(), 'no-such-dir-xyz', 'daemon.pid'))).toThrow('ENOENT');
+  it('does not count as taken by a dead process that nobody has collected', async () => {
+    const read = fs.readFileSync;
+    let state = 'S';
+    jest.spyOn(process, 'kill').mockReturnValue(true);
+    jest.spyOn(fs, 'readFileSync').mockImplementation(((path: string, encoding: 'utf-8') =>
+      path === '/proc/778/stat' ? `778 (node (x)) ${state} 1 778 778 0` : read(path, encoding)) as typeof read);
+    writeFileSync(pidFile, '778');
+    expect(await claimPidFile(pidFile, 1)).toBe(false);
+    state = 'Z';
+    expect(await claimPidFile(pidFile, 1)).toBe(true);
   });
 
-  it('gives up on a PID path it can neither read nor remove', () => {
-    const dir = tempDir();
-    dirs.push(dir);
-    // A directory where the file should be: exclusive create says it exists,
-    // reading it fails, and unlinking a directory fails too.
-    const pidFile = join(dir, 'daemon.pid');
+  it('is not claimed where it cannot be written, and the reason is passed on', async () => {
+    await expect(claimPidFile(join(dir, 'missing', 'daemon.pid'))).rejects.toThrow('ENOENT');
     mkdirSync(pidFile);
-    expect(claimPidFile(pidFile, 5)).toBe(false);
+    await expect(claimPidFile(pidFile, 5)).rejects.toThrow();
+    expect(existsSync(`${pidFile}.lock`)).toBe(false);
   });
 
-  it('starts a detached daemon and waits until it answers', async () => {
-    const dir = tempDir();
-    dirs.push(dir);
-    const socketPath = join(dir, 'd.sock');
-    const unref = jest.fn();
-    let server: { close: () => Promise<void> } | undefined;
-    const spawnFn = jest.fn((_command: string, _args: string[], _options: unknown) => {
-      setTimeout(async () => {
-        server = await fakeDaemon(socketPath, (line, socket) =>
-          socket.write(JSON.stringify({ id: JSON.parse(line).id, result: { running: true } }) + '\n')
-        );
-      }, 50);
-      return { unref } as never;
-    });
-    try {
-      expect(await launchDaemon({ daemonScript: 'daemon.js', socketPath, spawnFn, env: { X: '1' } })).toBe(true);
-      expect(spawnFn).toHaveBeenCalledWith(process.execPath, ['daemon.js'], {
-        detached: true,
-        stdio: 'ignore',
-        env: { X: '1' },
-      });
-      expect(unref).toHaveBeenCalled();
-    } finally {
-      await server?.close();
-    }
+  it("is removed with a daemon's other files, but not once another daemon has it", async () => {
+    const files = { pidFile, socketPath: join(dir, 'daemon.sock'), readyFile: join(dir, 'daemon.ready') };
+    const write = (pid: string) => Object.values(files).forEach((file) => writeFileSync(file, pid));
+    write('72');
+    await removeDaemonFiles(71, files);
+    expect(readdirSync(dir)).toHaveLength(3);
+    await removeDaemonFiles(72, files);
+    expect(readdirSync(dir)).toEqual([]);
+    write('not-a-number');
+    await removeDaemonFiles(undefined, files);
+    expect(readdirSync(dir)).toEqual([]);
+  });
+});
 
-    expect(
-      await launchDaemon({ daemonScript: 'daemon.js', socketPath: join(dir, 'never.sock'), spawnFn: () => ({ unref }) as never, timeoutMs: 200 })
-    ).toBe(false);
+describe('daemon launcher', () => {
+  let dir: string;
+  let options: { daemonScript: string; socketPath: string; pidFile: string; timeoutMs: number };
+  let server: { close: () => Promise<void> } | undefined;
+  beforeEach(() => {
+    dir = tempDir();
+    options = { daemonScript: 'daemon.js', socketPath: join(dir, 'd.sock'), pidFile: join(dir, 'd.pid'), timeoutMs: 5000 };
+  });
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await server?.close();
+    server = undefined;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A spawn whose child reports `event` a moment later. */
+  const spawning = (event: 'exit' | 'error', then: (command: string) => void) =>
+    jest.fn((command: string, _args: string[], _options: SpawnOptions) => {
+      const child = Object.assign(new EventEmitter(), { unref: jest.fn() });
+      setImmediate(() => child.emit(event, new Error('ENOENT')));
+      then(command);
+      return child as unknown as ChildProcess;
+    });
+  const answer = async () => {
+    server = await fakeDaemon(options.socketPath, (line, socket) =>
+      socket.write(JSON.stringify({ id: JSON.parse(line).id, result: { running: true } }) + '\n')
+    );
+  };
+  /** The PID file's holder is there for so many looks, and then gone. */
+  const holderGoneAfter = (looks: number) => {
+    const kill = jest.spyOn(process, 'kill').mockImplementation(() => {
+      if (kill.mock.calls.length <= looks) return true;
+      throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+    });
+    return kill;
+  };
+
+  it('has a shell start the daemon, detached, and waits until it answers', async () => {
+    const spawnFn = spawning('exit', () => void answer());
+    expect(await launchDaemon({ ...options, spawnFn, env: { X: '1' }, platform: 'linux' })).toBe(true);
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+    expect(spawnFn).toHaveBeenCalledWith('/bin/sh', ['-c', '"$0" "$@" &', process.execPath, 'daemon.js'], {
+      detached: true,
+      stdio: 'ignore',
+      env: { X: '1' },
+    });
+    expect((spawnFn.mock.results[0].value as ChildProcess).unref).toHaveBeenCalled();
+  });
+
+  it.each([
+    ['without a shell', 'linux' as const, 2],
+    ['on Windows', 'win32' as const, 1],
+  ])('starts the daemon itself %s', async (_where, platform, spawns) => {
+    const spawnFn = spawning('error', (command) => command === process.execPath && void answer());
+    expect(await launchDaemon({ ...options, spawnFn, platform })).toBe(true);
+    expect(spawnFn).toHaveBeenCalledTimes(spawns);
+    expect(spawnFn).toHaveBeenLastCalledWith(
+      process.execPath,
+      ['daemon.js'],
+      expect.objectContaining({ detached: true })
+    );
+  });
+
+  it('starts none while a living one holds the PID file, and one when it is gone', async () => {
+    writeFileSync(options.pidFile, '4242');
+    const looks = holderGoneAfter(3);
+    let looked = 0;
+    const spawnFn = spawning('exit', () => {
+      looked = looks.mock.calls.length;
+      void answer();
+    });
+    expect(await launchDaemon({ ...options, spawnFn })).toBe(true);
+    expect(looked).toBe(4);
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives up on a daemon that never answers, and at once on one that is gone again', async () => {
+    expect(await launchDaemon({ ...options, spawnFn: spawning('exit', () => undefined), timeoutMs: 200 })).toBe(false);
+
+    holderGoneAfter(2);
+    const spawnFn = spawning('exit', () => writeFileSync(options.pidFile, '4242'));
+    // Far longer than this test may take.
+    expect(await launchDaemon({ ...options, spawnFn, timeoutMs: 600_000 })).toBe(false);
+    expect(spawnFn).toHaveBeenCalledTimes(1);
   });
 });
 
 describe('daemon launcher, spawning for real', () => {
-  it('runs the script detached and sees it answer', async () => {
+  it('leaves the daemon running as no descendant of whoever started it', async () => {
     const dir = tempDir();
     const socketPath = join(dir, 'd.sock');
-    const script = join(dir, 'daemon.js');
-    // Answers one status request, then exits; exits anyway if none comes.
+    const pidFile = join(dir, 'd.pid');
+    const daemonScript = join(dir, "it's a daemon.js"); // a name the shell must not take apart
     writeFileSync(
-      script,
-      `const net = require('net');
-      setTimeout(() => process.exit(0), 10000).unref();
-      const server = net.createServer((socket) => {
+      daemonScript,
+      `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      setTimeout(() => process.exit(0), 20000);
+      require('net').createServer((socket) => {
         socket.once('data', (data) => {
           const { id } = JSON.parse(String(data).split('\\n')[0]);
-          socket.end(JSON.stringify({ id, result: { running: true } }) + '\\n', () => process.exit(0));
+          socket.end(JSON.stringify({ id, result: { running: true } }) + '\\n');
         });
-      });
-      server.listen(${JSON.stringify(socketPath)});`
+      }).listen(${JSON.stringify(socketPath)});`
     );
     try {
-      expect(await launchDaemon({ daemonScript: script, socketPath, timeoutMs: 10_000 })).toBe(true);
+      expect(await launchDaemon({ daemonScript, socketPath, pidFile })).toBe(true);
+      const daemon = Number(readFileSync(pidFile, 'utf-8'));
+      const ours = processTree(process.pid).map(({ pid }) => pid);
+      expect(ours).toContain(process.pid);
+      expect(ours).not.toContain(daemon);
+      process.kill(daemon, 'SIGKILL');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 15000);
+  }, 20000);
 });
 
 describe('SessionHost', () => {

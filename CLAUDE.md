@@ -142,6 +142,11 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   from `view.backends`, relative paths resolve against `view.cwd`, and cache
   display settings are passed as a `DisplayPolicy`. `process.cwd()`,
   `process.env` or `loadJSONServersCached()` inside a session is a bug.
+- **The daemon is nobody's child.** Hosts clean up after a client by walking from
+  parent to child, and a daemon found that way takes every other client's tools
+  with it. Start it only through `launchDaemon`, which has a shell start it and
+  exit. Clients that lose a daemon all start one at the same moment, so change
+  its PID file only through `claimPidFile` and `removeDaemonFiles`.
 - **A backend's identity is what it runs, not its name.** `backendSpec`
   hashes command, args, cwd, environment (less `VOLATILE_ENV`), URL, headers
   and lifecycle settings; anything that changes a backend's behaviour must be
