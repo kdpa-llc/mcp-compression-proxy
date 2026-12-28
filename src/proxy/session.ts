@@ -79,6 +79,10 @@ function outputReader(listed: boolean): OutputReader {
  * two calls they take: benchmarks/context has the numbers.
  */
 export const AUTO_DIRECT_CHARS = 4000;
+function digest(listed: string): string {
+  return createHash('sha256').update(listed).digest('base64');
+}
+
 
 function text(message: string, isError = false): CallToolResult {
   return { content: [{ type: 'text', text: message }], ...(isError ? { isError: true } : {}) };
@@ -273,6 +277,9 @@ export class ProxySession {
 
   /** Take over a client whose last session had shown it these tools. */
   async resume(shown: Map<string, string>): Promise<void> {
+    const [exposure] = shown.get('')?.split(' ') ?? [];
+    // Auto exposure had chosen once, for as long as the client stays.
+    if (exposure === 'direct' || exposure === 'lazy') this.direct = exposure === 'direct';
     this.shown = shown;
     const tools = await this.backendTools();
     this.watch();
@@ -478,32 +485,23 @@ export class ProxySession {
 
   /**
    * What a client's tool list depends on, per server and, under '', on its
-   * configuration. Compressions and coverage are left out: they change on
-   * their own all the time, and a client that lists again rebuilds the prompt
-   * it had cached.
+   * exposure and configuration. Compressions and coverage are left out: they
+   * change on their own all the time, and a client that lists again rebuilds
+   * the prompt it had cached.
    */
   private listed(tools: CatalogTool[]): Map<string, string> {
     const config = this.view.config();
     const exposure = this.exposure(tools);
-    const listed = new Map<string, string>([
-      [
-        '',
-        JSON.stringify([
-          exposure,
-          config?.excludePatterns,
-          config?.noCompressPatterns,
-          config?.compressionFallbackBehavior,
-        ]),
-      ],
-    ]);
+    const listed = new Map<string, string>();
     for (const { serverName, outputSchema: _notListed, ...tool } of tools) {
       if (exposure === 'lazy' && !this.pinned(`${serverName}__${tool.toolName}`)) continue;
       listed.set(serverName, `${listed.get(serverName) ?? ''}${JSON.stringify(tool)}\n`);
     }
-    for (const [server, value] of listed) {
-      listed.set(server, createHash('sha256').update(value).digest('base64'));
-    }
-    return listed;
+    for (const [server, value] of listed) listed.set(server, digest(value));
+    const { excludePatterns, noCompressPatterns, compressionFallbackBehavior } = config ?? {};
+    const settings = JSON.stringify([excludePatterns, noCompressPatterns, compressionFallbackBehavior]);
+    // The exposure stays readable: a session that takes over keeps to it.
+    return listed.set('', `${exposure} ${digest(settings)}`);
   }
 
   /**

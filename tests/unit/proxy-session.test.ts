@@ -231,6 +231,12 @@ describe('ProxySession', () => {
       expect(await signal()).toBe(1);
       setConfig({ toolExposure: 'full' });
       expect(await signal()).toBe(1);
+      setConfig({ noCompressPatterns: ['docs__*'] });
+      expect(await signal()).toBe(1);
+      setConfig({ compressionFallbackBehavior: 'blank' });
+      expect(await signal()).toBe(1);
+      setConfig({ search: { limit: 3 } });
+      expect(await signal()).toBe(0);
     });
 
     it('lists every tool in auto exposure while the catalog is small, and gives that up only once', async () => {
@@ -296,7 +302,7 @@ describe('ProxySession', () => {
       await lost.client.listTools();
       lost.servers.docs = [tool('read', 'Read a file.')];
       expect(await lost.signal()).toBe(1);
-      expect([...shown.keys()]).toEqual(['', 'docs', 'web']);
+      expect([...shown.keys()].sort()).toEqual(['', 'docs', 'web']);
 
       for (const [docs, news] of [['Read a file.', 0], ['Read.', 1]] as const) {
         const { session, servers, signal, watched } = await watching();
@@ -308,6 +314,32 @@ describe('ProxySession', () => {
         expect(await signal()).toBe(0);
         servers.docs = [];
         expect(await signal()).toBe(1);
+      }
+    });
+
+    it('keeps to what auto exposure had chosen in a lost session', async () => {
+      const open = (chars: number) => [tool('open', 'x'.repeat(chars))];
+      for (const { first, then, listed } of [
+        // Grown by too little to change the list for.
+        { first: 10, then: 4500, listed: ['call_tool', 'docs__read', 'web__open'] },
+        // Small enough by now, but a list that was given up stays so.
+        { first: 9000, then: 10, listed: ['search_tools', 'get_tool', 'call_tool'] },
+      ]) {
+        const lost = await watching({ config: { toolExposure: 'auto' } });
+        let shown = new Map<string, string>();
+        lost.session.onShown = (tools) => (shown = tools);
+        lost.servers.web = open(first);
+        await lost.client.listTools();
+        lost.servers.web = open(then);
+        await lost.signal();
+
+        const { client, session, servers } = await watching({ config: { toolExposure: 'auto' } });
+        servers.web = open(then);
+        const announce = jest.spyOn(session.server, 'sendToolListChanged');
+        await session.resume(shown);
+        expect(announce).not.toHaveBeenCalled();
+        const { tools } = await client.listTools();
+        expect(tools.map(({ name }) => name.replace(P, ''))).toEqual(listed);
       }
     });
 
