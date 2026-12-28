@@ -3,6 +3,7 @@ import { join, resolve } from 'path';
 import { configHomeDirectory } from './home-directory.js';
 import { describeJsonError } from './json-error.js';
 import type { MCPServerConfig } from '../types/index.js';
+import { connectionSecrets, redactError } from '../utils/redact.js';
 import {
   serverConfigSchema,
   type ServerConfigJSON,
@@ -605,7 +606,8 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
   }
 
   if (compressor) {
-    log(`[Config] Compressor endpoint: ${compressor.url} (${compressor.model})`);
+    const shown = redactError(compressor.url, connectionSecrets(compressor));
+    log(`[Config] Compressor endpoint: ${shown} (${compressor.model})`);
   }
 
   log(`[Config] Total servers after aggregation: ${aggregatedServers.length}`);

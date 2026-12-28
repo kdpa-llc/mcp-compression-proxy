@@ -697,6 +697,15 @@ describe('Config Loader', () => {
       });
     });
 
+    it('names the compressor in the log without its credentials', async () => {
+      const url = 'https://user1:pass-word-1@h.example/v1?key=query-secret';
+      writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ compressor: { url, model: 'm' }, mcpServers: [] }));
+      const { loadJSONServers } = await importLoader();
+      const lines: string[] = [];
+      expect(loadJSONServers({ log: (line: string) => lines.push(line) })?.compressor?.url).toBe(url);
+      expect(lines).toContain('[Config] Compressor endpoint: https://[hidden]:[hidden]@h.example/v1[hidden] (m)');
+    });
+
     it('caches the process config until a file changes, and reads another directory on request', async () => {
       writeFileSync(join(testDir, 'servers.json'), JSON.stringify({ mcpServers: [{ name: 'here', command: 'x' }] }));
       const { loadJSONServersCached, createConfigLoader, clearConfigCache } = await importLoader();
@@ -972,6 +981,11 @@ describe('Config Loader', () => {
         const withProcessEnv = loadJSONServers({ cwd: testDir });
         expect(withProcessEnv?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-a', 'from-project']);
 
+        // A client with an environment of its own does not get the file this process was started with
+        const withOtherEnv = loadJSONServers({ cwd: testDir, env: {} });
+        expect(withOtherEnv?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-project']);
+        expect(getConfigPath({ env: {} })).toBe(join(testDir, '.mcp-compression-proxy', 'servers.json'));
+
         // Deduplicates when user config points directly to project servers.json
         const sameDirect = loadJSONServers({ configPath: projectFile, cwd: testDir });
         expect(sameDirect?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-project']);
@@ -981,11 +995,6 @@ describe('Config Loader', () => {
         expect(sameSymlink?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-project']);
 
         // Handles missing user config file gracefully when comparing against project config
-        // A client with an environment of its own does not get the file this process was started with
-        const withOtherEnv = loadJSONServers({ cwd: testDir, env: {} });
-        expect(withOtherEnv?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-project']);
-        expect(getConfigPath({ env: {} })).toBe(join(testDir, '.mcp-compression-proxy', 'servers.json'));
-
         const missingUser = loadJSONServers({ configPath: join(customDir, 'missing.json'), cwd: testDir });
         expect(missingUser?.servers.map((s: MCPServerConfig) => s.name)).toEqual(['from-project']);
       } finally {
