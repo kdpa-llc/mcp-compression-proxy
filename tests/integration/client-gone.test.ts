@@ -132,13 +132,18 @@ describe('a client that goes away without a word', () => {
     }
   }, 20000);
 
-  it('still gets the answers to what it asked, as a script piping its requests does', async () => {
+  // As a script does that pipes its requests in; 2>&- closes the log.
+  it.each([
+    ['reads the log', false],
+    ['has closed the log', true],
+  ])('still gets the answers to what it asked, when it %s', async (_label, closed) => {
     const { proxy, exited, stop } = start();
     let output = '';
     proxy.stdout.on('data', (chunk: Buffer) => {
       output += chunk.toString();
     });
-    proxy.stderr.resume();
+    if (closed) proxy.stderr.destroy();
+    else proxy.stderr.resume();
     try {
       const requests = [
         initialize,

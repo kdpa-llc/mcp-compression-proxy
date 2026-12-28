@@ -3,6 +3,7 @@
 import { fileURLToPath } from 'url';
 import { join } from 'path';
 import { pino } from 'pino';
+import { prettyFactory } from 'pino-pretty';
 import { applyRuntimeFlags, getDaemonRuntimePaths } from './cli/runtime-paths.js';
 import { isManagedRouterConfigured } from './cli/runtime-mode.js';
 import { peekSetting } from './config/config-files.js';
@@ -13,7 +14,7 @@ import { answerInsteadOfStarting, unknownOptions } from './proxy/command-line.js
 import { refuseOwnProxy } from './proxy/own-backend.js';
 import type { ProxyServices } from './proxy/view.js';
 import { MAX_MESSAGE_BYTES } from './utils/line-splitter.js';
-import { loggerOptions } from './utils/logger.js';
+import { LINE_FORMAT, loggerOptions } from './utils/logger.js';
 import { LAST_ANSWERS_MS, flushedWithin } from './utils/settled-within.js';
 import { VERSION } from './version.js';
 
@@ -30,8 +31,14 @@ import { VERSION } from './version.js';
  * what one holds would be code it never uses.
  */
 
-// To stderr (FD 2), keeping stdout clean for MCP JSON-RPC.
-const logger = pino(loggerOptions('mcp-compression-proxy', process.env.LOG_LEVEL || 'info', 2));
+// To stderr, keeping stdout clean for MCP JSON-RPC. Not from a worker thread:
+// that alone would be a third of what a client of the daemon holds.
+const format = prettyFactory(LINE_FORMAT);
+const logger = pino(loggerOptions('mcp-compression-proxy', process.env.LOG_LEVEL || 'info'), {
+  write: (line) => void process.stderr.write(format(line)),
+});
+// A client that does not want to read it still wants its answers.
+process.stderr.on('error', () => undefined);
 
 /**
  * How long a backend tool snapshot stays reusable.

@@ -31,13 +31,9 @@ describe('loggerOptions', () => {
     ['debug', expect.any(String)],
     ['trace', expect.any(String)],
   ])('at %s logs an error with stack %p', (level, stack) => {
-    const { serializers, ...options } = loggerOptions('name', level, 2);
-    expect(options).toMatchObject({ name: 'name', level, transport: { options: { destination: 2 } } });
+    const { serializers, ...options } = loggerOptions('name', level);
+    expect(options).toEqual({ name: 'name', level });
     expect(serializers?.error(new Error('boom'))).toEqual({ name: 'Error', message: 'boom', stack });
-  });
-
-  it('leaves the writing to a stream, if there is one', () => {
-    expect(loggerOptions('name', 'info').transport).toBeUndefined();
   });
 });
 

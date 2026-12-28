@@ -26,20 +26,13 @@ export const LINE_FORMAT = {
   ignore: 'pid,hostname',
 };
 
-/**
- * What both entry points log. With a file descriptor, a worker thread formats
- * the lines and writes them to it; without one, pino has to be given a stream.
- */
-export function loggerOptions(name: string, level: string, descriptor?: number): LoggerOptions {
+/** What both entry points log; each formats and writes the lines itself. */
+export function loggerOptions(name: string, level: string): LoggerOptions {
   const withStack = level === 'debug' || level === 'trace';
   return {
     name,
     level,
     serializers: { error: (error: unknown) => describeLoggedError(error, withStack) },
-    transport:
-      descriptor === undefined
-        ? undefined
-        : { target: 'pino-pretty', options: { ...LINE_FORMAT, destination: descriptor } },
   };
 }
 

@@ -28,7 +28,7 @@ describe('what the programs load as they start', () => {
   // Every client of the daemon keeps one of these running. The MCP SDK and the
   // validator would double what it holds, and only the daemon needs them.
   it('is little for a client of the daemon', () => {
-    expect(packagesLoadedBy(resolve(dist, 'index.js'))).toEqual(['pino']);
+    expect(packagesLoadedBy(resolve(dist, 'index.js'))).toEqual(['pino', 'pino-pretty']);
   });
 
   it('is nothing but the program itself for an mcp-cli command', () => {
