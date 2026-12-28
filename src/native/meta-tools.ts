@@ -2,6 +2,7 @@ import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { OutputReader, PayloadStore } from '../cli/payload-interceptor.js';
 import type { CallOptions } from '../mcp/tool-call-executor.js';
 import type { ToolCatalog, UnavailableServer } from '../mcp/tool-catalog.js';
+import type { ToolPath } from '../mcp/tool-path.js';
 import type { ModelBackend } from '../models/types.js';
 import type { ToolSearch } from '../search/tool-search.js';
 import type { UsageLog } from '../search/usage-log.js';
@@ -113,7 +114,7 @@ export interface OwnTools {
 }
 
 export interface MetaToolDeps {
-  catalog: Pick<ToolCatalog, 'list' | 'find' | 'describeUnknown'>;
+  catalog: Pick<ToolCatalog, 'list' | 'find' | 'locate' | 'describeUnknown'>;
   search: ToolSearch;
   /** Current client default; undefined keeps ToolSearch's default. */
   searchLimit?(): number | undefined;
@@ -179,14 +180,29 @@ export class MetaTools {
   }
 
   /**
-   * One of the proxy's own tools, asked for as a tool of its own server by its
-   * full or its short name. A backend may be the proxy itself under that name:
-   * a tool it really has is still its own.
+   * Which tool is meant. A model sees tools listed as `server__tool` as well,
+   * and may pass that name as the tool, with the server or without.
+   */
+  private async named(args: Record<string, unknown>): Promise<ToolPath> {
+    const { catalog } = this.deps;
+    const server = String(args.server ?? '');
+    const tool = String(args.tool ?? '');
+    if (!server && tool.includes('__')) return catalog.locate(tool, '__');
+    const prefix = `${server}__`;
+    // A server may call a tool that, too.
+    if (!server || !tool.startsWith(prefix) || (await catalog.find(server, tool))) return { server, tool };
+    return { server, tool: tool.slice(prefix.length) };
+  }
+
+  /**
+   * One of the proxy's own tools, asked for as a tool of its own server. A
+   * backend may be the proxy itself under that name: a tool it really has is
+   * still its own.
    */
   private async own(server: string, tool: string) {
     const { own, catalog } = this.deps;
     if (!own || server !== OWN_SERVER) return undefined;
-    const name = tool.startsWith(PREFIX) ? tool : `${PREFIX}${tool}`;
+    const name = `${PREFIX}${tool}`;
     const definition = own.tools().find((entry) => entry.name === name);
     if (!definition || (await catalog.find(server, tool))) return undefined;
     return {
@@ -244,8 +260,7 @@ export class MetaTools {
   }
 
   private async getTool(args: Record<string, unknown>): Promise<CallToolResult> {
-    const server = String(args.server ?? '');
-    const tool = String(args.tool ?? '');
+    const { server, tool } = await this.named(args);
     const own = await this.own(server, tool);
     if (own) {
       const { description, inputSchema } = own.definition;
@@ -276,8 +291,7 @@ export class MetaTools {
     args: Record<string, unknown>,
     options: CallOptions | undefined
   ): Promise<CallToolResult> {
-    const server = String(args.server ?? '');
-    const tool = String(args.tool ?? '');
+    const { server, tool } = await this.named(args);
     if (!server || !tool) return errorText('Error: server and tool are required');
     const toolArgs = toolArguments(args.arguments);
     const spec = readShapeSpec(args);

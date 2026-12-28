@@ -5,6 +5,7 @@ import { MetaTools, META_TOOLS, OWN_SERVER, type MetaToolDeps } from '../../src/
 import { ToolSearch } from '../../src/search/tool-search.js';
 import type { CallOptions } from '../../src/mcp/tool-call-executor.js';
 import type { CatalogTool } from '../../src/mcp/tool-catalog.js';
+import { toolPaths } from '../../src/mcp/tool-path.js';
 import type { ModelBackend } from '../../src/models/types.js';
 
 const tools: CatalogTool[] = [
@@ -36,6 +37,7 @@ function text(result: CallToolResult): string {
 }
 
 const describeUnknown = (server: string, tool: string) => `Tool '${tool}' not found on server '${server}'.`;
+const locate = async (path: string, separator: string) => toolPaths(path, ['gh'], separator)[0];
 
 describe('MetaTools', () => {
   const stores: PayloadStore[] = [];
@@ -51,6 +53,7 @@ describe('MetaTools', () => {
       find: async (server: string, tool: string) =>
         tools.find((entry) => entry.serverName === server && entry.toolName === tool),
       describeUnknown,
+      locate,
     };
     const compression = {
       getCompressedDescription: jest.fn<(s: string, t: string) => string | undefined>(() => undefined),
@@ -112,6 +115,7 @@ describe('MetaTools', () => {
         find: async (server: string, tool: string) =>
           server === OWN_SERVER && backendHas.includes(tool) ? tools[0] : undefined,
         describeUnknown,
+        locate,
       };
       return { ...setup(undefined, { catalog, own: { tools: () => [read, stats], call } }), call };
     }
@@ -201,6 +205,32 @@ describe('MetaTools', () => {
     const missing = await meta.call(META_TOOLS.getTool, { server: 'gh', tool: 'nope' });
     expect(missing.isError).toBe(true);
     expect((await meta.call(META_TOOLS.searchTools, {})).isError).toBe(true);
+  });
+
+  it('understands the name a tool is listed under, with the server or without', async () => {
+    const { meta, callBackend, usage } = setup();
+    for (const given of [{ server: 'gh', tool: 'gh__list_issues' }, { tool: 'gh__list_issues' }]) {
+      expect(JSON.parse(text(await meta.call(META_TOOLS.getTool, given)))).toMatchObject({
+        server: 'gh',
+        tool: 'list_issues',
+        title: 'List issues',
+      });
+      await meta.call(META_TOOLS.callTool, given);
+      expect(callBackend).toHaveBeenLastCalledWith('gh', 'list_issues', {}, undefined);
+      expect(usage.recordSelection).toHaveBeenLastCalledWith('gh', 'list_issues');
+    }
+
+    // Unless the server has a tool of just that name.
+    const odd = { ...tools[0], toolName: 'gh__odd' };
+    const catalog = {
+      list: async () => [odd],
+      find: async (_server: string, tool: string) => (tool === odd.toolName ? odd : undefined),
+      describeUnknown,
+      locate,
+    };
+    const other = setup(undefined, { catalog });
+    await other.meta.call(META_TOOLS.callTool, { server: 'gh', tool: 'gh__odd' });
+    expect(other.callBackend).toHaveBeenCalledWith('gh', 'gh__odd', {}, undefined);
   });
 
   it('calls through unchanged without want/where, and shapes with them', async () => {
@@ -325,6 +355,7 @@ describe('MetaTools edges', () => {
       find: async (server: string, tool: string) =>
         tools.find((entry) => entry.serverName === server && entry.toolName === tool),
       describeUnknown,
+      locate,
       ...overrides,
     };
     return {
@@ -439,7 +470,7 @@ describe('MetaTools edges', () => {
       invalidate: () => false,
       saveToDisk: async () => undefined,
     };
-    const catalog = { list: async () => tools, find: async () => undefined, describeUnknown };
+    const catalog = { list: async () => tools, find: async () => undefined, describeUnknown, locate };
     const meta = new MetaTools({
       catalog,
       search: new ToolSearch(catalog, compression),
