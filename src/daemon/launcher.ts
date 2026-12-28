@@ -152,6 +152,13 @@ export function removeDaemonFiles(
 }
 
 /**
+ * Starts node with a script, and exits. Both paths come in variables, which the
+ * script does not get to see, so that no path is ever part of a shell command.
+ */
+const LEAVE_BEHIND =
+  'set -- "$MCP_DAEMON_NODE" "$MCP_DAEMON_SCRIPT"; unset MCP_DAEMON_NODE MCP_DAEMON_SCRIPT; "$@" &';
+
+/**
  * Run a script as nobody's child, in its own session and process group.
  *
  * `detached` alone leaves it the child of whoever started it, and what cleans
@@ -165,14 +172,18 @@ async function startOrphan(
   options: { env: NodeJS.ProcessEnv; spawnFn: SpawnFn; platform: NodeJS.Platform; waitMs: number }
 ): Promise<void> {
   // spawn, not fork: fork opens an IPC channel that keeps this process alive.
-  const run = (command: string, args: string[]) => {
-    const child = options.spawnFn(command, args, { detached: true, stdio: 'ignore', env: options.env });
+  const run = (command: string, args: string[], env = options.env) => {
+    const child = options.spawnFn(command, args, { detached: true, stdio: 'ignore', env });
     child.unref();
     return child;
   };
   // Windows has no such shell, and no init to take the daemon over.
   if (options.platform !== 'win32') {
-    const shell = run('/bin/sh', ['-c', '"$0" "$@" &', process.execPath, script]);
+    const shell = run('/bin/sh', ['-c', LEAVE_BEHIND], {
+      ...options.env,
+      MCP_DAEMON_NODE: process.execPath,
+      MCP_DAEMON_SCRIPT: script,
+    });
     let failed = false;
     const over = new Promise<void>((resolve) => {
       shell.once('exit', () => resolve());

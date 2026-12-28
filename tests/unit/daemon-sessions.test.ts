@@ -503,10 +503,11 @@ describe('daemon launcher', () => {
     const spawnFn = spawning('exit', () => void answer());
     expect(await launchDaemon({ ...options, spawnFn, env: { X: '1' }, platform: 'linux' })).toBe(true);
     expect(spawnFn).toHaveBeenCalledTimes(1);
-    expect(spawnFn).toHaveBeenCalledWith('/bin/sh', ['-c', '"$0" "$@" &', process.execPath, 'daemon.js'], {
+    // Constant: no path is part of it.
+    expect(spawnFn).toHaveBeenCalledWith('/bin/sh', ['-c', expect.not.stringContaining('daemon.js')], {
       detached: true,
       stdio: 'ignore',
-      env: { X: '1' },
+      env: { X: '1', MCP_DAEMON_NODE: process.execPath, MCP_DAEMON_SCRIPT: 'daemon.js' },
     });
     expect((spawnFn.mock.results[0].value as ChildProcess).unref).toHaveBeenCalled();
   });
@@ -576,14 +577,16 @@ describe('daemon launcher', () => {
 });
 
 describe('daemon launcher, spawning for real', () => {
-  it('leaves the daemon running as no descendant of whoever started it', async () => {
+  it('leaves the daemon running as no descendant of whoever started it, with the environment meant for it', async () => {
     const dir = tempDir();
     const socketPath = join(dir, 'd.sock');
     const pidFile = join(dir, 'd.pid');
-    const daemonScript = join(dir, "it's a daemon.js"); // a name the shell must not take apart
+    const envFile = join(dir, 'env.json');
+    const daemonScript = join(dir, "it's a $HOME `daemon.js"); // a name the shell must not take apart
     writeFileSync(
       daemonScript,
-      `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      `require('fs').writeFileSync(${JSON.stringify(envFile)}, JSON.stringify(process.env));
+      require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
       setTimeout(() => process.exit(0), 20000);
       require('net').createServer((socket) => {
         socket.once('data', (data) => {
@@ -593,7 +596,12 @@ describe('daemon launcher, spawning for real', () => {
       }).listen(${JSON.stringify(socketPath)});`
     );
     try {
-      expect(await launchDaemon({ daemonScript, socketPath, pidFile })).toBe(true);
+      const env = { PATH: process.env.PATH, MINE: '$HOME "a" b' };
+      expect(await launchDaemon({ daemonScript, socketPath, pidFile, env })).toBe(true);
+      const { PATH, MINE, ...others } = JSON.parse(readFileSync(envFile, 'utf-8'));
+      expect({ PATH, MINE }).toEqual(env);
+      // Shells and systems add a few of their own.
+      expect(Object.keys(others).filter((name) => name.startsWith('MCP_'))).toEqual([]);
       const daemon = Number(readFileSync(pidFile, 'utf-8'));
       const ours = processTree(process.pid).map(({ pid }) => pid);
       expect(ours).toContain(process.pid);
