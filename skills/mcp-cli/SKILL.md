@@ -55,14 +55,23 @@ mcp-cli call github/list_issues '{"owner":"o","repo":"r"}' \
   missing fields come back `null` and are listed in `meta.missing`.
 - `--where` keeps the list items relevant to a topic; it may return none.
 - The full output is saved; `source.id` is its payload ID. What the tool said
-  beside its data is in `text`, or in the payload `textPayload.id`.
+  beside its data is in `text`, or when it is long in `textPayload`: its
+  beginning (`start`) and the command for the rest (`next`).
 
-Outputs over the size threshold come back as a payload ID instead of text:
+An output far over the size threshold (by more than half) is saved, and comes
+back as its beginning followed by one line: the file, the full size, and the
+command for the rest.
+
+```text
+[Output saved to <file> (31204 chars); 2000 shown. Next 10000: mcp-cli output read <id> 2000. ...]
+```
+
+Run that command to read on, or get at what you need without reading it all:
 
 ```bash
 mcp-cli output find <id> "text"             # search inside it
-mcp-cli output read <id> [offset] [length]  # read a page
 mcp-cli output shape <id> --want '...' --where '...'
+mcp-cli output read <id> [offset] [length]  # read a page
 ```
 
 Never `output read <id> 0 all` on a large payload unless you really need all of it.

@@ -22,6 +22,8 @@ export interface TextResult {
    * else, than it prints. A caller may go by the text or by the outputSchema.
    */
   alternative?: DataView;
+  /** Its tool's answers are always read in full: never to be stored in part. */
+  whole?: boolean;
 }
 
 /** Data to work on, and the part of the output that is not in it. */
@@ -105,9 +107,15 @@ function describePart(item: ContentItem, store: MediaStore): string | undefined 
  * A result for a reader that can only take text. Images, audio and binary
  * files are written to the store and named by path, links are listed, and
  * structured content the text does not already give follows it as JSON: a
- * part that cannot be shown is always mentioned, never dropped.
+ * part that cannot be shown is always mentioned, never dropped. `whole` is
+ * said of a tool listed in wholeOutputTools.
  */
-export function textResult(result: CallToolResult, store: MediaStore): TextResult {
+export function textResult(result: CallToolResult, store: MediaStore, whole = false): TextResult {
+  const reduced = reduce(result, store);
+  return whole ? { ...reduced, whole } : reduced;
+}
+
+function reduce(result: CallToolResult, store: MediaStore): TextResult {
   const { content, isError, structuredContent } = result;
   const described = new Map(
     content

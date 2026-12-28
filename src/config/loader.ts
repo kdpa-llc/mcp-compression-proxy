@@ -346,11 +346,17 @@ export type ConfigResult = {
   compressionFallbackBehavior?: CompressionFallbackBehavior;
   toolExposure?: ToolExposure;
   pinnedTools?: string[];
+  wholeOutputTools?: string[];
   shareIgnoreEnv?: string[];
   search?: SearchConfig;
   model?: ModelConfig;
   compressor?: CompressorConfig;
 } | null;
+
+/** Whether a tool's answers are always read in full, and so are never stored in part. */
+export function readsWhole(config: ConfigResult, serverName: string, toolName: string): boolean {
+  return matchesIgnorePattern(`${serverName}__${toolName}`, config?.wholeOutputTools ?? []);
+}
 
 /**
  * Load and aggregate server configuration from JSON files
@@ -377,6 +383,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
   let compressionFallbackBehavior: CompressionFallbackBehavior = 'original';
   let toolExposure: ToolExposure | undefined;
   let pinnedTools: string[] = [];
+  let wholeOutputTools: string[] = [];
   let shareIgnoreEnv: string[] = [];
   let search: SearchConfig | undefined;
   let model: ModelConfig | undefined;
@@ -428,6 +435,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     toolExposure = userConfig.toolExposure ?? toolExposure;
     backendMode = userConfig.backendMode ?? backendMode;
     pinnedTools = [...(userConfig.pinnedTools ?? [])];
+    wholeOutputTools = [...(userConfig.wholeOutputTools ?? [])];
     shareIgnoreEnv = [...(userConfig.shareIgnoreEnv ?? [])];
     search = userConfig.search ? { ...userConfig.search } : search;
     model = userConfig.model ? { ...userConfig.model } : model;
@@ -494,6 +502,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     toolExposure = projectConfig.toolExposure ?? toolExposure;
     backendMode = projectConfig.backendMode ?? backendMode;
     pinnedTools = [...pinnedTools, ...(projectConfig.pinnedTools ?? [])];
+    wholeOutputTools = [...wholeOutputTools, ...(projectConfig.wholeOutputTools ?? [])];
     shareIgnoreEnv = [...shareIgnoreEnv, ...(projectConfig.shareIgnoreEnv ?? [])];
     if (projectConfig.search) {
       search = { ...search, ...projectConfig.search };
@@ -570,8 +579,8 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     log(`[Config] Compression fallback behavior: ${compressionFallbackBehavior}`);
   }
 
-  if (toolExposure === 'lazy') {
-    log(`[Config] Tool exposure: lazy (${pinnedTools.length} pinned pattern(s))`);
+  if (toolExposure && toolExposure !== 'full') {
+    log(`[Config] Tool exposure: ${toolExposure} (${pinnedTools.length} pinned pattern(s))`);
   }
 
   if (model) {
@@ -601,6 +610,7 @@ export function loadJSONServers(context: ConfigContext = {}): ConfigResult {
     compressionFallbackBehavior,
     toolExposure,
     pinnedTools,
+    wholeOutputTools,
     shareIgnoreEnv,
     search,
     model,

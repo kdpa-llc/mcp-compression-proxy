@@ -226,7 +226,7 @@ export const serverConfigSchema = {
         payloadThreshold: {
           type: 'number',
           description:
-            'Character threshold for caching large tool outputs in private files. Default: 10000.',
+            'Size in characters from which a tool output counts as large. An output more than one and a half times as long is stored in a private file, and its beginning is returned with the call for the rest. Default: 10000.',
           minimum: 0,
           default: 10000,
         },
@@ -270,13 +270,19 @@ export const serverConfigSchema = {
     toolExposure: {
       type: 'string',
       description:
-        "How the native proxy presents backend tools. 'full' (default) lists every tool with its schema. 'lazy' lists only search_tools, get_tool and call_tool (plus pinnedTools), so schemas are loaded on demand like mcp-cli does.",
-      enum: ['full', 'lazy'],
+        "How the native proxy presents backend tools. 'full' (default) lists every tool with its schema, and the proxy's own tools. 'lazy' lists only search_tools, get_tool and call_tool (plus pinnedTools), so schemas are loaded on demand like mcp-cli does. 'auto' lists every tool and call_tool while the catalog is small, and what 'lazy' lists once it is not. What is not listed of the proxy's own tools is called through call_tool.",
+      enum: ['full', 'lazy', 'auto'],
     },
     pinnedTools: {
       type: 'array',
       description:
-        "Tool name patterns ('server__tool', wildcards allowed) still listed directly when toolExposure is 'lazy'.",
+        "Tool name patterns ('server__tool', wildcards allowed) still listed directly when toolExposure is 'lazy', or 'auto' over a large catalog.",
+      items: { type: 'string', minLength: 1 },
+    },
+    wholeOutputTools: {
+      type: 'array',
+      description:
+        "Tool name patterns ('server__tool', wildcards allowed) whose answers are returned whole however long they are, because they are always read in full: instructions, a document that was asked for. Shaping with want and where still works on them.",
       items: { type: 'string', minLength: 1 },
     },
     search: {
@@ -393,7 +399,7 @@ export type InheritEnv = boolean | string[];
 export type CompressionFallbackBehavior = 'original' | 'blank';
 
 /** How the native proxy presents backend tools. */
-export type ToolExposure = 'full' | 'lazy';
+export type ToolExposure = 'full' | 'lazy' | 'auto';
 
 /** Which clients of one daemon may share a backend. */
 export type ShareScope = 'session' | 'project' | 'global';
@@ -467,6 +473,7 @@ export type ServerConfigJSON = {
   compressionFallbackBehavior?: CompressionFallbackBehavior;
   toolExposure?: ToolExposure;
   pinnedTools?: string[];
+  wholeOutputTools?: string[];
   search?: SearchConfig;
   model?: ModelConfig;
   compressor?: CompressorConfig;

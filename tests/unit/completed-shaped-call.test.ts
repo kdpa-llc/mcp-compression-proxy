@@ -71,6 +71,7 @@ function cli(
     view: {
       current: async () => undefined,
       unusableConfig: () => undefined,
+      config: () => null,
       backends,
       catalog: {
         nameHint: async () => undefined,
@@ -227,7 +228,7 @@ describe('completed shaped calls preserve backend outcomes', () => {
     jest.spyOn(c.payloadStore, 'capture').mockImplementation((text, threshold) => {
       const captured = capture(text, threshold);
       if (++calls === 1) {
-        writeFileSync(captured.reference!.path, 'partial synthetic output');
+        writeFileSync(c.payloadStore.pathOf(captured.reference!.id), 'partial synthetic output');
         throw new Error('synthetic partial write');
       }
       return captured;

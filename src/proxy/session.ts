@@ -13,8 +13,14 @@ import {
 import { createHash } from 'crypto';
 import { readFileSync, writeFileSync } from 'fs';
 import { resolve } from 'path';
-import { matchesIgnorePattern } from '../config/loader.js';
-import { DEFAULT_PAYLOAD_THRESHOLD } from '../cli/payload-interceptor.js';
+import { matchesIgnorePattern, readsWhole } from '../config/loader.js';
+import {
+  DEFAULT_PAYLOAD_THRESHOLD,
+  excerptChars,
+  pagePosition,
+  storedAbove,
+  type OutputReader,
+} from '../cli/payload-interceptor.js';
 import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
 import { CallCancelledError } from '../mcp/client-manager.js';
 import type { CatalogTool } from '../mcp/tool-catalog.js';
@@ -22,7 +28,7 @@ import { callToolWithAuthRecovery, type CallOptions } from '../mcp/tool-call-exe
 import type { ToolPath } from '../mcp/tool-path.js';
 import { withNameHint } from '../mcp/unknown-tool.js';
 import type { LocalModel } from '../models/local-model.js';
-import { LAZY_KEPT_MANAGEMENT_TOOLS, MetaTools } from '../native/meta-tools.js';
+import { MetaTools, OWN_SERVER } from '../native/meta-tools.js';
 import { ToolSearch } from '../search/tool-search.js';
 import { UsageLog } from '../search/usage-log.js';
 import type { DisplayPolicy } from '../services/compression-cache.js';
@@ -49,6 +55,30 @@ export const DEFAULT_TOOLS_PAGE_SIZE = 100;
 const PREFIX = 'mcp-compression-proxy__';
 
 type ToolArgs = Record<string, unknown>;
+
+/**
+ * A client of this proxy reads a stored output with the proxy's own tools:
+ * by their names where they are listed, and else through call_tool.
+ */
+function outputReader(listed: boolean): OutputReader {
+  return {
+    read: (id, offset, all) => {
+      const args = { id, offset, ...(all ? { all: true } : {}) };
+      return listed
+        ? { tool: `${PREFIX}read_output`, arguments: args }
+        : { tool: `${PREFIX}call_tool`, arguments: { server: OWN_SERVER, tool: 'read_output', arguments: args } };
+    },
+    others: `${listed ? 'By the same id' : 'In the same call'}, find_output (query) searches it and shape_output (want, where) picks fields from it`,
+  };
+}
+
+/**
+ * In auto exposure every tool is listed while those lazy exposure would hide
+ * come to no more than this, as the backends define them. It is about what
+ * search_tools and get_tool cost to list, plus one search, one schema and the
+ * two calls they take: benchmarks/context has the numbers.
+ */
+export const AUTO_DIRECT_CHARS = 4000;
 
 function text(message: string, isError = false): CallToolResult {
   return { content: [{ type: 'text', text: message }], ...(isError ? { isError: true } : {}) };
@@ -136,6 +166,8 @@ export class ProxySession {
   private shown: Map<string, string> | undefined;
   /** Hears them each time, for a session that may have to take over from this one. */
   onShown?: (shown: Map<string, string>) => void;
+  /** Whether auto exposure lists every tool; undefined until it has to choose. */
+  private direct: boolean | undefined;
   private stopWatching: (() => void) | undefined;
   private closed = false;
   /** Requests the client is still waiting for. */
@@ -188,10 +220,15 @@ export class ProxySession {
       },
       payloadStore,
       threshold: () => this.payloadThreshold(),
+      reader: () => this.reader(),
       model: () => this.model()?.backend,
       embedder: () => this.model()?.embeddings,
       callBackend: (server, tool, args, call) => this.callAggregated(server, tool, args, call),
       executeText: (server, tool, args, call) => this.executeText(server, tool, args, call),
+      own: {
+        tools: () => this.visible([...managementTools(''), ...this.metaTools.definitions()]),
+        call: (name, args, call) => this.callTool(name, args, call),
+      },
     });
     // Anything unparseable or non-positive falls back rather than producing an
     // empty page forever.
@@ -256,11 +293,12 @@ export class ProxySession {
 
   /**
    * Index tool embeddings ahead of the first search. Lazy exposure searches on
-   * every discovery, so the first one should not pay for the whole catalog.
+   * every discovery, so the first one should not pay for the whole catalog;
+   * auto exposure may come to the same.
    */
   warmSearch(): void {
     const embeddings = this.model()?.embeddings;
-    if (!embeddings || this.view.config()?.toolExposure !== 'lazy') return;
+    if (!embeddings || (this.view.config()?.toolExposure ?? 'full') === 'full') return;
     this.view.catalog
       .list()
       .then((tools) => embeddings.warm(tools))
@@ -275,6 +313,41 @@ export class ProxySession {
 
   private payloadThreshold(): number {
     return this.view.config()?.cli?.payloadThreshold ?? DEFAULT_PAYLOAD_THRESHOLD;
+  }
+
+  /** How this client is told to read on in a stored output: only full exposure lists read_output. */
+  private reader(): OutputReader {
+    return outputReader((this.view.config()?.toolExposure ?? 'full') === 'full');
+  }
+
+  private pinned(name: string): boolean {
+    return matchesIgnorePattern(name, this.view.config()?.pinnedTools ?? []);
+  }
+
+  /** Tools without those excludeTools hides, which may be the proxy's own. */
+  private visible(tools: Tool[]): Tool[] {
+    const excluded = this.view.backends.getExcludePatterns();
+    return tools.filter((tool) => !matchesIgnorePattern(tool.name, excluded));
+  }
+
+  /**
+   * How the tools are listed: all of them with the proxy's own (full), only
+   * the discovery tools and the pinned ones (lazy), or all of them with
+   * call_tool alone (direct). Auto exposure chooses between the last two by
+   * what lazy would hide, once: a client that lists again rebuilds the prompt
+   * it had cached, so the choice is only ever given up for lazy, when servers
+   * that came later make the list a good deal longer, and never taken back.
+   */
+  private exposure(tools: CatalogTool[]): 'full' | 'lazy' | 'direct' {
+    const asked = this.view.config()?.toolExposure ?? 'full';
+    if (asked !== 'auto') return asked;
+    const hidden = tools.reduce((chars, { serverName, toolName, description, inputSchema }) => {
+      const name = `${serverName}__${toolName}`;
+      return this.pinned(name) ? chars : chars + JSON.stringify({ name, description, inputSchema }).length;
+    }, 0);
+    const limit = this.direct ? AUTO_DIRECT_CHARS * 1.5 : AUTO_DIRECT_CHARS;
+    this.direct = this.direct !== false && hidden <= limit;
+    return this.direct ? 'direct' : 'lazy';
   }
 
   private displayPolicy(): DisplayPolicy {
@@ -305,27 +378,32 @@ export class ProxySession {
   ): Promise<TextResult> {
     return textResult(
       await this.executeBackendTool(serverName, toolName, args, options),
-      this.services.payloadStore
+      this.services.payloadStore,
+      readsWhole(this.view.config(), serverName, toolName)
     );
   }
 
   /**
-   * A result with its large parts replaced by payload references. Text and
-   * embedded files count together, since both end up in the client's context;
-   * images and links pass through beside the reference.
+   * A result with its large parts stored, and in their place their beginning,
+   * their size and the call that returns the rest. A client shows its model
+   * either the content or the structured content, so both say all of that.
+   * Text and embedded files count together, since both end up in the client's
+   * context; images and links pass through beside them. A part is large when
+   * storing it pays, which is some way over the threshold.
    */
   private withinThreshold(result: CallToolResult): CallToolResult {
     const { payloadStore } = this.services;
-    const threshold = this.payloadThreshold();
+    const threshold = storedAbove(this.payloadThreshold());
+    const excerpt = { shown: excerptChars(this.payloadThreshold()), reader: this.reader() };
     const inline = inlineText(result);
     if (inline.length > threshold) {
       const data = structuredData(result);
       // The same data, but as JSON that can be shaped; an embedded file is not in it.
       const asJson = data?.relation === 'same' && !result.content.some((item) => item.type !== 'text' && isInlineText(item));
-      const text = payloadStore.capture(asJson ? JSON.stringify(data.value) : inline, 0);
+      const text = payloadStore.capture(asJson ? JSON.stringify(data.value) : inline, 0, excerpt);
       const kept =
         data?.relation === 'new'
-          ? payloadStore.capture(JSON.stringify(data.value), threshold)
+          ? payloadStore.capture(JSON.stringify(data.value), threshold, excerpt)
           : undefined;
       return {
         content: [
@@ -335,24 +413,27 @@ export class ProxySession {
         ],
         isError: result.isError,
         structuredContent: {
-          payload: text.reference,
-          ...(kept ? { structured: kept.reference ? { payload: kept.reference } : data?.value } : {}),
+          payload: text.stored,
+          ...(kept ? { structured: kept.stored ? { payload: kept.stored } : data?.value } : {}),
         },
       };
     }
-    if (result.structuredContent === undefined) return result;
-    const structured = payloadStore.capture(JSON.stringify(result.structuredContent), threshold);
-    if (!structured.reference) return result;
+    // Structured content that only repeats that text is as short as it is,
+    // however much longer JSON writes it, and is given whole with it.
+    const data = structuredData(result);
+    if (data?.relation !== 'new') return result;
+    const structured = payloadStore.capture(JSON.stringify(data.value), threshold, excerpt);
+    if (!structured.stored) return result;
     return {
       ...result,
       content: [...result.content, { type: 'text', text: structured.output }],
-      structuredContent: { payload: structured.reference },
+      structuredContent: { payload: structured.stored },
     };
   }
 
   /**
    * A backend call as a client sees it: excluded tools refused, large results
-   * replaced by a payload reference.
+   * stored unless the tool's answers are read whole.
    */
   private async callAggregated(
     serverName: string,
@@ -361,9 +442,8 @@ export class ProxySession {
     options: CallOptions | undefined
   ): Promise<CallToolResult> {
     try {
-      return this.withinThreshold(
-        await this.executeBackendTool(serverName, toolName, args, options)
-      );
+      const result = await this.executeBackendTool(serverName, toolName, args, options);
+      return readsWhole(this.view.config(), serverName, toolName) ? result : this.withinThreshold(result);
     } catch (error) {
       if (error instanceof CallCancelledError) {
         this.services.logger.info({ serverName, toolName }, 'Tool call cancelled by the client');
@@ -404,12 +484,12 @@ export class ProxySession {
    */
   private listed(tools: CatalogTool[]): Map<string, string> {
     const config = this.view.config();
-    const lazy = config?.toolExposure === 'lazy';
+    const exposure = this.exposure(tools);
     const listed = new Map<string, string>([
       [
         '',
         JSON.stringify([
-          config?.toolExposure,
+          exposure,
           config?.excludePatterns,
           config?.noCompressPatterns,
           config?.compressionFallbackBehavior,
@@ -417,8 +497,7 @@ export class ProxySession {
       ],
     ]);
     for (const { serverName, outputSchema: _notListed, ...tool } of tools) {
-      const name = `${serverName}__${tool.toolName}`;
-      if (lazy && !matchesIgnorePattern(name, config.pinnedTools ?? [])) continue;
+      if (exposure === 'lazy' && !this.pinned(`${serverName}__${tool.toolName}`)) continue;
       listed.set(serverName, `${listed.get(serverName) ?? ''}${JSON.stringify(tool)}\n`);
     }
     for (const [server, value] of listed) {
@@ -514,25 +593,19 @@ export class ProxySession {
       };
     });
 
-    const config = this.view.config();
-    const management = managementTools(liveStats);
-    // Lazy exposure lists a few discovery tools instead of every backend
-    // schema; pinnedTools keeps chosen backend tools listed directly.
-    const allTools =
-      config?.toolExposure === 'lazy'
-        ? [
-            ...this.metaTools.definitions('lazy'),
-            ...management.filter((tool) => LAZY_KEPT_MANAGEMENT_TOOLS.includes(tool.name)),
-            ...aggregatedTools.filter((tool) =>
-              matchesIgnorePattern(tool.name, config.pinnedTools ?? [])
-            ),
-          ]
-        : [...management, ...this.metaTools.definitions('full'), ...aggregatedTools];
+    // Lazy exposure lists three discovery tools instead of every backend
+    // schema; pinnedTools keeps chosen backend tools listed directly. What is
+    // not listed of the proxy's own is called through call_tool.
+    const exposure = this.exposure(backendTools);
+    const allTools = [
+      ...(exposure === 'full' ? managementTools(liveStats) : []),
+      ...this.metaTools.definitions(exposure),
+      ...(exposure === 'lazy' ? aggregatedTools.filter((tool) => this.pinned(tool.name)) : aggregatedTools),
+    ];
 
     // Backend tools are already filtered; this also lets excludeTools hide the
     // proxy's own management tools.
-    const excludePatterns = this.view.backends.getExcludePatterns();
-    const filteredTools = allTools.filter((tool) => !matchesIgnorePattern(tool.name, excludePatterns));
+    const filteredTools = this.visible(allTools);
 
     logger.debug(
       { count: filteredTools.length, excluded: allTools.length - filteredTools.length },
@@ -925,7 +998,7 @@ export class ProxySession {
     };
     try {
       const stats = await this.stats.getStats({ serverName, detailLevel });
-      return text(JSON.stringify(stats, null, 2));
+      return text(JSON.stringify(stats));
     } catch (error) {
       this.services.logger.error({ error, serverName }, 'Failed to compute stats');
       return text(`Error generating stats: ${errorMessage(error)}`, true);
@@ -940,7 +1013,9 @@ export class ProxySession {
       all?: boolean;
     };
     try {
-      return text(JSON.stringify(this.services.payloadStore.read(id, { offset, length, all }), null, 2));
+      const page = this.services.payloadStore.read(id, { offset, length, all });
+      // As it is: quoted as JSON, a page of JSON comes out a fifth longer.
+      return text(`${page.content}\n${pagePosition(page, this.reader())}`);
     } catch (error) {
       return thrown(error);
     }
@@ -960,7 +1035,7 @@ export class ProxySession {
         maxMatches,
         contextChars,
       });
-      return text(JSON.stringify(result, null, 2));
+      return text(JSON.stringify(result));
     } catch (error) {
       return thrown(error);
     }
@@ -979,14 +1054,16 @@ export class ProxySession {
           this.executeText(serverName, toolName, stepArgs, { signal: options.signal }),
         payloadStore,
         threshold,
-        (output, spec) => shapeAndStore(output, spec, payloadStore, threshold, this.model()?.backend),
+        (output, spec) =>
+          shapeAndStore(output, spec, payloadStore, threshold, this.model()?.backend, this.reader()),
         {
           signal: options.signal,
           onStep: (done, step) =>
             options.onProgress?.({ progress: done, total: steps.length, message: `Finished step ${step.id}` }),
+          reader: this.reader(),
         }
       );
-      return text(JSON.stringify(result, null, 2));
+      return text(JSON.stringify(result));
     } catch (error) {
       return thrown(error);
     }

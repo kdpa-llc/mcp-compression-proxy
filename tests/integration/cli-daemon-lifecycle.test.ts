@@ -114,8 +114,14 @@ describe('mcp-cli daemon lifecycle', () => {
     ]);
 
     expect(call.code).toBe(0);
-    const payloadId = call.stdout.match(/Payload ID: ([a-f0-9]+)/)?.[1];
+    // The beginning of the output, where it is, and the command for the rest.
+    const payloadId = call.stdout.match(
+      /^Si\n\[Output saved to \S+ \(\d+ chars\); 2 shown\. Rest: mcp-cli output read ([a-f0-9]+) 2\]/
+    )?.[1];
     expect(payloadId).toBeDefined();
+    const rest = await runCli(['output', 'read', payloadId!, '2']);
+    expect(JSON.parse(rest.stdout)).toMatchObject({ offset: 2, eof: true });
+    expect(JSON.parse(rest.stdout).content).toMatch(/^ngle tool executed successfully/);
 
     const found = await runCli([
       'output',

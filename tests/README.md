@@ -59,6 +59,7 @@ tests/
 │   ├── connector.test.ts                  # A client's sessions, one daemon after the other
 │   ├── daemon-sessions.test.ts            # Attaching, starting a daemon, its PID file
 │   ├── description-rewrite.test.ts        # describe next/review/apply, parameter rewrites
+│   ├── context-benchmark.test.ts          # Ceilings on the tool list and on reading a stored answer
 │   ├── discovery-benchmark.test.ts        # The frozen catalog, its measures, outside routers
 │   ├── env-expansion.test.ts              # ${VAR}, ${VAR:-default}, $${VAR}
 │   ├── env-inheritance.test.ts            # What backend servers inherit

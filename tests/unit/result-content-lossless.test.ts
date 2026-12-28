@@ -64,7 +64,7 @@ describe('a tool result', () => {
 
         const reduced = textResult(result, store);
         const stored = captureCallResult(reduced, store, 10).output;
-        const payloads = [...stored.matchAll(/Payload ID: (\w+)/g)].map(([, id]) => read(id));
+        const payloads = [...stored.matchAll(/mcp_output_(\w+)\.txt/g)].map(([, id]) => read(id));
         expect({ result, shown: missingFrom(reduced.output), stored: missingFrom([stored, ...payloads].join()) }).toEqual({
           result,
           shown: [],

@@ -3,6 +3,8 @@ import {
   DEFAULT_PAYLOAD_THRESHOLD,
   PayloadStore,
   interceptPayload,
+  pagePosition,
+  type OutputReader,
 } from '../../src/cli/payload-interceptor.js';
 import {
   existsSync,
@@ -43,7 +45,8 @@ describe('PayloadInterceptor', () => {
     const output = 'x'.repeat(501);
     const result = interceptPayload(output, 500);
 
-    expect(result).toMatch(/^Output saved to .*mcp_output_.*\.txt \(501 chars\)\. Payload ID: [a-f0-9]+\. Use find_output or read_output to inspect it \(with mcp-cli: output find, output read\)\.$/);
+    // Its beginning, then where it is, how long, and the command for the rest.
+    expect(result).toMatch(/^x{100}\n\[Output saved to .*mcp_output_([a-f0-9]+)\.txt \(501 chars\); 100 shown\. Rest: mcp-cli output read \1 100\]$/);
 
     // Extract file path and verify file exists with correct content
     const match = result.match(/Output saved to (.*?) \(/);
@@ -175,6 +178,84 @@ describe('PayloadInterceptor', () => {
       expect(first).toBe(second);
       const filePath = pathOf(first);
       expect(readFileSync(filePath, 'utf-8')).toBe(content);
+    });
+  });
+
+  describe('what stands in for a stored output', () => {
+    /** A reader that calls a tool, as an MCP client does. */
+    const reader: OutputReader = {
+      read: (id, offset, all) => ({ tool: 'read', arguments: { id, offset, ...(all ? { all } : {}) } }),
+      others: 'find takes the same id',
+    };
+
+    it('tells mcp-cli the beginning, the size, the file and the command for the rest', () => {
+      const store = new PayloadStore();
+      const output = 'abcdefghij'.repeat(60);
+      const captured = store.capture(output, 500);
+      const { id } = captured.reference!;
+      const next = `mcp-cli output read ${id} 100`;
+
+      // Only what reading, finding and shaping take.
+      expect(captured.reference).toEqual({ id, chars: 600 });
+      expect(captured.output).toBe(
+        `${output.slice(0, 100)}\n[Output saved to ${store.pathOf(id)} (600 chars); 100 shown. Rest: ${next}]`
+      );
+      expect(captured.stored).toEqual({ id, chars: 600, shown: 100, start: output.slice(0, 100), next });
+      expect(readFileSync(store.pathOf(id), 'utf-8')).toBe(output);
+      store.destroy();
+    });
+
+    it('names the call that returns the rest: at once up to two pages, else a page and the other ways', () => {
+      const store = new PayloadStore();
+      const said = (chars: number) => {
+        const { output, stored } = store.capture('x'.repeat(chars), 0, { shown: 10, reader });
+        const { id } = stored!;
+        return [output.replace(id, 'ID').slice(11), stored!.next, stored!.hint];
+      };
+
+      expect(said(10_010)).toEqual([
+        '[10 of 10010 chars shown. Rest: read {"id":"ID","offset":10}]',
+        { tool: 'read', arguments: { id: expect.any(String), offset: 10 } },
+        undefined,
+      ]);
+      expect(said(20_010)).toEqual([
+        '[10 of 20010 chars shown. Rest: read {"id":"ID","offset":10,"all":true}]',
+        { tool: 'read', arguments: { id: expect.any(String), offset: 10, all: true } },
+        undefined,
+      ]);
+      expect(said(20_011)).toEqual([
+        '[10 of 20011 chars shown. Next 10000: read {"id":"ID","offset":10}. find takes the same id]',
+        { tool: 'read', arguments: { id: expect.any(String), offset: 10 } },
+        'find takes the same id',
+      ]);
+      expect(store.capture('x'.repeat(30_000), 0).output).toMatch(
+        /; 0 shown\. Next 10000: mcp-cli output read \w+ 0\. mcp-cli output find and mcp-cli output shape take the same id\]$/
+      );
+      store.destroy();
+    });
+
+    it('does not cut a character in two, and shows nothing when asked to', () => {
+      const store = new PayloadStore();
+      const cut = store.capture(`ab${'😀'.repeat(4)}`, 0, { shown: 3, reader }).stored!;
+      expect(cut).toMatchObject({ shown: 2, start: 'ab', next: { arguments: { offset: 2 } } });
+
+      const { output, stored } = store.capture('abcdef', 0, { reader });
+      expect(output).toBe(`[0 of 6 chars shown. Rest: read {"id":"${stored!.id}","offset":0}]`);
+      expect(store.capture('abcdef', 0, { shown: 99, reader }).stored).toMatchObject({ shown: 6, start: 'abcdef' });
+      store.destroy();
+    });
+
+    it('says where a page lies, and how to get the next one', () => {
+      const store = new PayloadStore();
+      const { id } = store.capture('x'.repeat(25_000), 0).reference!;
+      const at = (offset: number) => pagePosition(store.read(id, { offset }), reader).replace(id, 'ID');
+
+      expect(at(0)).toBe('[0-10000 of 25000 chars. Rest: read {"id":"ID","offset":10000,"all":true}]');
+      expect(at(6000)).toBe('[6000-16000 of 25000 chars. Rest: read {"id":"ID","offset":16000}]');
+      expect(at(15_000)).toBe('[15000-25000 of 25000 chars]');
+      const long = store.capture('y'.repeat(40_000), 0).reference!;
+      expect(pagePosition(store.read(long.id), reader)).toContain('Next 10000: read');
+      store.destroy();
     });
   });
 
@@ -351,11 +432,11 @@ describe('PayloadInterceptor', () => {
       jest.useFakeTimers({ now: Date.now() - 10_000 });
       try {
         const notice = theirs.capture('the same notice', 1).reference!;
-        utimesSync(notice.path, new Date(), new Date());
+        utimesSync(theirs.pathOf(notice.id), new Date(), new Date());
         expect(ours.read(notice.id).content).toBe('the same notice');
         jest.advanceTimersByTime(1000);
         const older = ours.capture('first data', 1).reference!;
-        utimesSync(older.path, new Date(), new Date());
+        utimesSync(ours.pathOf(older.id), new Date(), new Date());
         jest.advanceTimersByTime(1000);
 
         theirs.capture('the same notice', 1);
@@ -375,14 +456,14 @@ describe('PayloadInterceptor', () => {
       try {
         const [notice, other] = ['the same notice', 'other data'].map((text) => earlier.capture(text, 1).reference!);
         const anHourAgo = Date.now() / 1000 - 3600;
-        for (const { path } of [notice, other]) utimesSync(path, anHourAgo, anHourAgo);
+        for (const { id } of [notice, other]) utimesSync(earlier.pathOf(id), anHourAgo, anHourAgo);
 
         const store = new PayloadStore(options);
         store.capture('the same notice', 1);
         store.capture('first data', 1);
         store.capture('second data', 1);
         expect(store.read(notice.id).content).toBe('the same notice');
-        expect(existsSync(other.path)).toBe(false);
+        expect(existsSync(earlier.pathOf(other.id))).toBe(false);
       } finally {
         rmSync(directory, { recursive: true, force: true });
       }
@@ -400,12 +481,12 @@ describe('PayloadInterceptor', () => {
         const { path: picture } = ours.saveMedia(Buffer.from('picture').toString('base64'), 'image/png');
         age(picture, 30);
         const oldest = theirs.capture('stored by another process', 1).reference!;
-        age(oldest.path, 20);
+        age(ours.pathOf(oldest.id), 20);
         const older = ours.capture('first data', 1).reference!;
-        age(older.path, 10);
+        age(ours.pathOf(older.id), 10);
 
         const newest = ours.capture('second data', 1).reference!;
-        const kept = [picture, oldest.path, older.path, newest.path].map((path) => existsSync(path));
+        const kept = [picture, ...[oldest, older, newest].map(({ id }) => ours.pathOf(id))].map((path) => existsSync(path));
         expect(kept).toEqual([true, false, true, true]);
       } finally {
         rmSync(directory, { recursive: true, force: true });

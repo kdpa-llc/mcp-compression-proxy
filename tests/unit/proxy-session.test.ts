@@ -233,6 +233,50 @@ describe('ProxySession', () => {
       expect(await signal()).toBe(1);
     });
 
+    it('lists every tool in auto exposure while the catalog is small, and gives that up only once', async () => {
+      const { client, servers, signal } = await watching({
+        config: { toolExposure: 'auto', pinnedTools: ['docs__*'] },
+      });
+      const names = async () => (await client.listTools()).tools.map((entry) => entry.name);
+      const discovery = [`${P}search_tools`, `${P}get_tool`, `${P}call_tool`, 'docs__read'];
+      // Of the proxy's own, only the tool the others are reached through.
+      expect(await names()).toEqual([`${P}call_tool`, 'docs__read', 'web__open']);
+
+      // Longer than it may start with, but not by enough to change the list for.
+      servers.web = [tool('open', 'x'.repeat(4500))];
+      expect(await signal()).toBe(1);
+      expect(await names()).toEqual([`${P}call_tool`, 'docs__read', 'web__open']);
+
+      // A good deal longer: what lazy exposure lists.
+      servers.more = [tool('big', 'x'.repeat(2000))];
+      expect(await signal()).toBe(1);
+      expect(await names()).toEqual(discovery);
+
+      // And never back, or a client would rebuild its prompt each time.
+      delete servers.more;
+      servers.web = [tool('open', 'Open.')];
+      expect(await signal()).toBe(0);
+      expect(await names()).toEqual(discovery);
+    });
+
+    it('starts auto exposure with the discovery tools over a large catalog, not counting pinned tools', async () => {
+      const servers = { docs: [tool('read', 'x'.repeat(5000))], web: [tool('open', 'Open.')] };
+      const large = await start({ servers, config: { toolExposure: 'auto' } });
+      expect((await large.client.listTools()).tools.map((entry) => entry.name)).toEqual([
+        `${P}search_tools`,
+        `${P}get_tool`,
+        `${P}call_tool`,
+      ]);
+
+      // A pinned tool is listed either way, so it does not weigh on the choice.
+      const pinned = await start({ servers, config: { toolExposure: 'auto', pinnedTools: ['docs__read'] } });
+      expect((await pinned.client.listTools()).tools.map((entry) => entry.name)).toEqual([
+        `${P}call_tool`,
+        'docs__read',
+        'web__open',
+      ]);
+    });
+
     it('does not start watching for a client that left while its first listing was made', async () => {
       const { client, session, backends, watched } = await watching();
       const { withClient } = backends;
@@ -386,9 +430,8 @@ describe('ProxySession', () => {
     it('lists only discovery tools and pinned tools in lazy exposure', async () => {
       const { client } = await start({ config: { toolExposure: 'lazy', pinnedTools: ['web__*'] } });
       const names = (await client.listTools()).tools.map((entry) => entry.name);
-      expect(names).toEqual(
-        expect.arrayContaining([`${P}search_tools`, `${P}get_tool`, `${P}read_output`, 'web__fetch'])
-      );
+      // Nothing else of the proxy's own: every definition listed is paid for in every session.
+      expect(names).toEqual([`${P}search_tools`, `${P}get_tool`, `${P}call_tool`, 'web__fetch']);
       expect(names).not.toContain('fs__read_file');
       expect(names).not.toContain(`${P}get_uncompressed_tools`);
     });
@@ -433,16 +476,122 @@ describe('ProxySession', () => {
       expect(backends.calls).toHaveLength(1);
     });
 
-    it('replaces a large result with a payload reference', async () => {
-      const big = 'x'.repeat(200);
+    it('gives the beginning of a large result, its size and the call for the rest, in both forms', async () => {
+      const big = Array.from({ length: 40 }, (_, line) => `line ${line}`).join('\n');
       const { call, payloads } = await start({
         config: { cli: { payloadThreshold: 50 } },
         respond: () => ({ content: [{ type: 'text', text: big }] }),
       });
       const result = await call('web__fetch', {});
-      const payload = (result.structuredContent as { payload: { id: string } }).payload;
-      expect(textOf(result)).toContain('Payload ID');
-      expect(payloads.read(payload.id, { all: true }).content).toBe(big);
+      const { payload } = result.structuredContent as {
+        payload: { id: string; next: { tool: string; arguments: Record<string, unknown> } };
+      };
+      const { id, next } = payload;
+
+      // A client shows its model one of the two, so neither is a bare pointer.
+      expect(payload).toEqual({
+        id,
+        chars: big.length,
+        shown: 10,
+        start: big.slice(0, 10),
+        next: { tool: `${P}read_output`, arguments: { id, offset: 10 } },
+      });
+      expect(textOf(result)).toBe(
+        `${big.slice(0, 10)}\n[10 of ${big.length} chars shown. Rest: ${P}read_output {"id":"${id}","offset":10}]`
+      );
+      expect(payloads.read(id, { all: true }).content).toBe(big);
+
+      // The call it names returns the rest as it is, and says that this is the end.
+      const rest = textOf(await call(next.tool, next.arguments));
+      expect(rest).toBe(`${big.slice(10)}\n[10-${big.length} of ${big.length} chars]`);
+    });
+
+    it('returns an answer whole when storing it would not pay, or its tool is read in full', async () => {
+      const items = { items: Array.from({ length: 40 }, (_, id) => ({ id, title: `t${id}` })) };
+      let answer = 'x'.repeat(75);
+      let repeated: { result: string } | undefined;
+      const { call, setConfig } = await start({
+        config: { cli: { payloadThreshold: 50 } },
+        respond: () => ({
+          content: [{ type: 'text', text: answer }],
+          ...(repeated ? { structuredContent: repeated } : {}),
+        }),
+      });
+      // Half as long again as the limit: a pointer and a second call cost more.
+      const near = await call('web__fetch');
+      expect(textOf(near)).toBe(answer);
+      expect(near).not.toHaveProperty('structuredContent');
+
+      // The same text as structured content is no longer, though JSON writes it so.
+      answer = 'a "b"\n'.repeat(12);
+      repeated = { result: answer };
+      expect(JSON.stringify(repeated).length).toBeGreaterThan(75);
+      expect(await call('web__fetch')).toMatchObject({
+        content: [{ type: 'text', text: answer }],
+        structuredContent: repeated,
+      });
+      repeated = undefined;
+
+      answer = JSON.stringify(items);
+      expect((await call('web__fetch')).structuredContent).toHaveProperty('payload');
+      setConfig({ wholeOutputTools: ['web__*'] });
+      expect(textOf(await call('web__fetch'))).toBe(answer);
+      expect(textOf(await call(`${P}call_tool`, { server: 'web', tool: 'fetch' }))).toBe(answer);
+      const steps = [{ id: 'a', server: 'web', tool: 'fetch' }];
+      const [step] = JSON.parse(textOf(await call(`${P}run_script`, { steps }))).steps;
+      expect(step).toEqual({ id: 'a', server: 'web', tool: 'fetch', output: answer });
+
+      // Only those tools, and what they return can still be shaped.
+      expect((await call('fs__read_file')).structuredContent).toHaveProperty('payload');
+      const shaped = JSON.parse(
+        textOf(await call(`${P}call_tool`, { server: 'web', tool: 'fetch', where: 't7', limit: 1 }))
+      );
+      expect(shaped).toMatchObject({ data: [{ id: 7, title: 't7' }], source: { chars: answer.length } });
+    });
+
+    it("reaches the proxy's own tools through call_tool where they are not listed", async () => {
+      const big = 'word '.repeat(60);
+      const own = 'mcp-compression-proxy';
+      const { call } = await start({
+        config: { toolExposure: 'lazy', cli: { payloadThreshold: 50 } },
+        exclude: [`${P}stats`],
+        respond: () => ({ content: [{ type: 'text', text: big }] }),
+      });
+      const result = await call(`${P}call_tool`, { server: 'web', tool: 'fetch' });
+      const { payload } = result.structuredContent as {
+        payload: { id: string; next: { tool: string; arguments: Record<string, unknown> } };
+      };
+      // read_output is not listed here, so the rest is asked of the tool that is.
+      const read = { server: own, tool: 'read_output', arguments: { id: payload.id, offset: 10 } };
+      expect(payload.next).toEqual({ tool: `${P}call_tool`, arguments: read });
+      expect(textOf(result)).toBe(
+        `${big.slice(0, 10)}\n[10 of 300 chars shown. Rest: ${P}call_tool ${JSON.stringify(read)}]`
+      );
+      expect(textOf(await call(payload.next.tool, payload.next.arguments))).toBe(
+        `${big.slice(10)}\n[10-300 of 300 chars]`
+      );
+
+      // The others are listed and described on request, less any that are excluded.
+      const listed = JSON.parse(textOf(await call(`${P}get_tool`, { server: own })));
+      const names = listed.tools.map((entry: { tool: string }) => entry.tool);
+      expect(names).toEqual(
+        expect.arrayContaining(['run_script', 'find_output', 'shape_output', 'suggest_tool', 'expand_tool'])
+      );
+      expect(names).toHaveLength(19);
+      expect(names).not.toContain('stats');
+      const described = JSON.parse(textOf(await call(`${P}get_tool`, { server: own, tool: 'find_output' })));
+      expect(described.inputSchema.required).toEqual(['id', 'query']);
+
+      const found = await call(`${P}call_tool`, {
+        server: own,
+        tool: `${P}find_output`,
+        arguments: { id: payload.id, query: 'word', maxMatches: 1 },
+        want: { totalChars: 'integer', truncated: 'boolean' },
+      });
+      expect(JSON.parse(textOf(found)).data).toEqual({ totalChars: 300, truncated: true });
+      expect((await call(`${P}call_tool`, { server: own, tool: 'stats' })).isError).toBe(true);
+      // A name that worked before still does, listed or not.
+      expect(textOf(await call(`${P}read_output`, { id: payload.id, length: 4 }))).toMatch(/^word\n\[0-4 of 300/);
     });
 
     it('reports failures, excluded tools and malformed names as tool errors', async () => {
@@ -682,10 +831,13 @@ describe('ProxySession', () => {
       const { call, payloads } = await start();
       const saved = payloads.capture('alpha beta gamma'.repeat(10), 10).reference as { id: string };
 
-      const read = JSON.parse(textOf(await call(`${P}read_output`, { id: saved.id, length: 5 })));
-      expect(read.content).toBe('alpha');
-      const found = JSON.parse(textOf(await call(`${P}find_output`, { id: saved.id, query: 'gamma' })));
-      expect(found.matches.length).toBeGreaterThan(0);
+      const read = textOf(await call(`${P}read_output`, { id: saved.id, length: 5 }));
+      expect(read).toBe(`alpha\n[0-5 of 160 chars. Rest: ${P}read_output {"id":"${saved.id}","offset":5}]`);
+      const found = textOf(await call(`${P}find_output`, { id: saved.id, query: 'gamma' }));
+      expect(JSON.parse(found).matches.length).toBeGreaterThan(0);
+      // Answers a model reads are not indented.
+      expect(found).not.toContain('\n');
+      expect(textOf(await call(`${P}stats`, {}))).not.toContain('\n');
 
       expect((await call(`${P}read_output`, { id: 'missing' })).isError).toBe(true);
       expect((await call(`${P}find_output`, { id: 'missing', query: 'x' })).isError).toBe(true);
@@ -852,8 +1004,14 @@ describe('ProxySession', () => {
       const large = await call('web__fetch');
       expect(large.content[0]).toEqual({ type: 'text', text: 'Found rows' });
       expect(large.content).toHaveLength(2);
-      const { payload } = large.structuredContent as { payload: { id: string } };
-      expect(JSON.parse(payloads.read(payload.id, { all: true }).content).rows).toHaveLength(50);
+      const { payload } = large.structuredContent as { payload: { id: string; start: string } };
+      const stored = payloads.read(payload.id, { all: true }).content;
+      expect(JSON.parse(stored).rows).toHaveLength(50);
+      // Whichever of the two a client shows, it has the beginning and the next call.
+      expect(payload).toMatchObject({ chars: stored.length, shown: 20, start: stored.slice(0, 20) });
+      expect(textOf({ content: [large.content[1]] })).toBe(
+        `${payload.start}\n[20 of ${stored.length} chars shown. Rest: ${P}read_output {"id":"${payload.id}","offset":20}]`
+      );
     });
 
     it.each([

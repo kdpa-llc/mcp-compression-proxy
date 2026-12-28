@@ -59,7 +59,7 @@ describe('CliRequests', () => {
   });
 
   it("lists, searches, describes and calls the tools of the shell's own project", async () => {
-    const { ask } = setup(mockConfig({ cli: { payloadThreshold: 20 } }));
+    const { ask } = setup(mockConfig({ cli: { payloadThreshold: 10 }, wholeOutputTools: ['mock__tool_002'] }));
 
     const tools = (await ask('tools')).result as { count: number; tools: Array<{ tool: string; description: string }> };
     expect(tools.count).toBe(3);
@@ -77,7 +77,7 @@ describe('CliRequests', () => {
     expect((await ask('info', { server: 'mok', tool: 'tool_001' })).error?.message).toContain("Did you mean 'mock'?");
     const wrong = (await ask('call', { server: 'mock', tool: 'tool001' })).result as { output: string; isError: boolean };
     expect(wrong.isError).toBe(true);
-    expect((await ask('payload-read', { id: /ID: (\w+)/.exec(wrong.output)?.[1], all: true })).result).toMatchObject({
+    expect((await ask('payload-read', { id: /output read (\w+)/.exec(wrong.output)?.[1], all: true })).result).toMatchObject({
       content: expect.stringMatching(/\nDid you mean 'tool_001'/),
     });
 
@@ -90,6 +90,11 @@ describe('CliRequests', () => {
       matches: unknown[];
     };
     expect(matches.matches.length).toBe(1);
+
+    // A tool whose answers are read in full is not stored, however long.
+    const whole = (await ask('call', { server: 'mock', tool: 'tool_002' })).result as { payload?: unknown };
+    expect(whole).toMatchObject({ output: 'tool_002 executed successfully' });
+    expect(whole.payload).toBeUndefined();
   }, 20000);
 
   it('lists one server without waiting for the others, and says how many there are', async () => {

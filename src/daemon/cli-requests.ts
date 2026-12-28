@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { DEFAULT_PAYLOAD_THRESHOLD } from '../cli/payload-interceptor.js';
-import { matchesIgnorePattern } from '../config/loader.js';
+import { matchesIgnorePattern, readsWhole } from '../config/loader.js';
 import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
 import { CallCancelledError } from '../mcp/client-manager.js';
 import type { UnavailableServer } from '../mcp/tool-catalog.js';
@@ -525,7 +525,7 @@ export class CliRequests {
     const result = await withNameHint(cli.view.catalog, serverName, toolName, () =>
       callToolWithAuthRecovery(cli.view.backends, logger, serverName, toolName, args, options)
     );
-    return textResult(result, this.options.services.payloadStore);
+    return textResult(result, this.options.services.payloadStore, readsWhole(cli.view.config(), serverName, toolName));
   }
 
   private async describe(

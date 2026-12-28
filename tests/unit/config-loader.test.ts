@@ -295,7 +295,7 @@ describe('Config Loader', () => {
 
       expect(await problem({ mcpServers: [], toolExposure: 'eager' })).toBe(
         `Invalid server configuration in ${join(process.cwd(), 'servers.json')}:\n` +
-          '  - /toolExposure: must be one of "full", "lazy"\n    Found: "eager"'
+          '  - /toolExposure: must be one of "full", "lazy", "auto"\n    Found: "eager"'
       );
       expect(await problem({ mcpServers: [], toolExposur: 'lazy' })).toContain(
         `root: has an unknown field "toolExposur". Did you mean 'toolExposure'`
@@ -714,6 +714,7 @@ describe('Config Loader', () => {
       const userConfig = {
         toolExposure: 'lazy',
         pinnedTools: ['user__tool'],
+        wholeOutputTools: ['user__docs'],
         search: { limit: 10, learnFromUsage: true },
         model: { provider: 'needle', command: '/user/python', timeout: 30 },
         compressor: { url: 'http://user/v1', model: 'small' },
@@ -721,6 +722,7 @@ describe('Config Loader', () => {
       };
       const projectConfig = {
         pinnedTools: ['project__tool'],
+        wholeOutputTools: ['project__*'],
         search: { limit: 5 },
         model: { provider: 'needle', command: '/project/python' },
         compressor: { url: 'http://project/v1', model: 'large' },
@@ -740,6 +742,7 @@ describe('Config Loader', () => {
       expect(result).toEqual(expect.objectContaining({
         toolExposure: 'lazy',
         pinnedTools: ['user__tool', 'project__tool'],
+        wholeOutputTools: ['user__docs', 'project__*'],
         search: { limit: 5, learnFromUsage: true },
         model: { provider: 'needle', command: '/project/python', timeout: 30 },
         compressor: { url: 'http://project/v1', model: 'large' },
@@ -852,8 +855,27 @@ describe('Config Loader', () => {
 
       expect(result?.toolExposure).toBeUndefined();
       expect(result?.pinnedTools).toEqual([]);
+      expect(result?.wholeOutputTools).toEqual([]);
       expect(result?.model).toBeUndefined();
       expect(result?.compressor).toBeUndefined();
+    });
+
+    it.each([
+      ['auto', ['[Config] Tool exposure: auto (1 pinned pattern(s))']],
+      ['full', []],
+    ])('reads toolExposure %s, and says so when it is not the default', async (toolExposure, said) => {
+      writeFileSync(join(testDir, 'servers.json'), JSON.stringify({
+        toolExposure,
+        pinnedTools: ['plain__read'],
+        mcpServers: [{ name: 'plain', command: 'npx' }],
+      }));
+
+      const lines: string[] = [];
+      const { loadJSONServers } = await importLoader();
+      const result = loadJSONServers({ log: (line: string) => lines.push(line) });
+
+      expect(result?.toolExposure).toBe(toolExposure);
+      expect(lines.filter((line) => line.includes('Tool exposure'))).toEqual(said);
     });
 
     it('uses maxConnectionAgeSeconds as a legacy soft-age alias', async () => {
