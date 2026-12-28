@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess, type SpawnOptions } from 'child_process';
+import { execFileSync, spawn, type ChildProcess, type SpawnOptions } from 'child_process';
 import { readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { isDaemonRunning } from '../cli/ipc-client.js';
 import { settledWithin } from '../utils/settled-within.js';
@@ -22,6 +22,41 @@ export function isAlive(pid: number): boolean {
   }
 }
 
+/** What a running process was started with; undefined where the system does not say. */
+function commandOf(pid: number): string | undefined {
+  try {
+    return readFileSync(`/proc/${pid}/cmdline`, 'utf-8');
+  } catch {
+    // Not Linux.
+  }
+  try {
+    // -ww: all of it, however long.
+    return execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], {
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 1000,
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether a running process is a daemon, as far as can be told. One that was
+ * killed leaves its PID behind, and the number goes to another program in time:
+ * after a restart, and in a container whenever it starts anew. Taken for the
+ * daemon, that program would keep every new one from starting.
+ */
+function runsDaemon(pid: number): boolean {
+  const command = commandOf(pid);
+  return !command || /daemon\.[jt]s\b/.test(command);
+}
+
+/** Whether a PID is that of a daemon which is still there. */
+export function isDaemon(pid: number): boolean {
+  return isAlive(pid) && runsDaemon(pid);
+}
+
 /** The process a PID file names; undefined when there is none to read. */
 function holderOf(pidFile: string): number | undefined {
   try {
@@ -32,10 +67,19 @@ function holderOf(pidFile: string): number | undefined {
   }
 }
 
-/** Whether the PID file names a process that is still there. */
-function held(pidFile: string): boolean {
-  const holder = holderOf(pidFile);
-  return holder !== undefined && isAlive(holder);
+/**
+ * Tells, each time it is asked, whether a daemon that is still there holds the
+ * PID file. What a process runs takes a program to find out, so that is looked
+ * up once.
+ */
+function holderWatch(pidFile: string): () => boolean {
+  let known: { pid: number; daemon: boolean } | undefined;
+  return () => {
+    const pid = holderOf(pidFile);
+    if (pid === undefined || !isAlive(pid)) return false;
+    if (known?.pid !== pid) known = { pid, daemon: runsDaemon(pid) };
+    return known.daemon;
+  };
 }
 
 /** Far longer than the lock is ever needed: whoever left it was killed holding it. */
@@ -83,7 +127,7 @@ export function claimPidFile(
 ): Promise<{ claimed: boolean; died?: number }> {
   return exclusively(pidFile, () => {
     const holder = holderOf(pidFile);
-    if (holder !== undefined && holder !== pid && isAlive(holder)) return { claimed: false };
+    if (holder !== undefined && holder !== pid && isDaemon(holder)) return { claimed: false };
     rmSync(pidFile, { force: true });
     writeFileSync(pidFile, String(pid), { flag: 'wx', mode: 0o600 });
     return { claimed: true, died: holder };
@@ -157,11 +201,12 @@ export async function launchDaemon(options: {
   platform?: NodeJS.Platform;
 }): Promise<boolean> {
   const deadline = Date.now() + (options.timeoutMs ?? 15_000);
+  const held = holderWatch(options.pidFile);
   let started = false;
   let claimed = false;
   while (Date.now() < deadline) {
     if (await isDaemonRunning(options.socketPath)) return true;
-    if (held(options.pidFile)) {
+    if (held()) {
       // It is starting, or on its way out. Before it is gone, one more daemon
       // would only find the file taken and exit.
       claimed = started;

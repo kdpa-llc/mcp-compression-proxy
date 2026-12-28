@@ -6,8 +6,8 @@
 import { afterEach, beforeEach, describe, expect, it } from '@jest/globals';
 import { spawn } from 'child_process';
 import { once } from 'events';
-import { existsSync, readFileSync, writeFileSync } from 'fs';
-import { join } from 'path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { dirname, join } from 'path';
 import { createInterface } from 'readline';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -67,6 +67,23 @@ describe('the daemon, when what started it is killed with all its processes', ()
     expect(killTree(command.pid as number)).toEqual([command.pid]);
     await gone;
     expect(await profile.run('daemon', 'status')).toContain(`Daemon running (PID ${daemon},`);
+  }, 60_000);
+});
+
+describe('the PID that a killed daemon has left behind', () => {
+  it('is no obstacle once it belongs to another program, which is left alone', async () => {
+    const other = spawn(process.execPath, ['-e', 'setInterval(() => undefined, 1000)', profile.root], { stdio: 'ignore' });
+    const pidFile = join(profile.root, 'st/daemon.pid');
+    try {
+      mkdirSync(dirname(pidFile));
+      writeFileSync(pidFile, String(other.pid));
+      expect(await profile.run('daemon', 'stop')).toContain(`The last one (PID ${other.pid}) never shut down`);
+      expect(await profile.run('tools')).toContain('mock/tool_000');
+      expect(profile.daemonPid()).not.toBe(other.pid);
+      expect(isAlive(other.pid as number)).toBe(true);
+    } finally {
+      other.kill('SIGKILL');
+    }
   }, 60_000);
 });
 
@@ -144,6 +161,9 @@ describe('the clients of a daemon that goes away', () => {
     const [command, ...args] = profile.proxy;
     const proxy = spawn(command, args, { env: profile.env, stdio: ['pipe', 'pipe', 'pipe'] });
     const exited = once(proxy, 'exit');
+    const silent = join(profile.root, 'daemon.js');
+    writeFileSync(silent, 'setInterval(() => undefined, 1000);');
+    const another = spawn(process.execPath, [silent], { stdio: 'ignore' });
     let log = '';
     proxy.stderr.on('data', (chunk: Buffer) => (log += chunk.toString()));
     try {
@@ -154,8 +174,8 @@ describe('the clients of a daemon that goes away', () => {
       ask(1, 'tools/call');
       await answered;
       await killDaemon();
-      // As long as a process that is there holds the PID file, no daemon starts.
-      writeFileSync(join(profile.root, 'st/daemon.pid'), String(process.pid));
+      // As long as a daemon that is there holds the PID file, no other one starts.
+      writeFileSync(join(profile.root, 'st/daemon.pid'), String(another.pid));
       ask(2, 'tools/call');
       await until(() => log.includes('Daemon connection closed'), 'the proxy to notice');
 
@@ -164,6 +184,7 @@ describe('the clients of a daemon that goes away', () => {
       expect(proxy.exitCode).toBe(0);
     } finally {
       proxy.kill('SIGKILL');
+      another.kill('SIGKILL');
       writeFileSync(join(profile.root, 'st/daemon.pid'), '');
     }
   }, 60_000);

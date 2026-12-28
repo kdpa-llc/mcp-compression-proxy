@@ -11,7 +11,7 @@ import {
   getDaemonRuntimePaths,
   type DaemonRuntimePaths,
 } from './runtime-paths.js';
-import { isAlive, launchDaemon, removeDaemonFiles } from '../daemon/launcher.js';
+import { isAlive, isDaemon, launchDaemon, removeDaemonFiles } from '../daemon/launcher.js';
 import { LogReader } from '../daemon/log-file.js';
 import { asksForHelp, asksForVersion } from '../proxy/command-line.js';
 import { VERSION } from '../version.js';
@@ -135,17 +135,17 @@ async function stopDaemon(runtimePaths: DaemonRuntimePaths): Promise<boolean> {
     return false;
   }
 
-  if (!isAlive(pid)) {
+  if (!isDaemon(pid)) {
     // Its files stay for the next daemon, which says in the log how it ended.
     console.log(`Daemon is not running. The last one (PID ${pid}) never shut down; see its log.`);
     return false;
   }
 
-  // A PID alone is not proof this is our daemon: if it died without cleaning
-  // up, the OS may have recycled the number for an unrelated process, and
-  // signalling that would kill something we do not own. Only trust the PID
-  // when the daemon also answers on its socket. One that a client has started
-  // this moment does so shortly.
+  // Not proof yet that this is our daemon: if it died without cleaning up, the
+  // number may have gone to one that serves another directory, and signalling
+  // that would take the tools of its clients. Only trust the PID when the
+  // daemon also answers on its socket. One that a client has started this
+  // moment does so shortly.
   if (!(await launchDaemon({ ...runtimePaths, timeoutMs: 5000 }))) {
     await removeDaemonFiles(pid, runtimePaths);
     console.log('Daemon was not running (stale PID file cleaned up).');

@@ -1,5 +1,5 @@
 import { describe, it, expect, jest, afterEach, beforeEach } from '@jest/globals';
-import type { ChildProcess, SpawnOptions } from 'child_process';
+import childProcess, { type ChildProcess, type SpawnOptions } from 'child_process';
 import { EventEmitter } from 'events';
 import net from 'net';
 import { PassThrough } from 'stream';
@@ -312,6 +312,22 @@ describe('connectToDaemon', () => {
   });
 });
 
+const DAEMON = 'node /package/dist/cli/daemon.js';
+
+/** Have the system tell what each process runs, the way macOS does; undefined where it does not say. */
+function commandsAre(command: (pid: number) => string | undefined) {
+  const read = fs.readFileSync;
+  jest.spyOn(fs, 'readFileSync').mockImplementation(((path: string, encoding: 'utf-8') => {
+    if (path.startsWith('/proc/')) throw new Error('ENOENT');
+    return read(path, encoding);
+  }) as typeof read);
+  return jest.spyOn(childProcess, 'execFileSync').mockImplementation((_ps, args) => {
+    const said = command(Number((args as string[]).at(-1)));
+    if (said === undefined) throw new Error('ps: not found');
+    return `${said}\n`;
+  });
+}
+
 describe('the PID file', () => {
   let dir: string;
   let pidFile: string;
@@ -324,12 +340,14 @@ describe('the PID file', () => {
     rmSync(dir, { recursive: true, force: true });
   });
   const named = () => readFileSync(pidFile, 'utf-8');
-  /** Every process but these is gone. */
-  const onlyAlive = (...pids: number[]) =>
+  /** Every process but these daemons is gone. */
+  const onlyAlive = (...pids: number[]) => {
+    commandsAre(() => DAEMON);
     jest.spyOn(process, 'kill').mockImplementation((pid) => {
       if (pids.includes(pid as number)) return true;
       throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
     });
+  };
 
   it('is claimed once, and taken over from a dead daemon, which it names', async () => {
     onlyAlive(41, 42);
@@ -384,24 +402,39 @@ describe('the PID file', () => {
     expect(readdirSync(dir)).toEqual(['daemon.pid']);
   });
 
-  it('counts as taken by a process that may not be signalled', async () => {
+  it('counts as taken by a process that may not be signalled, unless it is another program', async () => {
     writeFileSync(pidFile, '777');
     jest.spyOn(process, 'kill').mockImplementation(() => {
       throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
     });
+    let command: string | undefined;
+    const ps = commandsAre(() => command);
+    // Not known, and so it may be one.
     expect(await claimPidFile(pidFile, 1)).toEqual({ claimed: false });
+    command = DAEMON;
+    expect(await claimPidFile(pidFile, 1)).toEqual({ claimed: false });
+    command = 'vim /notes/daemon.json';
+    expect(await claimPidFile(pidFile, 1)).toEqual({ claimed: true, died: 777 });
+    expect(ps).toHaveBeenLastCalledWith('ps', ['-ww', '-o', 'command=', '-p', '777'], expect.anything());
   });
 
-  it('does not count as taken by a dead process that nobody has collected', async () => {
+  it('is judged on Linux by what /proc says: a dead process that nobody has collected holds nothing', async () => {
     const read = fs.readFileSync;
-    let state = 'S';
+    const proc = { stat: '778 (node (x)) S 1 778 778 0', cmdline: 'node\0/package/dist/cli/daemon.js\0' };
     jest.spyOn(process, 'kill').mockReturnValue(true);
     jest.spyOn(fs, 'readFileSync').mockImplementation(((path: string, encoding: 'utf-8') =>
-      path === '/proc/778/stat' ? `778 (node (x)) ${state} 1 778 778 0` : read(path, encoding)) as typeof read);
-    writeFileSync(pidFile, '778');
-    expect(await claimPidFile(pidFile, 1)).toEqual({ claimed: false });
-    state = 'Z';
-    expect(await claimPidFile(pidFile, 1)).toEqual({ claimed: true, died: 778 });
+      proc[/^\/proc\/778\/(stat|cmdline)$/.exec(path)?.[1] as keyof typeof proc] ?? read(path, encoding)) as typeof read);
+    const ps = jest.spyOn(childProcess, 'execFileSync');
+    const claim = () => {
+      writeFileSync(pidFile, '778');
+      return claimPidFile(pidFile, 1);
+    };
+    expect(await claim()).toEqual({ claimed: false });
+    proc.cmdline = 'vim\0notes\0';
+    expect(await claim()).toEqual({ claimed: true, died: 778 });
+    Object.assign(proc, { stat: '778 (node (x)) Z 1 778 778 0', cmdline: '' });
+    expect(await claim()).toEqual({ claimed: true, died: 778 });
+    expect(ps).not.toHaveBeenCalled();
   });
 
   it('is not claimed where it cannot be written, and the reason is passed on', async () => {
@@ -490,6 +523,7 @@ describe('daemon launcher', () => {
 
   it('starts none while a living one holds the PID file, and one when it is gone', async () => {
     writeFileSync(options.pidFile, '4242');
+    const ps = commandsAre(() => DAEMON);
     const looks = holderGoneAfter(3);
     let looked = 0;
     const spawnFn = spawning('exit', () => {
@@ -499,6 +533,22 @@ describe('daemon launcher', () => {
     expect(await launchDaemon({ ...options, spawnFn })).toBe(true);
     expect(looked).toBe(4);
     expect(spawnFn).toHaveBeenCalledTimes(1);
+    expect(ps).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts one at once when a killed daemon has left a PID that is another program by now', async () => {
+    writeFileSync(options.pidFile, '4242');
+    const ps = commandsAre(() => 'node /elsewhere/server.js');
+    const looks = holderGoneAfter(Infinity);
+    let looked = 0;
+    const spawnFn = spawning('exit', () => {
+      looked = looks.mock.calls.length;
+      setTimeout(() => void answer(), 120);
+    });
+    expect(await launchDaemon({ ...options, spawnFn })).toBe(true);
+    expect(looked).toBe(1);
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+    expect(ps).toHaveBeenCalledTimes(1);
   });
 
   it('only waits, without a script, for a daemon that others start', async () => {
@@ -512,6 +562,7 @@ describe('daemon launcher', () => {
   it('gives up on a daemon that never answers, and at once on one that is gone again', async () => {
     expect(await launchDaemon({ ...options, spawnFn: spawning('exit', () => undefined), timeoutMs: 200 })).toBe(false);
 
+    commandsAre(() => DAEMON);
     holderGoneAfter(2);
     const spawnFn = spawning('exit', () => writeFileSync(options.pidFile, '4242'));
     // Far longer than this test may take.
