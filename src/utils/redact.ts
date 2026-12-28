@@ -72,36 +72,68 @@ function hide(text: string, secrets: string[]): string {
   }, text);
 }
 
-/**
- * The same failure without these values in its message, stack or cause: an
- * error of the same class, since callers tell failures apart by that. One
- * that does not mention them is returned as it is.
- */
-export function redactError(error: unknown, secrets: string[], seen = new Set<unknown>()): unknown {
-  if (typeof error === 'string') return hide(error, secrets);
-  if (typeof error !== 'object' || error === null) return error;
-  if (seen.has(error)) return '[circular]';
-  seen.add(error);
+/** Further down than anything worth reading, and well short of what a stack can hold. */
+const MAX_DEPTH = 50;
+/** Not always an error's own: a DOMException works these out itself, and refuses to for a copy. */
+const ERROR_PARTS = ['name', 'message', 'code', 'stack', 'cause'] as const;
 
-  const { message, stack, cause } = error as Error;
-  if (typeof message !== 'string') return error;
-  const safe = {
-    message: hide(message, secrets),
-    // A DOMException works these out itself, and refuses to for a copy.
-    name: (error as Error).name,
-    code: (error as NodeJS.ErrnoException).code,
-    stack: stack === undefined ? undefined : hide(stack, secrets),
-    cause: redactError(cause, secrets, seen),
+/**
+ * The same failure without these values in anything it carries - its message,
+ * stack and cause, the errors an AggregateError stands for, the data a server
+ * sent along: an error of the same class, since callers tell failures apart by
+ * that. One that does not mention them is returned as it is.
+ */
+export function redactError(error: unknown, secrets: string[]): unknown {
+  const cleaned = new Map<object, unknown>();
+
+  const clean = (value: unknown, depth: number): unknown => {
+    if (typeof value === 'string') return hide(value, secrets);
+    if (typeof value !== 'object' || value === null) return value;
+    if (cleaned.has(value)) return cleaned.get(value);
+    if (depth > MAX_DEPTH) return HIDDEN;
+    // What it holds may lead back to it.
+    cleaned.set(value, '[circular]');
+    const safe = cleanParts(value, (part) => clean(part, depth + 1));
+    cleaned.set(value, safe);
+    return safe;
   };
-  if (safe.message === message && safe.stack === stack && safe.cause === cause) return error;
-  const copy = Object.create(Object.getPrototypeOf(error));
-  for (const key of Reflect.ownKeys(error)) {
+
+  return clean(error, 0);
+}
+
+/** An object with all it holds cleaned: a copy, or itself when there was nothing to hide. */
+function cleanParts(value: object, clean: (part: unknown) => unknown): object {
+  if (Array.isArray(value)) {
+    const items = value.map((item) => clean(item));
+    return items.some((item, index) => item !== value[index]) ? items : value;
+  }
+
+  const prototype = Object.getPrototypeOf(value);
+  const isError = typeof (value as Error).message === 'string';
+  // Anything else, such as a socket, may not survive being copied.
+  if (!isError && prototype !== Object.prototype && prototype !== null) return value;
+
+  const copy = Object.create(prototype);
+  let changed = false;
+  const put = (key: PropertyKey, part: unknown, how: PropertyDescriptor = {}) => {
+    const safe = clean(part);
+    // The keys of an error are its class's; those of data may be anything.
+    const safeKey = isError ? key : (clean(key) as PropertyKey);
+    changed ||= safe !== part || safeKey !== key;
+    Object.defineProperty(copy, safeKey, { ...how, value: safe, configurable: true, writable: true });
+  };
+
+  for (const key of Reflect.ownKeys(value)) {
+    const property = Object.getOwnPropertyDescriptor(value, key) as PropertyDescriptor;
     // A frozen error passes its frozen properties on, which could not be replaced.
-    Object.defineProperty(copy, key, { ...Object.getOwnPropertyDescriptor(error, key), configurable: true });
+    if (property.get) Object.defineProperty(copy, key, { ...property, configurable: true });
+    else put(key, property.value, { enumerable: property.enumerable });
   }
-  for (const [key, value] of Object.entries(safe)) {
-    if (value === undefined) continue;
-    Object.defineProperty(copy, key, { value, configurable: true, writable: true });
+  if (isError) {
+    for (const key of ERROR_PARTS) {
+      const part = (value as Error & { code?: unknown })[key];
+      if (part !== undefined) put(key, part);
+    }
   }
-  return copy;
+  return changed ? copy : value;
 }

@@ -1,4 +1,5 @@
 import { describe, it, expect } from '@jest/globals';
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { connectionSecrets, redactError } from '../../src/utils/redact.js';
 
 describe('connectionSecrets', () => {
@@ -79,6 +80,53 @@ describe('redactError', () => {
     const circular = new Error('refused tok-123');
     circular.cause = circular;
     expect(redactError(circular, ['tok-123'])).toMatchObject({ message: 'refused [hidden]', cause: '[circular]' });
+  });
+
+  it('hides them in the errors an AggregateError stands for', () => {
+    // How Node reports a host whose every address refused, with no message of its own.
+    const inner = [new Error('connect ::1 with tok-123'), new Error('connect 127.0.0.1')];
+    const shown = redactError(new AggregateError(inner), ['tok-123']) as AggregateError;
+    expect(shown).toBeInstanceOf(AggregateError);
+    expect(shown.errors).toMatchObject([{ message: 'connect ::1 with [hidden]' }, { message: 'connect 127.0.0.1' }]);
+    expect(shown.errors[1]).toBe(inner[1]);
+    expect(Object.keys(shown)).toEqual([]);
+    expect(inner[0].message).toContain('tok-123');
+  });
+
+  it('hides them in the data a server sent along, names included', () => {
+    const data = { request: { headers: ['Bearer tok-123'], tries: 3, body: null }, 'https://h/?k=tok-123': 'refused' };
+    const shown = redactError(new McpError(ErrorCode.InternalError, 'failed', data), ['tok-123']) as McpError;
+    expect(shown).toBeInstanceOf(McpError);
+    expect(shown).toMatchObject({ code: ErrorCode.InternalError, message: 'MCP error -32603: failed' });
+    expect(shown.data).toEqual({
+      request: { headers: ['Bearer [hidden]'], tries: 3, body: null },
+      'https://h/?k=[hidden]': 'refused',
+    });
+    expect(JSON.stringify(data)).toContain('tok-123');
+  });
+
+  it('copies what is met twice once', () => {
+    const cause = new Error('refused tok-123');
+    const shown = redactError(new AggregateError([cause, cause], 'failed', { cause }), ['tok-123']) as AggregateError;
+    expect(shown.errors[0]).toMatchObject({ message: 'refused [hidden]' });
+    expect(shown.errors[1]).toBe(shown.errors[0]);
+    expect(shown.cause).toBe(shown.errors[0]);
+  });
+
+  it('gives up on data nested without end', () => {
+    const deep = JSON.parse('['.repeat(100_000) + '"tok-123"' + ']'.repeat(100_000));
+    const shown = redactError(Object.assign(new Error('failed'), { data: deep }), ['tok-123']) as { data: unknown };
+    expect(JSON.stringify(shown.data)).toMatch(/^\[+"\[hidden\]"\]+$/);
+  });
+
+  it('leaves alone what it could not copy', () => {
+    const url = new URL('https://host.example/?k=tok-123');
+    const plain = { list: [1, { url }], none: undefined };
+    const error = Object.assign(new Error('refused tok-123'), { plain });
+    Object.defineProperty(error, 'asked', { get: () => 'later', enumerable: true });
+    const shown = redactError(error, ['tok-123']) as typeof error;
+    expect(shown.plain).toBe(plain);
+    expect(shown).toMatchObject({ message: 'refused [hidden]', asked: 'later' });
   });
 
   it('works on errors without a stack and on plain text', () => {
