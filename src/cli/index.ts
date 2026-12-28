@@ -86,7 +86,7 @@ Usage:
                                         Install the mcp-cli skill for your agent
   mcp-cli doctor                       Check config and backend health
   mcp-cli daemon start                 Start the background daemon
-  mcp-cli daemon stop                  Stop the daemon
+  mcp-cli daemon stop                  Stop the daemon until a command or client needs it
   mcp-cli daemon restart               Restart the daemon
   mcp-cli daemon status                Show daemon status
   mcp-cli daemon logs [-n N] [-f]      Show daemon logs (default: last 50)

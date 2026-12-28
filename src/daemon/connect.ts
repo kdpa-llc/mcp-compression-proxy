@@ -1,7 +1,8 @@
 import { isDaemonRunning } from '../cli/ipc-client.js';
-import { attachToDaemon, type BridgeOptions, type BridgeResult } from './bridge.js';
+import { attachToDaemon, type AttachOptions, type AttachResult } from './bridge.js';
 
-export interface ConnectOptions extends BridgeOptions {
+export interface ConnectOptions extends AttachOptions {
+  socketPath: string;
   /** Start a daemon when none answers; without it, a missing daemon is a failure. */
   launch?: () => Promise<boolean>;
   /** How long to wait for a daemon making way for this version to exit. */
@@ -9,9 +10,9 @@ export interface ConnectOptions extends BridgeOptions {
   isRunning?: (socketPath: string) => Promise<boolean>;
 }
 
-/** No daemon listening: the socket is missing, or left behind by a dead one. */
+/** No daemon listening: the socket is missing, or its daemon is dead or just ending. */
 function noDaemon(reason: string): boolean {
-  return /ENOENT|ECONNREFUSED/.test(reason);
+  return /ENOENT|ECONNREFUSED|ECONNRESET|EPIPE|closed before/.test(reason);
 }
 
 /**
@@ -20,7 +21,7 @@ function noDaemon(reason: string): boolean {
  * still serving sessions, a daemon that will not start - is reported, and
  * the caller runs its backends itself.
  */
-export async function connectToDaemon(options: ConnectOptions): Promise<BridgeResult> {
+export async function connectToDaemon(options: ConnectOptions): Promise<AttachResult> {
   const first = await attachToDaemon(options);
   if (first.attached || !options.launch || !(first.stopping || noDaemon(first.reason))) {
     return first;
@@ -34,8 +35,9 @@ export async function connectToDaemon(options: ConnectOptions): Promise<BridgeRe
     }
   }
 
-  if (!(await options.launch())) {
-    return { attached: false, reason: 'The daemon did not start; see its log' };
+  const started = await options.launch().catch((error: Error) => error);
+  if (started !== true) {
+    return { attached: false, reason: `The daemon did not start; ${started ? started.message : 'see its log'}` };
   }
   return attachToDaemon(options);
 }

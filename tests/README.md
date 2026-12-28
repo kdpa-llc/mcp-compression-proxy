@@ -36,6 +36,7 @@ tests/
 │   ├── growing-server.js      # Gains a tool per call, and announces it
 │   ├── stubborn-server.js     # Does not stop when its input ends
 │   ├── multi-tool-server.js   # N tools; paginates, carries annotations, echoes JSON, answers late
+│   ├── own-client.js          # An MCP client in a process of its own, to be killed
 │   ├── fake-router.js         # A tool router for benchmarks/discovery
 │   └── fake-model-bridge.js   # Stand-in for python/needle_bridge.py
 ├── fixtures/
@@ -55,6 +56,8 @@ tests/
 │   ├── compression-sampler.test.ts        # Host-LLM compression via sampling
 │   ├── config-loader.test.ts
 │   ├── config-schema.test.ts              # Validates servers.json.example too
+│   ├── connector.test.ts                  # A client's sessions, one daemon after the other
+│   ├── daemon-sessions.test.ts            # Attaching, starting a daemon, its PID file
 │   ├── description-rewrite.test.ts        # describe next/review/apply, parameter rewrites
 │   ├── discovery-benchmark.test.ts        # The frozen catalog, its measures, outside routers
 │   ├── env-expansion.test.ts              # ${VAR}, ${VAR:-default}, $${VAR}
@@ -67,6 +70,7 @@ tests/
 │   ├── meta-tools.test.ts                 # search/get/call/suggest/shape/audit tools
 │   ├── openai-compressor.test.ts          # Compressor endpoint
 │   ├── output-shaper.test.ts              # --want / --where
+│   ├── relay.test.ts                      # What passes between a client and its sessions
 │   ├── line-splitter.test.ts              # Lines from sockets, characters kept whole
 │   ├── live-calls.test.ts                 # Time limits, cancellation, progress over real MCP
 │   ├── result-content.test.ts             # Every kind of tool result as text
@@ -83,6 +87,7 @@ tests/
 │   ├── client-gone.test.ts                   # The proxy exits when its client just disappears
 │   ├── cli-daemon-lifecycle.test.ts          # ⭐ Drives the built mcp-cli binary
 │   ├── cli-search.test.ts                    # Search, exclusion, shaping, suggest, describe, install-skill
+│   ├── daemon-survival.test.ts               # Clients and the daemon, each killed under the other
 │   ├── lazy-mode.test.ts                     # Native proxy with toolExposure: lazy
 │   ├── live-tools.test.ts                    # tools/list_changed, from a server and from servers.json
 │   ├── compression-session-integration.test.ts

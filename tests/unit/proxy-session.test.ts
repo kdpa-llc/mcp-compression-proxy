@@ -241,6 +241,28 @@ describe('ProxySession', () => {
       expect(watched()).toBe(false);
     });
 
+    it('takes over from a lost session, with news only if the tools are not those that one showed', async () => {
+      const lost = await watching();
+      let shown = new Map<string, string>();
+      lost.session.onShown = (tools) => (shown = tools);
+      await lost.client.listTools();
+      lost.servers.docs = [tool('read', 'Read a file.')];
+      expect(await lost.signal()).toBe(1);
+      expect([...shown.keys()]).toEqual(['', 'docs', 'web']);
+
+      for (const [docs, news] of [['Read a file.', 0], ['Read.', 1]] as const) {
+        const { session, servers, signal, watched } = await watching();
+        servers.docs = [tool('read', docs)];
+        const announce = jest.spyOn(session.server, 'sendToolListChanged');
+        await session.resume(shown);
+        expect(announce).toHaveBeenCalledTimes(news);
+        expect(watched()).toBe(true);
+        expect(await signal()).toBe(0);
+        servers.docs = [];
+        expect(await signal()).toBe(1);
+      }
+    });
+
     it('survives a client that has gone', async () => {
       const { client, session, servers, signal, logger } = await watching();
       await client.listTools();
