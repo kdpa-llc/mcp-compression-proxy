@@ -52,8 +52,8 @@ const HANGUP_GRACE_MS = 3000;
  */
 export class Connector {
   private own: OwnBackends | undefined;
-  /** When its sessions were lost. */
-  private readonly losses: number[] = [];
+  /** When its sessions were lost, within the last minute. */
+  private losses: number[] = [];
   private ending: Promise<void> | undefined;
 
   constructor(private readonly options: ConnectorOptions) {}
@@ -107,13 +107,16 @@ export class Connector {
   /** A session to go on with; undefined when the client needs none. */
   private async next(relay: Relay): Promise<Session | undefined> {
     const { options } = this;
-    this.losses.push(Date.now());
+    const recent = () => this.losses.filter((at) => Date.now() - at < LOSSES_WITHIN_MS);
+    this.losses = [...recent(), Date.now()];
+    // Growing with every session that is lost right after it was found.
+    const first = FIRST_PAUSE_MS * 2 ** Math.max(0, this.losses.length - MOST_LOSSES);
     // Its own backends end a session only for good.
-    for (let pause = FIRST_PAUSE_MS; !this.own && !relay.done; pause = Math.min(pause * 2, LONGEST_PAUSE_MS)) {
+    for (let pause = first; !this.own && !relay.done; pause = Math.min(pause * 2, LONGEST_PAUSE_MS)) {
       const { wanting, resume } = relay;
-      const recent = this.losses.filter((at) => Date.now() - at < LOSSES_WITHIN_MS);
+      // A client that waits for nothing may ask again, but not without a pause.
       const found: AttachResult =
-        wanting && recent.length >= MOST_LOSSES
+        recent().length >= MOST_LOSSES && (wanting || pause === first)
           ? { attached: false, reason: `It went away ${MOST_LOSSES} times within a minute` }
           : await connectToDaemon({ ...options, resume, launch: wanting ? options.relaunch : undefined });
       if (found.attached) return found;

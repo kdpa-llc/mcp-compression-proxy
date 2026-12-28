@@ -175,6 +175,32 @@ describe('Connector', () => {
     await connector.stop();
   });
 
+  it('pauses, longer each time, while a daemon takes a client only to drop it', async () => {
+    jest.spyOn(Math, 'random').mockReturnValue(0.5);
+    const asked: number[] = [];
+    const server = net.createServer((socket) => {
+      readLine(socket).then(
+        () => {
+          asked.push(Date.now());
+          socket.end('{"type":"attached","session":"dropped"}\n');
+        },
+        () => undefined
+      );
+    });
+    running.add({ kill: async () => void server.close() });
+    server.listen(socketPath);
+    await once(server, 'listening');
+    const { connector, relaunch, backends } = connecting();
+    await connector.start();
+    while (asked.length < 5) await new Promise((resolve) => setTimeout(resolve, 10));
+    // Losing two within a minute is no reason yet. A timer may be a little early.
+    expect(asked[3] - asked[2]).toBeGreaterThanOrEqual(95);
+    expect(asked[4] - asked[3]).toBeGreaterThanOrEqual(195);
+    expect(relaunch).not.toHaveBeenCalled();
+    expect(backends.run).not.toHaveBeenCalled();
+    await connector.stop();
+  });
+
   it('serves the client itself after losing one daemon after the other', async () => {
     let current = await daemon('1');
     const relaunch = jest.fn(async () => {
