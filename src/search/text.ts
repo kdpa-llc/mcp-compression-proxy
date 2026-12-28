@@ -76,25 +76,52 @@ for (const group of SYNONYM_GROUPS) {
   }
 }
 
-/** Split identifiers and prose into raw lower-case words. */
+const NOT_ASCII = /[\u0080-\uffff]/;
+
+/** Latin letters without their marks, so that "ação", "acao" and "ＡＣＡＯ" are one word. */
+function withoutMarks(text: string): string {
+  return text
+    .normalize('NFKD')
+    .replace(/(?<=[\p{Script=Latin}0-9])\p{M}+/gu, '')
+    .normalize('NFC');
+}
+
+/** Split identifiers and prose, in any language, into raw lower-case words. */
 export function splitWords(text: string): string[] {
   return (
-    text
+    (NOT_ASCII.test(text) ? withoutMarks(text) : text)
       // Acronym plurals stay whole: PRs, URLs, IDs.
       .replace(/\b([A-Z]{2,})s\b/g, (_match, acronym: string) => `${acronym.toLowerCase()}s`)
       // camelCase and PascalCase boundaries: getFileContents -> get File Contents
       .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
       .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
       .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .filter((word) => word.length > 0)
+      .match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu) ?? []
+  );
+}
+
+/** Text in a script that puts no spaces between words, or, as Korean, attaches endings to them. */
+const UNSPACED =
+  /([\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Hangul}\p{scx=Thai}\p{scx=Lao}\p{scx=Khmer}\p{scx=Myanmar}]+)/u;
+
+/** Where words cannot be told apart, every two neighbouring characters stand for one. */
+function searchWords(text: string): string[] {
+  const words = splitWords(text);
+  if (!NOT_ASCII.test(text)) return words;
+  return words.flatMap((word) =>
+    // The parts at odd places are what the pattern matched.
+    word.split(UNSPACED).flatMap((part, at) => {
+      const characters = [...part];
+      if (at % 2 === 0 || characters.length === 1) return part ? [part] : [];
+      return characters.slice(1).map((character, before) => characters[before] + character);
+    })
   );
 }
 
 /** Search tokens: split, stop words dropped, expanded, stemmed, canonicalised. */
 export function tokenize(text: string): string[] {
   const tokens: string[] = [];
-  for (const word of splitWords(text)) {
+  for (const word of searchWords(text)) {
     if (STOPWORDS.has(word)) continue;
     for (const expanded of EXPANSIONS[word] ?? [word]) {
       const stemmed = stem(expanded);
