@@ -58,7 +58,7 @@ describe('CompressionPersistence', () => {
         ],
       ]);
 
-      await persistence.save(cache);
+      persistence.save(cache, cache);
       const loaded = await persistence.load();
 
       expect(loaded.size).toBe(2);
@@ -88,7 +88,7 @@ describe('CompressionPersistence', () => {
         ['fs\0read', { compressed: 'Read.', compressedAt: '2026-09-23T00:00:00.000Z' }],
       ]);
 
-      await persistence.save(cache);
+      persistence.save(cache, cache);
       const loaded = await persistence.load();
 
       expect(loaded.get('gh\0list_issues')).toEqual(cache.get('gh\0list_issues'));
@@ -106,7 +106,7 @@ describe('CompressionPersistence', () => {
         ['server\0tool', { compressed: 'Test', compressedAt: '2024-01-01T00:00:00.000Z' }],
       ]);
 
-      await persistence.save(cache);
+      persistence.save(cache, cache);
 
       const stat = await fs.stat(testCacheDir);
       expect(stat.isDirectory()).toBe(true);
@@ -156,7 +156,7 @@ describe('CompressionPersistence', () => {
         ],
       ]);
 
-      await persistence.save(cache);
+      persistence.save(cache, cache);
       const loaded = await persistence.load();
 
       expect(loaded.get('server-with-dash\0tool_with_underscore')).toEqual({
@@ -168,28 +168,57 @@ describe('CompressionPersistence', () => {
     it('should handle empty cache', async () => {
       const cache = new Map();
 
-      await persistence.save(cache);
+      persistence.save(cache, cache);
       const loaded = await persistence.load();
 
       expect(loaded.size).toBe(0);
     });
 
-    it('should overwrite existing cache file', async () => {
-      const cache1 = new Map([
-        ['server1\0tool1', { compressed: 'Version 1', compressedAt: '2024-01-01T00:00:00.000Z' }],
-      ]);
-      const cache2 = new Map([
-        ['server2\0tool2', { compressed: 'Version 2', compressedAt: '2024-01-02T00:00:00.000Z' }],
-      ]);
+    it('changes only what changed here, and says what the file holds then', async () => {
+      const entry = (compressed: string) => ({ compressed, compressedAt: '2024-01-01T00:00:00.000Z' });
+      const start = new Map([['srv\0read', entry('Read.')], ['srv\0write', entry('Write.')]]);
+      persistence.save(start, start);
 
-      await persistence.save(cache1);
-      await persistence.save(cache2);
+      // Meanwhile another proxy adds one tool, and has another made anew.
+      persistence.save(new Map(), new Map([['srv\0list', entry('List.')], ['srv\0write', undefined]]));
 
-      const loaded = await persistence.load();
+      const saved = persistence.save(
+        new Map([...start, ['srv\0move', entry('Move.')]]),
+        new Map([['srv\0move', entry('Move.')], ['srv\0read', undefined]])
+      );
+      expect([...saved.keys()]).toEqual(['srv\0list', 'srv\0move']);
+      expect([...(await persistence.load()).entries()]).toEqual([...saved.entries()]);
+    });
 
-      expect(loaded.size).toBe(1);
-      expect(loaded.get('server2\0tool2')).toBeDefined();
-      expect(loaded.get('server1\0tool1')).toBeUndefined();
+    it('does not bring back what was cleared by another proxy', async () => {
+      const entry = { compressed: 'Read.', compressedAt: '2024-01-01T00:00:00.000Z' };
+      const start = new Map([['srv\0read', entry]]);
+      persistence.save(start, start);
+      await persistence.clear();
+      expect([...persistence.save(start, new Map([['srv\0list', entry]])).keys()]).toEqual(['srv\0list']);
+    });
+
+    it.each(['{"version":1,"compress', JSON.stringify({ version: 999, compressions: [] })])(
+      'replaces a file nobody can read with all that is known here: %s',
+      async (content) => {
+        await fs.mkdir(testCacheDir, { recursive: true });
+        await fs.writeFile(persistence.getCacheFilePath(), content);
+        const entry = { compressed: 'Read.', compressedAt: '2024-01-01T00:00:00.000Z' };
+        const known = new Map([['srv\0read', entry], ['srv\0list', entry]]);
+        persistence.save(known, new Map([['srv\0list', entry]]));
+        expect([...(await persistence.load()).keys()]).toEqual([...known.keys()]);
+      }
+    );
+
+    it('keeps the file to its user', async () => {
+      persistence.save(new Map(), new Map());
+      expect((await fs.stat(persistence.getCacheFilePath())).mode & 0o777).toBe(0o600);
+    });
+
+    it('reports a file it cannot write', async () => {
+      await fs.mkdir(persistence.getCacheFilePath(), { recursive: true });
+      expect(() => persistence.save(new Map(), new Map())).toThrow();
+      expect(mockLogger.error).toHaveBeenCalledWith(expect.anything(), 'Failed to save cache to disk');
     });
   });
 
@@ -199,7 +228,7 @@ describe('CompressionPersistence', () => {
         ['server\0tool', { compressed: 'Test', compressedAt: '2024-01-01T00:00:00.000Z' }],
       ]);
 
-      await persistence.save(cache);
+      persistence.save(cache, cache);
 
       const cacheFile = persistence.getCacheFilePath();
       const content = await fs.readFile(cacheFile, 'utf-8');
@@ -213,7 +242,7 @@ describe('CompressionPersistence', () => {
         ['server\0tool', { compressed: 'Test', compressedAt: '2024-01-01T00:00:00.000Z' }],
       ]);
 
-      await persistence.save(cache);
+      persistence.save(cache, cache);
 
       const cacheFile = persistence.getCacheFilePath();
       const content = await fs.readFile(cacheFile, 'utf-8');
@@ -260,7 +289,7 @@ describe('CompressionPersistence', () => {
         ['server\0tool', { compressed: 'Test', compressedAt: '2024-01-01T00:00:00.000Z' }],
       ]);
 
-      await persistence.save(cache);
+      persistence.save(cache, cache);
 
       const cacheFile = persistence.getCacheFilePath();
       let exists = true;

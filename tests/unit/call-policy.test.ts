@@ -41,7 +41,7 @@ describe('call policy at dispatch', () => {
     const dir = mkdtempSync(join(tmpdir(), 'proxy-call-policy-'));
     const persistence = {
       load: jest.fn(async () => new Map()),
-      save: jest.fn(async () => undefined),
+      save: jest.fn((entries: unknown) => entries),
       clear: jest.fn(async () => undefined),
       getCacheFilePath: () => join(dir, 'cache.json'),
     };

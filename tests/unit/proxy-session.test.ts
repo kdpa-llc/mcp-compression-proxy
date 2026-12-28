@@ -49,10 +49,14 @@ interface StartOptions {
   pageSize?: number;
   sampling?: (prompt: string) => string;
   model?: LocalModel;
-  persistence?: Partial<Record<'load' | 'save' | 'clear', () => Promise<unknown>>>;
+  persistence?: Partial<Record<'load' | 'save' | 'clear', () => unknown>>;
   /** The client has no configuration at all. */
   noConfig?: boolean;
 }
+
+const diskFull = () => {
+  throw new Error('disk full');
+};
 
 describe('ProxySession', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
@@ -65,7 +69,7 @@ describe('ProxySession', () => {
     const logger = makeLogger();
     const persistence = {
       load: jest.fn(async () => new Map()),
-      save: jest.fn(async () => undefined),
+      save: jest.fn((entries: unknown) => entries),
       clear: jest.fn(async () => undefined),
       getCacheFilePath: () => join(dir, 'cache.json'),
       ...options.persistence,
@@ -521,7 +525,7 @@ describe('ProxySession', () => {
     });
 
     it('keeps going when the cache cannot be saved', async () => {
-      const { call } = await start({ persistence: { save: async () => Promise.reject(new Error('disk full')) } });
+      const { call } = await start({ persistence: { save: diskFull } });
       const result = await call(`${P}cache_compressed_tools`, {
         descriptions: [{ serverName: 'fs', toolName: 'read_file', description: 'Read.' }],
       });
@@ -538,7 +542,7 @@ describe('ProxySession', () => {
         'offered again'
       );
 
-      const failing = await start({ persistence: { save: async () => Promise.reject(new Error('disk full')) } });
+      const failing = await start({ persistence: { save: diskFull } });
       failing.cache.saveCompressed('fs', 'read_file', 'Read.', 'x');
       const result = await failing.call(`${P}invalidate_tool_cache`, { serverName: 'fs', toolName: 'read_file' });
       expect(result.isError).toBe(true);
@@ -864,7 +868,7 @@ describe('ProxySession', () => {
     it('logs a failure to persist sampled compressions', async () => {
       const { call, logger } = await start({
         sampling: () => JSON.stringify([{ serverName: 'web', toolName: 'fetch', description: 'Fetch.' }]),
-        persistence: { save: async () => Promise.reject(new Error('disk full')) },
+        persistence: { save: diskFull },
       });
       expect(textOf(await call(`${P}compress_via_sampling`, {}))).toContain('Compressed 1 of 3');
       expect(logger.error).toHaveBeenCalledWith(expect.anything(), 'Failed to persist sampled compressions to disk');

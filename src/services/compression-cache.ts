@@ -24,6 +24,8 @@ export class CompressionCache {
   private cache: CompressedToolCache = {};
   /** Entries by tool name and original description; rebuilt after any change. */
   private byContent: Map<string, CachedDescription> | undefined;
+  /** What changed here since the last save; the file has other writers. */
+  private unsaved = new Map<string, CachedDescription | undefined>();
   private logger: Logger;
   private persistence: CompressionPersistence;
   private noCompressPatterns: string[] = [];
@@ -127,9 +129,7 @@ export class CompressionCache {
     options: { kind?: CachedDescription['kind']; parameters?: Record<string, string> } = {}
   ): void {
     const key = cacheKey(serverName, toolName);
-    this.byContent = undefined;
-
-    this.cache[key] = {
+    const entry: CachedDescription = {
       original: originalDescription,
       compressed: compressedDescription,
       compressedAt: new Date().toISOString(),
@@ -138,6 +138,9 @@ export class CompressionCache {
         ? { parameters: { ...options.parameters } }
         : {}),
     };
+    this.cache[key] = entry;
+    this.unsaved.set(key, entry);
+    this.byContent = undefined;
 
     this.logger.debug(
       { serverName, toolName },
@@ -263,6 +266,7 @@ export class CompressionCache {
     if (!this.cache[key]) return false;
 
     delete this.cache[key];
+    this.unsaved.set(key, undefined);
     this.byContent = undefined;
     this.logger.debug({ serverName, toolName }, 'Invalidated compressed description');
 
@@ -363,6 +367,7 @@ export class CompressionCache {
    * Clear all compressed descriptions
    */
   clear(): void {
+    for (const key of Object.keys(this.cache)) this.unsaved.set(key, undefined);
     this.cache = {};
     this.byContent = undefined;
     this.logger.info('Cleared compression cache');
@@ -394,12 +399,14 @@ export class CompressionCache {
   }
 
   /**
-   * Save cache to disk
+   * Save what changed to disk, and take over what other proxies saved there.
+   * What could not be saved stays for the next time.
    */
   async saveToDisk(): Promise<void> {
-    // Convert cache object to Map
-    const cacheMap = new Map(Object.entries(this.cache));
-    await this.persistence.save(cacheMap);
+    const saved = this.persistence.save(new Map(Object.entries(this.cache)), this.unsaved);
+    this.cache = Object.fromEntries(saved);
+    this.unsaved.clear();
+    this.byContent = undefined;
   }
 
   /**
@@ -408,6 +415,7 @@ export class CompressionCache {
   async clearAll(): Promise<void> {
     this.clear();
     await this.persistence.clear();
+    this.unsaved.clear();
   }
 
   /**

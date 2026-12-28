@@ -45,7 +45,7 @@ export function daemonFixture(
   const logger = makeLogger();
   const persistence = {
     load: jest.fn(async () => new Map()),
-    save: jest.fn(async () => undefined),
+    save: jest.fn((entries: unknown) => entries),
     clear: jest.fn(async () => undefined),
     getCacheFilePath: () => join(root, 'cache.json'),
   } as unknown as CompressionPersistence;
