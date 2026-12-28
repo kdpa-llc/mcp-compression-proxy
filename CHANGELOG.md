@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.6.1](https://github.com/kdpa-llc/mcp-compression-proxy/compare/v1.6.0...v1.6.1) (2026-12-28)
+
+### Bug Fixes
+
+* **deps:** bump @modelcontextprotocol/sdk ([#85](https://github.com/kdpa-llc/mcp-compression-proxy/issues/85)) ([ebb348f](https://github.com/kdpa-llc/mcp-compression-proxy/commit/ebb348f94dddf3ba3dc61363d37af9db6e1c51b6))
+
 ## [1.6.0](https://github.com/kdpa-llc/mcp-compression-proxy/compare/v1.5.0...v1.6.0) (2026-12-28)
 
 ### Features
