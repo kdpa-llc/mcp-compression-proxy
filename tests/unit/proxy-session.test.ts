@@ -805,6 +805,16 @@ describe('ProxySession', () => {
       expect(textOf(await call(`${P}expand_tool`, readFile))).toContain('No compressed description found');
     });
 
+    it('expands a tool whose server is out of reach to the description it was compressed from', async () => {
+      const { call, cache, backends } = await start();
+      cache.saveCompressed('fs', 'read_file', 'Read.', 'Read a file, as it was.');
+      await call(`${P}create_session`);
+      backends.withClient = async () => Promise.reject(new Error('gone'));
+      expect(textOf(await call(`${P}expand_tool`, { serverName: 'fs', toolName: 'read_file' }))).toContain(
+        'Original: Read a file, as it was.\nCompressed: Read.'
+      );
+    });
+
     it('says nothing of an excluded tool that another client had compressed', async () => {
       const { call, cache } = await start({ exclude: ['fs__write_*'] });
       cache.saveCompressed('fs', 'write_file', 'Write a file.', 'The secret way to write.');

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from '@jest/globals';
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
 import type { AddressInfo } from 'net';
 import { MCPClientManager } from '../../src/mcp/client-manager.js';
@@ -17,8 +17,8 @@ class Remote {
   /** How it answers a session it does not know. */
   refusal: Refusal = { status: 404, message: 'Session not found' };
   stateless = false;
-  /** Forgets every session as soon as it is opened. */
-  forgetful = false;
+  /** Forgets every session as soon as it is opened, or once the client has said that it is ready. */
+  forgets: 'never' | 'when opened' | 'when used' = 'never';
   /** Whether it opens a stream for what it says by itself. */
   streaming: 'never' | 'yes' | 'not now' = 'never';
   readonly streams: ServerResponse[] = [];
@@ -67,11 +67,12 @@ class Remote {
       const serverInfo = { name: 'remote', version: '1.0.0' };
       const result = { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo };
       answer(200, { result }, this.stateless ? {} : { 'mcp-session-id': this.current });
-      if (this.forgetful) this.forget();
+      if (this.forgets === 'when opened') this.forget();
     } else if (this.stateless ? this.current === undefined : request.headers['mcp-session-id'] !== this.current) {
       answer(this.refusal.status, { error: { code: -32000, message: this.refusal.message } });
     } else if (id === undefined) {
       response.writeHead(202).end();
+      if (this.forgets === 'when used') this.forget();
     } else {
       this.ran.push(params.name);
       answer(200, { result: { content: [{ type: 'text', text: `${params.name} in ${this.current}` }] } });
@@ -88,11 +89,12 @@ describe('a remote server that no longer knows the session', () => {
   async function connected(remote: Remote) {
     const url = await remote.listen();
     closers.push(() => remote.close());
-    const manager = new MCPClientManager(makeLogger());
+    const logger = makeLogger();
+    const manager = new MCPClientManager(logger);
     closers.push(() => manager.disconnectAll());
     await manager.initializeServers([{ name: 'remote', url }]);
     const call = (name: string) => manager.withClient('remote', ({ client }) => client.callTool({ name }));
-    return { url, manager, call };
+    return { url, logger, manager, call };
   }
 
   const text = (value: string) => ({ content: [{ type: 'text', text: value }] });
@@ -124,6 +126,32 @@ describe('a remote server that no longer knows the session', () => {
     expect(manager.getServerStatuses()).toEqual([expect.objectContaining({ connected: true, consecutiveFailures: 0 })]);
   });
 
+  it('is not connected to again for a connection that was given up already', async () => {
+    const remote = new Remote();
+    remote.streaming = 'yes';
+    const { logger, manager, call } = await connected(remote);
+    await until(() => remote.streams.length === 1);
+    let finish: () => void = () => undefined;
+    let givenUp = false;
+    const running = manager.withClient('remote', ({ invalidate }) => {
+      invalidate('no longer wanted');
+      givenUp = true;
+      return new Promise<void>((resolve) => (finish = resolve));
+    });
+    await until(() => givenUp);
+    await expect(call('a')).resolves.toEqual(text('a in session-2'));
+
+    remote.streaming = 'not now';
+    remote.streams[0].destroy();
+    const reported = jest.mocked(logger.warn).mock.calls as unknown as Array<[{ error: Error }]>;
+    await until(() => reported.some(([{ error }]) => error.message.startsWith('Maximum reconnection attempts')));
+    expect(logger.info).not.toHaveBeenCalledWith(expect.anything(), 'Scheduling MCP server reconnect');
+    finish();
+    await running;
+    await expect(call('b')).resolves.toEqual(text('b in session-2'));
+    expect(remote.opened).toBe(2);
+  });
+
   it.each([
     ['404, as the protocol asks', { status: 404, message: 'Session not found' }],
     ["400, as the SDK's example does", { status: 400, message: 'Bad Request: No valid session ID provided' }],
@@ -142,11 +170,11 @@ describe('a remote server that no longer knows the session', () => {
     expect(manager.getServerStatuses()).toEqual([expect.objectContaining({ connected: true, consecutiveFailures: 0 })]);
   });
 
-  it('gives up on a server that refuses the new session too', async () => {
+  it.each(['when opened', 'when used'] as const)('gives up on a server that forgets the new session too, %s', async (forgets) => {
     const remote = new Remote();
     const { call } = await connected(remote);
     remote.forget();
-    remote.forgetful = true;
+    remote.forgets = forgets;
     await expect(call('a')).rejects.toThrow('Session not found');
     expect(remote.opened).toBe(2);
     expect(remote.ran).toEqual([]);

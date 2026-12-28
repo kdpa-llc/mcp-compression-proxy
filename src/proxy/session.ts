@@ -277,7 +277,7 @@ export class ProxySession {
   /** Take over a client whose last session had shown it these tools. */
   async resume(shown: Map<string, string>): Promise<void> {
     this.shown = shown;
-    const [exposure] = shown.get('')?.split(' ') ?? [];
+    const [exposure] = String(shown.get('')).split(' ');
     // Auto exposure had chosen once, for as long as the client stays.
     if (exposure === 'direct' || exposure === 'lazy') this.direct = exposure === 'direct';
     const tools = await this.backendTools();

@@ -8,6 +8,7 @@ import {
   type OutputReader,
 } from '../../src/cli/payload-interceptor.js';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -441,6 +442,14 @@ describe('PayloadInterceptor', () => {
       expect(statSync(path).mode & 0o777).toBe(0o600);
       expect(readdirSync(dirname(path))).toHaveLength(1);
       store.destroy();
+    });
+
+    it('takes a directory that others could read for its owner alone', () => {
+      const directory = mkdtempSync(join(tmpdir(), 'mcp-payload-open-'));
+      chmodSync(directory, 0o755);
+      new PayloadStore({ directory }).capture('an output', 1);
+      expect(statSync(directory).mode & 0o777).toBe(0o700);
+      rmSync(directory, { recursive: true, force: true });
     });
 
     it('makes its directory again when somebody has removed it', () => {
