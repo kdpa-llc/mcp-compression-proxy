@@ -56,6 +56,7 @@ tests/
 │   ├── config-loader.test.ts
 │   ├── config-schema.test.ts              # Validates servers.json.example too
 │   ├── description-rewrite.test.ts        # describe next/review/apply, parameter rewrites
+│   ├── context-benchmark.test.ts          # Ceilings on the tool list and on reading a stored answer
 │   ├── discovery-benchmark.test.ts        # The frozen catalog, its measures, outside routers
 │   ├── env-expansion.test.ts              # ${VAR}, ${VAR:-default}, $${VAR}
 │   ├── env-inheritance.test.ts            # What backend servers inherit

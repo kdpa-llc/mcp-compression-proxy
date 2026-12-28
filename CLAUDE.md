@@ -38,6 +38,7 @@ npm run test:unit      # unit only
 npm run test:coverage  # global coverage floors
 npm run test:coverage:patch -- --base origin/main --head HEAD # exact committed patch gate
 npm run bench:discovery # compare ways of finding a tool, on a frozen catalog
+npm run bench:context  # what the tool list and stored answers cost an agent, on frozen catalogs
 npm run lint           # eslint, must be 0 problems
 npm run typecheck      # tsc --noEmit
 npm run sync-version   # align src/version.ts with package.json
@@ -51,7 +52,7 @@ missing build fails them with `MODULE_NOT_FOUND`.
 
 | Location | Covers |
 |---|---|
-| `tests/unit/` | modules in isolation, 61 suites |
+| `tests/unit/` | modules in isolation, 62 suites |
 | `tests/integration/` | spawns the built binaries over stdio |
 | `tests/e2e/` | full workflows against mocked clients |
 | `tests/e2e-real/` | real Ollama, and real Needle when `NEEDLE_PYTHON` is set; excluded from the default run |
@@ -173,6 +174,15 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   images and structured content. Shape or store a `TextResult` with
   `shapeCallResult` and `captureCallResult` (`src/services/shaped-call.ts`),
   which keep its data apart from the text around it.
+- **What stands in for an answer says how to get the rest**, in `content` and in
+  `structuredContent`: a client shows its model only one of them. A stored
+  output is given by `storedOutput` (its beginning, its size, the next call),
+  written for the `OutputReader` of whoever reads it. An id alone is a dead end.
+- **The proxy's own tool definitions are in every session.** One says only what
+  a model needs to use it: `npm run bench:context` measures the lists, and
+  `context-benchmark.test.ts` holds them to ceilings. A tool an exposure does
+  not list stays within reach through `call_tool`, as a tool of the server
+  `mcp-compression-proxy` (`OwnTools`).
 - **An error from a connection or a config file may quote a credential.**
   `redactError` (`src/utils/redact.ts`) and `describeJsonError` clean those at
   the source; do not log or attach the original as `cause`.

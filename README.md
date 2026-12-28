@@ -157,6 +157,8 @@ Nothing else of the proxy's own is listed, and nothing is out of reach. `call_to
 
 In the default full exposure every tool of the proxy's own is listed beside the backends', `call_tool` and `shape_output` among them, so any client can ask for a shaped result.
 
+What each exposure puts in an agent's context is measured in [benchmarks/context](https://github.com/kdpa-llc/mcp-compression-proxy/tree/main/benchmarks/context), for a small, a medium and a large catalog.
+
 ### One daemon for every client
 
 By default each MCP client starts its own proxy, and each proxy starts its own copy of every backend: five editor windows mean five of each server. Set `"backendMode": "daemon"` (or `MCP_PROXY_BACKEND_MODE=daemon` in the client's MCP config) and each proxy instead attaches to the shared `mcp-cli` daemon, starting it if none is running, and relays its client's messages to a session the daemon runs for it.
