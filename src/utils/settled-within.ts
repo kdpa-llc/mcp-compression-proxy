@@ -3,6 +3,9 @@ import type { Writable } from 'stream';
 /** setTimeout fires at once for anything longer than this. */
 export const LONGEST_TIMEOUT_MS = 2 ** 31 - 1;
 
+/** How long requests already received may take once the client has closed our input. */
+export const LAST_ANSWERS_MS = 10_000;
+
 /**
  * Wait for a promise to settle, but no longer than `ms`. Resolves to whether
  * it did, and never rejects: the promise itself still says how it went.

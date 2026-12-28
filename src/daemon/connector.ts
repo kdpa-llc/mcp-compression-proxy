@@ -1,7 +1,6 @@
 import { Duplex, PassThrough, type Readable, type Writable } from 'stream';
 import type { Logger } from 'pino';
-import { LAST_ANSWERS_MS } from '../proxy/session.js';
-import { flushedWithin } from '../utils/settled-within.js';
+import { LAST_ANSWERS_MS, flushedWithin } from '../utils/settled-within.js';
 import { requestSession, type AttachResult } from './bridge.js';
 import { connectToDaemon, type ConnectOptions } from './connect.js';
 import { readLine, type AttachRequest } from './protocol.js';

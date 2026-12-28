@@ -113,9 +113,6 @@ export interface ProxySessionOptions {
   instructions?: string;
 }
 
-/** How long requests already received may take once the client has closed our input. */
-export const LAST_ANSWERS_MS = 10_000;
-
 /**
  * One MCP client's session with the proxy: the tools it is shown, the calls
  * it makes, and its expanded-tool state.

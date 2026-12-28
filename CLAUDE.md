@@ -155,6 +155,10 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   said, `Resume` carries the rest. Only what runs nothing (`REPEATABLE`) is asked
   again; a tool call never is. A client that waits for nothing starts no daemon,
   or `daemon stop` would be undone at once.
+- **A client of the daemon loads only what passes messages on.** Each one keeps a
+  process like that running, so `src/index.ts` imports whatever runs backends -
+  the SDK, the loader and its validator, the session - with `import()`, once it
+  has to. `start-cost.test.ts` lists what a static import may bring in.
 - **A backend's identity is what it runs, not its name.** `backendSpec`
   hashes command, args, cwd, environment (less `VOLATILE_ENV`), URL, headers
   and lifecycle settings; anything that changes a backend's behaviour must be

@@ -4,9 +4,10 @@ import { PassThrough, type Duplex } from 'stream';
 import type { BackendPool } from '../mcp/backend-pool.js';
 import type { ModelRegistry } from '../models/model-registry.js';
 import { ClientView } from '../proxy/client-view.js';
-import { LAST_ANSWERS_MS, ProxySession } from '../proxy/session.js';
+import { ProxySession } from '../proxy/session.js';
 import type { ProxyServices } from '../proxy/view.js';
 import { MAX_MESSAGE_BYTES } from '../utils/line-splitter.js';
+import { LAST_ANSWERS_MS } from '../utils/settled-within.js';
 import {
   ATTACH_PROTOCOL,
   INPUT_ENDED,

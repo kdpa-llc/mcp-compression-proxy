@@ -85,6 +85,7 @@ tests/
 │   └── version.test.ts                    # Fails if version drifts
 ├── integration/            # Integration tests for module interactions (14 files)
 │   ├── client-gone.test.ts                   # The proxy exits when its client just disappears
+│   ├── start-cost.test.ts                    # A client of the daemon loads no more than it needs
 │   ├── cli-daemon-lifecycle.test.ts          # ⭐ Drives the built mcp-cli binary
 │   ├── cli-search.test.ts                    # Search, exclusion, shaping, suggest, describe, install-skill
 │   ├── daemon-survival.test.ts               # Clients and the daemon, each killed under the other
