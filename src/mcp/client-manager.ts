@@ -245,6 +245,9 @@ function isSessionUnknown(error: unknown, sessionId: string | undefined): boolea
   return error.code === 404 || (error.code === 400 && /no valid session id/i.test(error.message));
 }
 
+/** What the SDK reports once it has given up a remote server's event stream. */
+const STREAM_LOST = /^Maximum reconnection attempts/;
+
 /**
  * Manages backend MCP processes as leased connection generations.
  *
@@ -494,6 +497,7 @@ export class MCPClientManager {
           slot.lastError = describeError(error);
         }
         this.logger.warn({ server: config.name, error }, 'MCP server transport error');
+        if (STREAM_LOST.test(describeError(error))) this.handleLostStream(slot, connection);
       };
 
       slot.reconnectAttempt = 0;
@@ -619,6 +623,17 @@ export class MCPClientManager {
 
     this.logger.warn({ server: name, error: slot.lastError }, 'MCP server connection lost');
 
+    this.scheduleReconnect(slot);
+  }
+
+  /**
+   * React to a remote server that can no longer be heard. Nothing closes such a
+   * connection, and calls may go on over it, but what the server says by itself
+   * is lost: that its tools have changed, or that it has started anew.
+   */
+  private handleLostStream(slot: ServerSlot, connection: ManagedConnection): void {
+    if (slot.current !== connection || connection.state !== 'ready') return;
+    this.beginDrain(slot, connection, 'stream-lost');
     this.scheduleReconnect(slot);
   }
 

@@ -19,6 +19,9 @@ class Remote {
   stateless = false;
   /** Forgets every session as soon as it is opened. */
   forgetful = false;
+  /** Whether it opens a stream for what it says by itself. */
+  streaming: 'never' | 'yes' | 'not now' = 'never';
+  readonly streams: ServerResponse[] = [];
   private current: string | undefined;
   private readonly server: Server = createServer((request, response) => void this.serve(request, response));
 
@@ -33,12 +36,21 @@ class Remote {
   }
 
   close(): Promise<unknown> {
-    return new Promise((resolve) => this.server.close(resolve));
+    return new Promise((resolve) => {
+      this.server.close(resolve);
+      this.server.closeAllConnections();
+    });
   }
 
   private async serve(request: IncomingMessage, response: ServerResponse): Promise<void> {
     if (request.method !== 'POST') {
-      response.writeHead(405).end();
+      if (this.streaming === 'yes') {
+        // To be opened again after this many milliseconds, instead of a second.
+        response.writeHead(200, { 'content-type': 'text/event-stream' }).write('retry: 5\n\n');
+        this.streams.push(response);
+      } else {
+        response.writeHead(this.streaming === 'never' ? 405 : 503).end();
+      }
       return;
     }
     let body = '';
@@ -84,6 +96,33 @@ describe('a remote server that no longer knows the session', () => {
   }
 
   const text = (value: string) => ({ content: [{ type: 'text', text: value }] });
+  const until = async (isSo: () => boolean) => {
+    for (const end = Date.now() + 5000; !isSo(); ) {
+      if (Date.now() > end) throw new Error(`Never so: ${isSo}`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+
+  it('is connected to anew when what it says can no longer be heard', async () => {
+    const remote = new Remote();
+    remote.streaming = 'yes';
+    const { manager, call } = await connected(remote);
+    const changed: string[] = [];
+    manager.onToolsChanged((server) => changed.push(server));
+
+    // A stream that can be opened again is no loss.
+    await until(() => remote.streams.length === 1);
+    remote.streams[0].destroy();
+    await until(() => remote.streams.length === 2);
+    await expect(call('a')).resolves.toEqual(text('a in session-1'));
+
+    remote.streaming = 'not now';
+    remote.streams[1].destroy();
+    await until(() => remote.opened === 2 && changed.length > 0);
+    expect(changed).toEqual(['remote']);
+    await expect(call('b')).resolves.toEqual(text('b in session-2'));
+    expect(manager.getServerStatuses()).toEqual([expect.objectContaining({ connected: true, consecutiveFailures: 0 })]);
+  });
 
   it.each([
     ['404, as the protocol asks', { status: 404, message: 'Session not found' }],
