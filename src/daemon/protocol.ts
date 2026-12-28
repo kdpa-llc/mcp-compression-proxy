@@ -10,6 +10,9 @@ import { LineSplitter, MAX_MESSAGE_BYTES } from '../utils/line-splitter.js';
  * after `attached` the connection carries MCP JSON-RPC in both directions,
  * exactly as stdio would. A first line that is not an attach request is the
  * mcp-cli request protocol, served as before.
+ *
+ * A client may run for weeks, and goes on with the daemons of later releases.
+ * Raise this number when one of them could no longer understand it, or it them.
  */
 export const ATTACH_PROTOCOL = 1;
 
@@ -36,7 +39,7 @@ export interface Resume {
 export interface AttachRequest {
   type: 'attach';
   protocol: number;
-  /** The connector's package version; the daemon serves only its own. */
+  /** The connector's package version; a new client is served only by a daemon of its own. */
   version: string;
   cwd: string;
   env: Record<string, string>;

@@ -18,7 +18,7 @@ import {
 } from './protocol.js';
 
 export interface SessionHostOptions {
-  /** The daemon's package version; clients of another version are refused. */
+  /** The daemon's package version; new clients of another version are refused. */
   version: string;
   pool: BackendPool;
   models: ModelRegistry;
@@ -77,10 +77,12 @@ export class SessionHost {
     socket.on('error', (error) => logger.debug({ error: error.message }, 'Session socket error'));
 
     const { resume } = request;
-    if (request.protocol !== ATTACH_PROTOCOL || request.version !== this.options.version) {
+    // A client that lost its daemon goes on with this one, whatever its release:
+    // all it does is pass messages on. After an upgrade it is the older of the two.
+    const known = request.version === this.options.version || resume !== undefined;
+    if (request.protocol !== ATTACH_PROTOCOL || !known) {
       // Another release is running now. Make way for it: at once when no one
-      // is attached, else once the last session here ends. A client that lost
-      // its daemon is of the release before: this one came after it.
+      // is attached, else once the last session here ends.
       const stopping = !resume && this.sessions.size === 0;
       this.retiring ||= !resume;
       this.refuse(socket, {

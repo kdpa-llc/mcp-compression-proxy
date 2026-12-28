@@ -155,7 +155,9 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   comes to know must reach the one after it: `Relay` replays what the client had
   said, `Resume` carries the rest. Only what runs nothing (`REPEATABLE`) is asked
   again; a tool call never is. A client that waits for nothing starts no daemon,
-  or `daemon stop` would be undone at once.
+  or `daemon stop` would be undone at once. After an upgrade the next daemon is of
+  a later release than the client, and serves it all the same: what the two say to
+  each other (`src/daemon/protocol.ts`) may only change with `ATTACH_PROTOCOL`.
 - **A client of the daemon loads only what passes messages on.** Each one keeps a
   process like that running, so `src/index.ts` imports whatever runs backends -
   the SDK, the loader and its validator, the session - with `import()`, once it

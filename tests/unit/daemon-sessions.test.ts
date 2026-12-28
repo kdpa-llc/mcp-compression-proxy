@@ -16,6 +16,7 @@ import fs, {
 } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { createInterface } from 'readline';
 import { text } from 'stream/consumers';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { ToolListChangedNotificationSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
@@ -704,10 +705,58 @@ describe('SessionHost', () => {
     expect(onRetire).toHaveBeenCalledTimes(1);
   });
 
-  it('stays for its clients when one of another version has only lost its own daemon', async () => {
-    const { fixture, onRetire } = await hostOn();
+  it('goes on with a client of another release that has lost its daemon, and stays for its own', async () => {
+    const { host, fixture, onRetire } = await hostOn();
     const older = await connect(fixture, '0.9.0', {});
-    expect(older.result).toMatchObject({ attached: false, code: 'version-mismatch', stopping: false });
+    expect((await older.client?.listTools())?.tools).not.toEqual([]);
+    expect((await connect(fixture)).result.attached).toBe(true);
+    expect(host.size).toBe(2);
+    expect(onRetire).not.toHaveBeenCalled();
+  }, 20000);
+
+  /**
+   * What a client of 1.7.0 writes, by hand: one that has run for weeks goes on
+   * with the daemons of later releases. If this has to change, so has the
+   * number of ATTACH_PROTOCOL.
+   */
+  async function clientOf170({ socketPath, project: cwd, env }: Fixture, protocol = 1) {
+    const socket = net.createConnection({ path: socketPath });
+    closers.push(() => void socket.destroy());
+    const heard: Array<Record<string, unknown>> = [];
+    const lines = createInterface({ input: socket }).on('line', (line) => heard.push(JSON.parse(line)));
+    const send = (message: object) => socket.write(`${JSON.stringify(message)}\n`);
+    send({ type: 'attach', protocol, version: '1.7.0', cwd, env, resume: { shown: { '': 'full x', mock: 'y' } } });
+    return { send, heard, closed: new Promise((resolve) => lines.once('close', resolve)) };
+  }
+
+  it('understands what clients of earlier releases say, and says what they understand', async () => {
+    const { fixture } = await hostOn();
+    const { send, heard, closed } = await clientOf170(fixture);
+    const params = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'old', version: '1' } };
+    send({ jsonrpc: '2.0', id: 'mcp-compression-proxy/1', method: 'initialize', params });
+    send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    send({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'mock__tool_000', arguments: { input: 'x' } } });
+    send({ jsonrpc: '2.0', method: 'notifications/mcp-compression-proxy/input_ended' });
+    await closed;
+
+    expect(heard[0]).toEqual({ type: 'attached', session: expect.any(String) });
+    const answered = heard.filter(({ result }) => result).map(({ id }) => id);
+    expect(answered.sort()).toEqual([1, 2, 'mcp-compression-proxy/1']);
+    expect(heard).toContainEqual({
+      jsonrpc: '2.0',
+      method: 'notifications/mcp-compression-proxy/tools_shown',
+      params: { shown: { '': expect.stringMatching(/^full /), mock: expect.any(String) } },
+    });
+  }, 20000);
+
+  it('refuses one that speaks another protocol, and stays', async () => {
+    const { fixture, onRetire } = await hostOn();
+    const { heard, closed } = await clientOf170(fixture, ATTACH_PROTOCOL + 1);
+    await closed;
+    expect(heard).toEqual([
+      { type: 'refused', code: 'version-mismatch', message: expect.any(String), daemonVersion: '1.0.0', stopping: false },
+    ]);
     expect(onRetire).not.toHaveBeenCalled();
     expect((await connect(fixture)).result.attached).toBe(true);
   }, 20000);
