@@ -470,8 +470,23 @@ describe('UsageLog', () => {
     expect(log.load()).toHaveLength(1);
   });
 
+  it('makes the directory of the log, also when somebody has removed it', () => {
+    const state = join(dir, 'state');
+    const file = join(state, 'usage.jsonl');
+    const log = new UsageLog(file, () => true, () => clock);
+    for (const query of ['first', 'second']) {
+      log.recordSearch(query, ['fs/list']);
+      log.recordSelection('fs', 'list');
+      // What another process finds, or this one after a restart.
+      expect(new UsageLog(file, () => true).load()).toEqual([expect.objectContaining({ query, rank: 1 })]);
+      expect(statSync(state).mode & 0o777).toBe(0o700);
+      rmSync(state, { recursive: true });
+    }
+  });
+
   it('keeps choices in memory when the log cannot be written', () => {
-    const log = new UsageLog(join(dir, 'missing-dir', 'usage.jsonl'), () => true, () => clock);
+    writeFileSync(join(dir, 'a-file'), '');
+    const log = new UsageLog(join(dir, 'a-file', 'usage.jsonl'), () => true, () => clock);
     log.recordSearch('show folder', ['fs/list']);
     clock += 1000;
     expect(log.recordSelection('fs', 'list')).toMatchObject({ rank: 1 });
