@@ -71,6 +71,7 @@ function cli(
     view: {
       current: async () => undefined,
       unusableConfig: () => undefined,
+      config: () => null,
       backends,
       catalog: {
         nameHint: async () => undefined,

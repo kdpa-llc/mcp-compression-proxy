@@ -245,7 +245,7 @@ Pass `--no-auto-start` when a command should fail instead of starting the daemon
 
 ### Large outputs
 
-Tool results longer than 10,000 characters are stored under `~/.mcp-compression-proxy/payloads/` by default. In place of one the agent gets its beginning (a fifth of the limit: enough to see what it is), its full size and the exact call that returns the rest:
+Tool results far over 10,000 characters (more than half as long again, by default) are stored under `~/.mcp-compression-proxy/payloads/`. In place of one the agent gets its beginning (a fifth of the limit: enough to see what it is), its full size and the exact call that returns the rest:
 
 ```text
 # Release runbook
@@ -260,6 +260,8 @@ mcp-cli output read <payload-id> 2000 all    # everything after the beginning
 ```
 
 A native client is told the same in terms of its own tools, and in both `content` and `structuredContent`, because a client shows its model only one of them: `structuredContent.payload` holds `id`, `chars`, `shown`, `start` and `next`, the call to make as `{ tool, arguments }`. `read_output` returns the text as it is, followed by where the page lies and the call for the next one.
+
+An answer up to half as long again as the limit is returned whole: its beginning, a pointer and a second call would cost more than storing it saves. Some answers are always read in full, such as instructions or a document that was asked for. Name those tools in `wholeOutputTools` (`"docs__get_*"`) and their answers are never stored, however long; `--want` and `--where` still shape them.
 
 Files a server embeds in its answer count as text here: `mcp-cli` prints them, and large ones are stored. Images, audio and other binary parts cannot be printed, so `mcp-cli` saves them in the same directory and prints the path. Native clients receive them unchanged.
 
@@ -387,7 +389,8 @@ Local servers inherit the proxy's environment by default. Set `inheritEnv` to `f
 | `hardMaxConnectionAgeSeconds` | `28800`      | Drain a connection at this age and reopen it on demand             |
 | `authErrorPatterns`           | `[]`         | Identify authentication failures in errors or tool results         |
 | `authRetryTools`              | `[]`         | Name tools safe to retry once after authentication recovery        |
-| `cli.payloadThreshold`        | `10000`      | Store larger outputs in private local files                        |
+| `cli.payloadThreshold`        | `10000`      | Store outputs over 1.5 times this in private local files           |
+| `wholeOutputTools`            | `[]`         | Tools whose answers are returned whole, however long               |
 | `cli.autoStartDaemon`         | `true`       | Start the daemon when a CLI command needs it                       |
 | `cli.daemonLogLevel`          | `"info"`     | Set `debug`, `info`, `warn`, or `error` logging                    |
 | `cli.daemonIdleTimeout`       | `0`          | Seconds with no client before the daemon exits; `0` never          |

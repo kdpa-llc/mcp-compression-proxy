@@ -281,7 +281,7 @@ describe('runCallScript', () => {
   });
 
   it('caches large step output while retaining it for later references', async () => {
-    const largeValue = 'x'.repeat(12_000);
+    const largeValue = 'x'.repeat(16_000);
     const execute = jest.fn(async (
       _server: string,
       tool: string,

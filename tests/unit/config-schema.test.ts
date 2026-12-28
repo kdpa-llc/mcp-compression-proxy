@@ -163,6 +163,7 @@ describe('server config schema', () => {
           ...base,
           toolExposure: 'lazy',
           pinnedTools: ['srv__read'],
+          wholeOutputTools: ['docs__get_*'],
           search: { limit: 10, learnFromUsage: true },
           model: {
             provider: 'needle',
@@ -188,6 +189,7 @@ describe('server config schema', () => {
     it.each([
       { toolExposure: 'minimal' },
       { pinnedTools: [''] },
+      { wholeOutputTools: [''] },
       { search: { limit: 0 } },
       { search: { rank: 'bm25' } },
       { model: { command: 'python3' } },

@@ -209,7 +209,7 @@ export const serverConfigSchema = {
         payloadThreshold: {
           type: 'number',
           description:
-            'Character threshold for caching large tool outputs in private files. Default: 10000.',
+            'Size in characters from which a tool output counts as large. An output more than one and a half times as long is stored in a private file, and its beginning is returned with the call for the rest. Default: 10000.',
           minimum: 0,
           default: 10000,
         },
@@ -260,6 +260,12 @@ export const serverConfigSchema = {
       type: 'array',
       description:
         "Tool name patterns ('server__tool', wildcards allowed) still listed directly when toolExposure is 'lazy'.",
+      items: { type: 'string', minLength: 1 },
+    },
+    wholeOutputTools: {
+      type: 'array',
+      description:
+        "Tool name patterns ('server__tool', wildcards allowed) whose answers are returned whole however long they are, because they are always read in full: instructions, a document that was asked for. Shaping with want and where still works on them.",
       items: { type: 'string', minLength: 1 },
     },
     search: {
@@ -450,6 +456,7 @@ export type ServerConfigJSON = {
   compressionFallbackBehavior?: CompressionFallbackBehavior;
   toolExposure?: ToolExposure;
   pinnedTools?: string[];
+  wholeOutputTools?: string[];
   search?: SearchConfig;
   model?: ModelConfig;
   compressor?: CompressorConfig;

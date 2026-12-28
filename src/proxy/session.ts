@@ -12,11 +12,12 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { readFileSync, writeFileSync } from 'fs';
 import { resolve } from 'path';
-import { matchesIgnorePattern } from '../config/loader.js';
+import { matchesIgnorePattern, readsWhole } from '../config/loader.js';
 import {
   DEFAULT_PAYLOAD_THRESHOLD,
   excerptChars,
   pagePosition,
+  storedAbove,
   type OutputReader,
 } from '../cli/payload-interceptor.js';
 import { runCallScript, type CallScriptStep } from '../mcp/call-script.js';
@@ -312,7 +313,8 @@ export class ProxySession {
   ): Promise<TextResult> {
     return textResult(
       await this.executeBackendTool(serverName, toolName, args, options),
-      this.services.payloadStore
+      this.services.payloadStore,
+      readsWhole(this.view.config(), serverName, toolName)
     );
   }
 
@@ -321,12 +323,13 @@ export class ProxySession {
    * their size and the call that returns the rest. A client shows its model
    * either the content or the structured content, so both say all of that.
    * Text and embedded files count together, since both end up in the client's
-   * context; images and links pass through beside them.
+   * context; images and links pass through beside them. A part is large when
+   * storing it pays, which is some way over the threshold.
    */
   private withinThreshold(result: CallToolResult): CallToolResult {
     const { payloadStore } = this.services;
-    const threshold = this.payloadThreshold();
-    const excerpt = { shown: excerptChars(threshold), reader: this.reader() };
+    const threshold = storedAbove(this.payloadThreshold());
+    const excerpt = { shown: excerptChars(this.payloadThreshold()), reader: this.reader() };
     const inline = inlineText(result);
     if (inline.length > threshold) {
       const data = structuredData(result);
@@ -350,8 +353,11 @@ export class ProxySession {
         },
       };
     }
-    if (result.structuredContent === undefined) return result;
-    const structured = payloadStore.capture(JSON.stringify(result.structuredContent), threshold, excerpt);
+    // Structured content that only repeats that text is as short as it is,
+    // however much longer JSON writes it, and is given whole with it.
+    const data = structuredData(result);
+    if (data?.relation !== 'new') return result;
+    const structured = payloadStore.capture(JSON.stringify(data.value), threshold, excerpt);
     if (!structured.stored) return result;
     return {
       ...result,
@@ -362,7 +368,7 @@ export class ProxySession {
 
   /**
    * A backend call as a client sees it: excluded tools refused, large results
-   * replaced by a payload reference.
+   * stored unless the tool's answers are read whole.
    */
   private async callAggregated(
     serverName: string,
@@ -371,9 +377,8 @@ export class ProxySession {
     options: CallOptions | undefined
   ): Promise<CallToolResult> {
     try {
-      return this.withinThreshold(
-        await this.executeBackendTool(serverName, toolName, args, options)
-      );
+      const result = await this.executeBackendTool(serverName, toolName, args, options);
+      return readsWhole(this.view.config(), serverName, toolName) ? result : this.withinThreshold(result);
     } catch (error) {
       if (error instanceof CallCancelledError) {
         this.services.logger.info({ serverName, toolName }, 'Tool call cancelled by the client');

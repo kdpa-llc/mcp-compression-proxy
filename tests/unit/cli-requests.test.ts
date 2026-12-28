@@ -59,7 +59,7 @@ describe('CliRequests', () => {
   });
 
   it("lists, searches, describes and calls the tools of the shell's own project", async () => {
-    const { ask } = setup(mockConfig({ cli: { payloadThreshold: 20 } }));
+    const { ask } = setup(mockConfig({ cli: { payloadThreshold: 10 }, wholeOutputTools: ['mock__tool_002'] }));
 
     const tools = (await ask('tools')).result as { count: number; tools: Array<{ tool: string; description: string }> };
     expect(tools.count).toBe(3);
@@ -90,6 +90,11 @@ describe('CliRequests', () => {
       matches: unknown[];
     };
     expect(matches.matches.length).toBe(1);
+
+    // A tool whose answers are read in full is not stored, however long.
+    const whole = (await ask('call', { server: 'mock', tool: 'tool_002' })).result as { payload?: unknown };
+    expect(whole).toMatchObject({ output: 'tool_002 executed successfully' });
+    expect(whole.payload).toBeUndefined();
   }, 20000);
 
   it('lists one server without waiting for the others, and says how many there are', async () => {

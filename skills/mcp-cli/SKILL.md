@@ -58,8 +58,9 @@ mcp-cli call github/list_issues '{"owner":"o","repo":"r"}' \
   beside its data is in `text`, or when it is long in `textPayload`: its
   beginning (`start`) and the command for the rest (`next`).
 
-An output over the size threshold is saved, and comes back as its beginning
-followed by one line: the file, the full size, and the command for the rest.
+An output far over the size threshold (by more than half) is saved, and comes
+back as its beginning followed by one line: the file, the full size, and the
+command for the rest.
 
 ```text
 [Output saved to <file> (31204 chars); 2000 shown. Next 10000: mcp-cli output read <id> 2000. ...]

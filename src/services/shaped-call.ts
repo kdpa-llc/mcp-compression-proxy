@@ -1,5 +1,6 @@
 import {
   excerptChars,
+  storedAbove,
   type CapturedPayload,
   type OutputReader,
   type PayloadReference,
@@ -63,8 +64,10 @@ export async function shapeAndStore(
 
   // shapeOutput's data is parsed JSON, text or null - never undefined.
   const serialized = JSON.stringify(shaped.data);
-  // Over the threshold, capture always stores it.
-  const { stored } = payloadStore.capture(serialized, threshold, { reader });
+  const { stored } = payloadStore.capture(serialized, storedAbove(threshold), {
+    shown: excerptChars(threshold),
+    reader,
+  });
   if (stored) {
     return {
       meta: {
@@ -128,21 +131,24 @@ export async function shapeCallResult(
 }
 
 /**
- * What a finished call returned, stored where it is over the threshold. Data
- * is stored apart from what came beside it, so that it can still be shaped.
- * What is returned of a stored part is written for `reader`.
+ * What a finished call returned, stored where it is far enough over the
+ * threshold for that to pay, unless its tool's answers are read whole. Data is
+ * stored apart from what came beside it, so that it can still be shaped. What
+ * is returned of a stored part is written for `reader`.
  */
 export function captureCallResult(
-  { output, data }: TextResult,
+  { output, data, whole }: TextResult,
   payloadStore: PayloadStore,
   threshold: number,
   reader?: OutputReader
 ): CapturedPayload {
+  if (whole) return { output };
+  const limit = storedAbove(threshold);
   const shown = excerptChars(threshold);
-  if (!data || output.length <= threshold) return payloadStore.capture(output, threshold, { shown, reader });
-  const beside = payloadStore.capture(data.beside, threshold, { shown, reader });
-  // Whatever the first part leaves of the threshold: both end up in one answer.
-  const left = Math.max(0, threshold - beside.output.length);
+  if (!data || output.length <= limit) return payloadStore.capture(output, limit, { shown, reader });
+  const beside = payloadStore.capture(data.beside, limit, { shown, reader });
+  // Whatever the first part leaves of the limit: both end up in one answer.
+  const left = Math.max(0, limit - beside.output.length);
   const value = payloadStore.capture(data.json, left, { shown: Math.min(shown, left), reader });
   return {
     output: [beside.output, value.output].filter((part) => part !== '').join('\n'),

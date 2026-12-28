@@ -640,6 +640,7 @@ describe('Config Loader', () => {
       const userConfig = {
         toolExposure: 'lazy',
         pinnedTools: ['user__tool'],
+        wholeOutputTools: ['user__docs'],
         search: { limit: 10, learnFromUsage: true },
         model: { provider: 'needle', command: '/user/python', timeout: 30 },
         compressor: { url: 'http://user/v1', model: 'small' },
@@ -647,6 +648,7 @@ describe('Config Loader', () => {
       };
       const projectConfig = {
         pinnedTools: ['project__tool'],
+        wholeOutputTools: ['project__*'],
         search: { limit: 5 },
         model: { provider: 'needle', command: '/project/python' },
         compressor: { url: 'http://project/v1', model: 'large' },
@@ -666,6 +668,7 @@ describe('Config Loader', () => {
       expect(result).toEqual(expect.objectContaining({
         toolExposure: 'lazy',
         pinnedTools: ['user__tool', 'project__tool'],
+        wholeOutputTools: ['user__docs', 'project__*'],
         search: { limit: 5, learnFromUsage: true },
         model: { provider: 'needle', command: '/project/python', timeout: 30 },
         compressor: { url: 'http://project/v1', model: 'large' },
@@ -735,6 +738,7 @@ describe('Config Loader', () => {
 
       expect(result?.toolExposure).toBeUndefined();
       expect(result?.pinnedTools).toEqual([]);
+      expect(result?.wholeOutputTools).toEqual([]);
       expect(result?.model).toBeUndefined();
       expect(result?.compressor).toBeUndefined();
     });

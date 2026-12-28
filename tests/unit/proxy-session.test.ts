@@ -437,6 +437,49 @@ describe('ProxySession', () => {
       expect(rest).toBe(`${big.slice(10)}\n[10-${big.length} of ${big.length} chars]`);
     });
 
+    it('returns an answer whole when storing it would not pay, or its tool is read in full', async () => {
+      const items = { items: Array.from({ length: 40 }, (_, id) => ({ id, title: `t${id}` })) };
+      let answer = 'x'.repeat(75);
+      let repeated: { result: string } | undefined;
+      const { call, setConfig } = await start({
+        config: { cli: { payloadThreshold: 50 } },
+        respond: () => ({
+          content: [{ type: 'text', text: answer }],
+          ...(repeated ? { structuredContent: repeated } : {}),
+        }),
+      });
+      // Half as long again as the limit: a pointer and a second call cost more.
+      const near = await call('web__fetch');
+      expect(textOf(near)).toBe(answer);
+      expect(near).not.toHaveProperty('structuredContent');
+
+      // The same text as structured content is no longer, though JSON writes it so.
+      answer = 'a "b"\n'.repeat(12);
+      repeated = { result: answer };
+      expect(JSON.stringify(repeated).length).toBeGreaterThan(75);
+      expect(await call('web__fetch')).toMatchObject({
+        content: [{ type: 'text', text: answer }],
+        structuredContent: repeated,
+      });
+      repeated = undefined;
+
+      answer = JSON.stringify(items);
+      expect((await call('web__fetch')).structuredContent).toHaveProperty('payload');
+      setConfig({ wholeOutputTools: ['web__*'] });
+      expect(textOf(await call('web__fetch'))).toBe(answer);
+      expect(textOf(await call(`${P}call_tool`, { server: 'web', tool: 'fetch' }))).toBe(answer);
+      const steps = [{ id: 'a', server: 'web', tool: 'fetch' }];
+      const [step] = JSON.parse(textOf(await call(`${P}run_script`, { steps }))).steps;
+      expect(step).toEqual({ id: 'a', server: 'web', tool: 'fetch', output: answer });
+
+      // Only those tools, and what they return can still be shaped.
+      expect((await call('fs__read_file')).structuredContent).toHaveProperty('payload');
+      const shaped = JSON.parse(
+        textOf(await call(`${P}call_tool`, { server: 'web', tool: 'fetch', where: 't7', limit: 1 }))
+      );
+      expect(shaped).toMatchObject({ data: [{ id: 7, title: 't7' }], source: { chars: answer.length } });
+    });
+
     it('reports failures, excluded tools and malformed names as tool errors', async () => {
       const { call } = await start({
         exclude: ['fs__write_file'],

@@ -35,6 +35,20 @@ const REST_AT_ONCE = 2 * DEFAULT_PAYLOAD_READ_LENGTH;
  */
 const EXCERPT_SHARE = 0.2;
 
+/**
+ * How far over the limit an answer must be before storing it saves anything.
+ * Getting at a stored answer costs its beginning, a pointer and a second call,
+ * and for that call the model reads its whole conversation again: about 3,000
+ * tokens in a session of 30,000, at the price of cached input. An answer read
+ * to the end half the time is cheaper whole up to about 1.45 times the limit.
+ */
+const STORING_PAYS_FROM = 1.5;
+
+/** The length above which an answer is stored, for a limit of `threshold`. */
+export function storedAbove(threshold: number): number {
+  return Math.floor(threshold * STORING_PAYS_FROM);
+}
+
 /** How much of an answer over `threshold` is given at once. */
 export function excerptChars(threshold: number): number {
   return Math.floor(Math.max(0, threshold) * EXCERPT_SHARE);

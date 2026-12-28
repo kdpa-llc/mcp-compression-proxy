@@ -192,28 +192,46 @@ describe('a finished call whose output is not all data', () => {
     const small = resultOf(rows(1), 'Found 1');
     expect(captureCallResult(small, payloads, 1000)).toEqual({ output: small.output });
 
-    const large = captureCallResult(resultOf(rows(50), 'Found 50'), payloads, 1000);
+    const large = captureCallResult(resultOf(rows(80), 'Found 80'), payloads, 1000);
     const id = large.reference?.id;
     // What the tool said, the beginning of its data, and the command for the rest.
     expect(large.output.split('\n')).toEqual([
-      'Found 50',
-      JSON.stringify(rows(50)).slice(0, 200),
+      'Found 80',
+      JSON.stringify(rows(80)).slice(0, 200),
       expect.stringMatching(new RegExp(`^\\[Output saved to .*; 200 shown\\. Rest: mcp-cli output read ${id} 200\\]$`)),
     ]);
-    expect(JSON.parse(read(id))).toEqual(rows(50));
-    expect(captureCallResult(resultOf(rows(50), ''), payloads, 1000).output).not.toMatch(/^\n/);
+    expect(JSON.parse(read(id))).toEqual(rows(80));
+    expect(captureCallResult(resultOf(rows(80), ''), payloads, 1000).output).not.toMatch(/^\n/);
 
-    const wordy = captureCallResult(resultOf(rows(1), 'word '.repeat(300)), payloads, 1000);
+    const wordy = captureCallResult(resultOf(rows(1), 'word '.repeat(400)), payloads, 1000);
     expect(wordy.output).toContain(JSON.stringify(rows(1)));
-    expect(read(wordy.reference?.id)).toBe('word '.repeat(300));
+    expect(read(wordy.reference?.id)).toBe('word '.repeat(400));
 
     // Each part would fit, but not both.
     const both = captureCallResult(resultOf({ copy: 'x'.repeat(900) }, 'x'.repeat(900)), payloads, 1000);
     expect(both.output.length).toBeLessThan(1500);
-    expect(both.output).toContain('; 100 shown.');
+    expect(both.output).toContain('; 200 shown.');
     expect(JSON.parse(read(both.reference?.id))).toEqual({ copy: 'x'.repeat(900) });
 
     const plain = captureCallResult({ output: 'x'.repeat(2000) }, payloads, 1000);
     expect(read(plain.reference?.id)).toHaveLength(2000);
+  });
+
+  it('comes whole while a pointer and a second call would cost more than it saves', () => {
+    // Up to half as long again as the limit; data and text alike.
+    const justOver = { output: 'x'.repeat(1500) };
+    expect(captureCallResult(justOver, payloads, 1000)).toEqual(justOver);
+    expect(captureCallResult({ output: 'x'.repeat(1501) }, payloads, 1000).reference?.chars).toBe(1501);
+    const data = resultOf(rows(50), 'Found 50');
+    expect(data.output.length).toBeGreaterThan(1000);
+    expect(captureCallResult(data, payloads, 1000)).toEqual({ output: data.output });
+  });
+
+  it('comes whole at any length from a tool whose answers are read in full', () => {
+    const long = { output: 'x'.repeat(5000), whole: true };
+    expect(captureCallResult(long, payloads, 1000)).toEqual({ output: long.output });
+    const marked = textResult({ content: [{ type: 'text', text: 'x'.repeat(5000) }] }, payloads, true);
+    expect(marked).toEqual({ output: long.output, text: long.output, isError: undefined, whole: true });
+    expect(textResult({ content: [{ type: 'text', text: 'short' }] }, payloads)).not.toHaveProperty('whole');
   });
 });
