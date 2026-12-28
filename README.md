@@ -385,7 +385,7 @@ Local servers inherit the proxy's environment by default. Set `inheritEnv` to `f
 | `authRetryTools`              | `[]`         | Name tools safe to retry once after authentication recovery        |
 | `cli.payloadThreshold`        | `10000`      | Store larger outputs in private local files                        |
 | `cli.autoStartDaemon`         | `true`       | Start the daemon when a CLI command needs it                       |
-| `cli.daemonLogLevel`          | `"info"`     | Set `debug`, `info`, `warn`, or `error` logging                    |
+| `cli.daemonLogLevel`          | `"info"`     | How much [it logs](#-troubleshooting), from `debug` to `error`     |
 | `cli.daemonIdleTimeout`       | `0`          | Seconds with no client before the daemon exits; `0` never          |
 | `backendMode`                 | `"local"`    | `"daemon"` runs backends in the shared daemon for every client     |
 | `shareIgnoreEnv`              | `[]`         | Variables that do not stop clients sharing a spawned server        |
@@ -522,6 +522,8 @@ mcp-cli daemon logs -n 100
 - A listing that is missing a server's tools names that server and its error on stderr; `search_tools` returns the same as `unavailable`.
 - After changing daemon-specific settings, run `mcp-cli daemon restart`.
 - An error that the daemon "went away before it answered" means that it was stopped, killed or crashed during that call. Check what the call has done before repeating it; the next one works again.
+- The daemon logs to `~/.mcp-compression-proxy/daemon.log`, with dates and times in UTC. At `info` a client gets one entry when it attaches and one when it leaves; `debug` adds its backends and calls. A log of 2 MB is renamed to `daemon.log.1`, replacing the one before, and both can be read by you only.
+- A daemon that starts with the warning that the one before it "never shut down" found that one killed or crashed. A crash is logged with its reason; after a kill the log just stops.
 - Clear saved descriptions with `mcp-compression-proxy --clear-cache`.
 - Native MCP logs go to stderr so stdout remains valid JSON-RPC.
 - A restricted agent sandbox may block the daemon's Unix socket. Grant access to `~/.mcp-compression-proxy/` or run the CLI in the host environment.

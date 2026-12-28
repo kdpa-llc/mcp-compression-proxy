@@ -1,14 +1,6 @@
 #!/usr/bin/env node
 
-import {
-  existsSync,
-  fstatSync,
-  readFileSync,
-  statSync,
-  openSync,
-  readSync,
-  closeSync,
-} from 'fs';
+import { existsSync, fstatSync, readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { homedir } from 'os';
@@ -20,6 +12,7 @@ import {
   type DaemonRuntimePaths,
 } from './runtime-paths.js';
 import { isAlive, launchDaemon, removeDaemonFiles } from '../daemon/launcher.js';
+import { LogReader } from '../daemon/log-file.js';
 import { asksForHelp, asksForVersion } from '../proxy/command-line.js';
 import { VERSION } from '../version.js';
 import {
@@ -142,12 +135,18 @@ async function stopDaemon(runtimePaths: DaemonRuntimePaths): Promise<boolean> {
     return false;
   }
 
+  if (!isAlive(pid)) {
+    // Its files stay for the next daemon, which says in the log how it ended.
+    console.log(`Daemon is not running. The last one (PID ${pid}) never shut down; see its log.`);
+    return false;
+  }
+
   // A PID alone is not proof this is our daemon: if it died without cleaning
   // up, the OS may have recycled the number for an unrelated process, and
   // signalling that would kill something we do not own. Only trust the PID
   // when the daemon also answers on its socket. One that a client has started
   // this moment does so shortly.
-  if (!isAlive(pid) || !(await launchDaemon({ ...runtimePaths, timeoutMs: 5000 }))) {
+  if (!(await launchDaemon({ ...runtimePaths, timeoutMs: 5000 }))) {
     await removeDaemonFiles(pid, runtimePaths);
     console.log('Daemon was not running (stale PID file cleaned up).');
     return false;
@@ -188,7 +187,7 @@ async function stopDaemon(runtimePaths: DaemonRuntimePaths): Promise<boolean> {
  * differences (BSD vs GNU flags) for something this file can do itself, and a
  * dependency for it would be worse still.
  */
-async function showLogs(runtimePaths: DaemonRuntimePaths, args: string[]): Promise<void> {
+function showLogs(runtimePaths: DaemonRuntimePaths, args: string[]): void {
   const follow = args.includes('-f') || args.includes('--follow');
 
   const countIndex = args.findIndex((arg) => arg === '-n' || arg === '--lines');
@@ -201,54 +200,13 @@ async function showLogs(runtimePaths: DaemonRuntimePaths, args: string[]): Promi
     process.exit(1);
   }
 
-  console.log(tailLines(readFileSync(runtimePaths.logFile, 'utf-8'), count));
-
+  const log = new LogReader(runtimePaths.logFile);
+  console.log(tailLines(log.news().toString('utf-8'), count));
   if (!follow) return;
 
-  // Track the offset rather than re-reading the file: a long-running daemon's
-  // log is appended to constantly.
-  let offset = statSync(runtimePaths.logFile).size;
-
-  await new Promise<void>((resolve) => {
-    const timer = setInterval(() => {
-      let size: number;
-      try {
-        size = statSync(runtimePaths.logFile).size;
-      } catch {
-        return; // rotated out from under us; pick it up on the next tick
-      }
-
-      // Truncation or rotation resets the file, so start over rather than
-      // seeking past the end and printing nothing forever.
-      if (size < offset) {
-        offset = 0;
-      }
-      if (size === offset) return;
-
-      const handle = openSync(runtimePaths.logFile, 'r');
-      try {
-        const buffer = Buffer.alloc(size - offset);
-        readSync(handle, buffer, 0, buffer.length, offset);
-        process.stdout.write(buffer.toString('utf-8'));
-        offset = size;
-      } finally {
-        closeSync(handle);
-      }
-    }, 500);
-
-    // Housekeeping must never be the reason this process cannot exit.
-    timer.unref?.();
-
-    const stop = () => {
-      clearInterval(timer);
-      process.off('SIGINT', stop);
-      process.off('SIGTERM', stop);
-      resolve();
-    };
-
-    process.on('SIGINT', stop);
-    process.on('SIGTERM', stop);
-  });
+  // Until a signal ends this process, or whoever reads its output is gone.
+  process.stdout.on('error', () => process.exit(0));
+  setInterval(() => process.stdout.write(log.news()), 500);
 }
 
 /**
@@ -358,7 +316,7 @@ async function main(): Promise<void> {
         return;
 
       case 'logs':
-        await showLogs(runtimePaths, filteredArgs.slice(2));
+        showLogs(runtimePaths, filteredArgs.slice(2));
         return;
 
       default:

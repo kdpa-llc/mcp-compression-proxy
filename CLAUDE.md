@@ -53,7 +53,7 @@ missing build fails them with `MODULE_NOT_FOUND`.
 
 | Location | Covers |
 |---|---|
-| `tests/unit/` | modules in isolation, 63 suites |
+| `tests/unit/` | modules in isolation, 64 suites |
 | `tests/integration/` | spawns the built binaries over stdio |
 | `tests/e2e/` | full workflows against mocked clients |
 | `tests/e2e-real/` | real Ollama, and real Needle when `NEEDLE_PYTHON` is set; excluded from the default run |
@@ -155,6 +155,12 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   said, `Resume` carries the rest. Only what runs nothing (`REPEATABLE`) is asked
   again; a tool call never is. A client that waits for nothing starts no daemon,
   or `daemon stop` would be undone at once.
+- **The daemon's log is read weeks later.** What happens for every client is
+  debug there: give code that serves one client a `quieter` logger. At info a
+  client gets one entry when it comes and one when it goes, which
+  `daemon-log.test.ts` counts. `logFile` (`src/daemon/log-file.ts`) writes in this
+  process, so that the last entry of a killed daemon is on disk, and keeps two
+  small files. Only the daemon that holds the PID file may write to them.
 - **A backend's identity is what it runs, not its name.** `backendSpec`
   hashes command, args, cwd, environment (less `VOLATILE_ENV`), URL, headers
   and lifecycle settings; anything that changes a backend's behaviour must be
