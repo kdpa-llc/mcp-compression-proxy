@@ -53,7 +53,8 @@ const HANGUP_GRACE_MS = 3000;
  */
 export class Connector {
   private own: OwnBackends | undefined;
-  private losses: number[] = [];
+  /** When its sessions were lost. */
+  private readonly losses: number[] = [];
   private ending: Promise<void> | undefined;
 
   constructor(private readonly options: ConnectorOptions) {}
@@ -107,18 +108,20 @@ export class Connector {
   /** A session to go on with; undefined when the client needs none. */
   private async next(relay: Relay): Promise<Session | undefined> {
     const { options } = this;
-    const now = Date.now();
-    this.losses = [...this.losses.filter((at) => now - at < LOSSES_WITHIN_MS), now];
+    this.losses.push(Date.now());
     // Its own backends end a session only for good.
     for (let pause = FIRST_PAUSE_MS; !this.own && !relay.done; pause = Math.min(pause * 2, LONGEST_PAUSE_MS)) {
       const { wanting, resume } = relay;
+      const recent = this.losses.filter((at) => Date.now() - at < LOSSES_WITHIN_MS);
       const found: AttachResult =
-        wanting && this.losses.length >= MOST_LOSSES
+        wanting && recent.length >= MOST_LOSSES
           ? { attached: false, reason: `It went away ${MOST_LOSSES} times within a minute` }
           : await connectToDaemon({ ...options, resume, launch: wanting ? options.relaunch : undefined });
       if (found.attached) return found;
       if (wanting && relay.wanting) return this.takeOver(relay, found.reason);
-      await relay.stirred(pause);
+      // Every client of that daemon lost it at the same moment, and each brings
+      // its backends to the next one: not all of them at once.
+      await relay.stirred(pause * (0.5 + Math.random()));
     }
     return undefined;
   }

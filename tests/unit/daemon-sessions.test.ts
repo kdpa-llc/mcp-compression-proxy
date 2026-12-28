@@ -326,18 +326,18 @@ describe('the PID file', () => {
       throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
     });
 
-  it('is claimed once, and taken over from a dead daemon', async () => {
+  it('is claimed once, and taken over from a dead daemon, which it names', async () => {
     onlyAlive(41, 42);
-    expect(await claimPidFile(pidFile, 41)).toBe(true);
+    expect(await claimPidFile(pidFile, 41)).toEqual({ claimed: true });
     expect(named()).toBe('41');
-    expect(await claimPidFile(pidFile, 42)).toBe(false);
-    // Claiming again as the holder succeeds.
-    expect(await claimPidFile(pidFile, 41)).toBe(true);
+    expect(await claimPidFile(pidFile, 42)).toEqual({ claimed: false });
 
     writeFileSync(pidFile, '40');
-    expect(await claimPidFile(pidFile, 42)).toBe(true);
+    expect(await claimPidFile(pidFile, 42)).toEqual({ claimed: true, died: 40 });
+    // Numbers come back, in a container at every start.
+    expect(await claimPidFile(pidFile, 42)).toEqual({ claimed: true, died: 42 });
     writeFileSync(pidFile, 'garbage');
-    expect(await claimPidFile(pidFile, 43)).toBe(true);
+    expect(await claimPidFile(pidFile, 43)).toEqual({ claimed: true });
     expect(named()).toBe('43');
     expect(readdirSync(dir)).toEqual(['daemon.pid']);
   });
@@ -347,8 +347,10 @@ describe('the PID file', () => {
     onlyAlive(...daemons);
     writeFileSync(pidFile, '50');
     const claims = await Promise.all(daemons.map((pid) => claimPidFile(pidFile, pid)));
-    expect(claims.filter(Boolean)).toHaveLength(1);
-    expect(named()).toBe(String(daemons[claims.indexOf(true)]));
+    const winner = claims.findIndex(({ claimed }) => claimed);
+    expect(claims[winner].died).toBe(50);
+    expect(claims.filter(({ claimed }) => claimed)).toHaveLength(1);
+    expect(named()).toBe(String(daemons[winner]));
   });
 
   it('is looked at by one process at a time, and a lock whose owner died is ignored', async () => {
@@ -359,7 +361,7 @@ describe('the PID file', () => {
     const claiming = claimPidFile(pidFile, 61);
     expect(named()).toBe('60');
     rmSync(lock);
-    expect(await claiming).toBe(true);
+    expect(await claiming).toMatchObject({ claimed: true });
 
     // Gone by the time it is looked at.
     writeFileSync(lock, '');
@@ -367,12 +369,12 @@ describe('the PID file', () => {
       rmSync(lock);
       return undefined;
     });
-    expect(await claimPidFile(pidFile, 61)).toBe(true);
+    expect(await claimPidFile(pidFile, 61)).toMatchObject({ claimed: true });
 
     for (const left of [Date.now() - 60_000, Date.now() + 60_000]) {
       writeFileSync(lock, '');
       utimesSync(lock, new Date(left), new Date(left));
-      expect(await claimPidFile(pidFile, 61)).toBe(true);
+      expect(await claimPidFile(pidFile, 61)).toMatchObject({ claimed: true });
     }
     expect(readdirSync(dir)).toEqual(['daemon.pid']);
   });
@@ -382,7 +384,7 @@ describe('the PID file', () => {
     jest.spyOn(process, 'kill').mockImplementation(() => {
       throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
     });
-    expect(await claimPidFile(pidFile, 1)).toBe(false);
+    expect(await claimPidFile(pidFile, 1)).toEqual({ claimed: false });
   });
 
   it('does not count as taken by a dead process that nobody has collected', async () => {
@@ -392,9 +394,9 @@ describe('the PID file', () => {
     jest.spyOn(fs, 'readFileSync').mockImplementation(((path: string, encoding: 'utf-8') =>
       path === '/proc/778/stat' ? `778 (node (x)) ${state} 1 778 778 0` : read(path, encoding)) as typeof read);
     writeFileSync(pidFile, '778');
-    expect(await claimPidFile(pidFile, 1)).toBe(false);
+    expect(await claimPidFile(pidFile, 1)).toEqual({ claimed: false });
     state = 'Z';
-    expect(await claimPidFile(pidFile, 1)).toBe(true);
+    expect(await claimPidFile(pidFile, 1)).toEqual({ claimed: true, died: 778 });
   });
 
   it('is not claimed where it cannot be written, and the reason is passed on', async () => {
@@ -659,7 +661,7 @@ describe('SessionHost', () => {
     expect(Object.keys(shown ?? {})).toEqual(['', 'mock']);
 
     const announced = () =>
-      jest.mocked(fixture.logger.info).mock.calls.filter(([message]) => String(message).startsWith('The tools changed'));
+      jest.mocked(fixture.logger.debug).mock.calls.filter(([message]) => String(message).startsWith('The tools changed'));
     const same = await connect(fixture, '1.0.0', { shown });
     await same.client?.listTools();
     expect(announced()).toEqual([]);
@@ -674,6 +676,30 @@ describe('SessionHost', () => {
       'Could not look for changed tools'
     );
     expect((await failing.client?.listTools())?.tools).not.toEqual([]);
+  }, 20000);
+
+  it('has one entry to say for a client that comes and one for a client that goes', async () => {
+    const { host, fixture } = await hostOn();
+    const first = await connect(fixture);
+    await first.client?.listTools();
+    await first.client?.close();
+    const second = await connect(fixture, '1.0.0', {});
+    await second.client?.close();
+    await host.closeAll();
+
+    // The pool, which the daemon gives a quieter logger, is not part of this.
+    const entries = jest.mocked(fixture.logger.info).mock.calls.filter(([about]) => 'session' in (about as object));
+    const cwd = fixture.project;
+    const [one, other] = [first, second].map(({ result }) => (result.attached ? result.session : ''));
+    expect(entries).toEqual(
+      expect.arrayContaining([
+        [{ session: one, cwd, resumed: undefined }, 'MCP session attached'],
+        [{ session: one, cwd }, 'MCP session detached'],
+        [{ session: other, cwd, resumed: true }, 'MCP session attached'],
+        [{ session: other, cwd }, 'MCP session detached'],
+      ])
+    );
+    expect(entries).toHaveLength(4);
   }, 20000);
 
   it('serves a message sent right behind the attach request', async () => {

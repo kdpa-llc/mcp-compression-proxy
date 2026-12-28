@@ -74,16 +74,19 @@ async function exclusively<T>(pidFile: string, change: () => T): Promise<T> {
  *
  * Of two daemons starting at once only one gets it; without this the second
  * would unlink the first one's socket and listen in its place, leaving the
- * first running with no way to reach it. A file left by a daemon that died is
- * taken over.
+ * first running with no way to reach it. A file left by a daemon that `died`
+ * is taken over; one that shuts down removes it.
  */
-export function claimPidFile(pidFile: string, pid = process.pid): Promise<boolean> {
+export function claimPidFile(
+  pidFile: string,
+  pid = process.pid
+): Promise<{ claimed: boolean; died?: number }> {
   return exclusively(pidFile, () => {
     const holder = holderOf(pidFile);
-    if (holder !== undefined && holder !== pid && isAlive(holder)) return false;
+    if (holder !== undefined && holder !== pid && isAlive(holder)) return { claimed: false };
     rmSync(pidFile, { force: true });
     writeFileSync(pidFile, String(pid), { flag: 'wx', mode: 0o600 });
-    return true;
+    return { claimed: true, died: holder };
   });
 }
 

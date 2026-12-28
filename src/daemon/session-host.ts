@@ -7,6 +7,7 @@ import { ClientView } from '../proxy/client-view.js';
 import { LAST_ANSWERS_MS, ProxySession } from '../proxy/session.js';
 import type { ProxyServices } from '../proxy/view.js';
 import { MAX_MESSAGE_BYTES } from '../utils/line-splitter.js';
+import { quieter } from '../utils/logger.js';
 import {
   ATTACH_PROTOCOL,
   INPUT_ENDED,
@@ -116,13 +117,15 @@ export class SessionHost {
       return;
     }
 
-    const session = new ProxySession(view, this.options.services, {
+    const services = { ...this.options.services, logger: quieter(logger) };
+    const session = new ProxySession(view, services, {
       toolsPageSize: Number.parseInt(request.env.MCP_TOOLS_PAGE_SIZE ?? '', 10),
     });
     const hosted: HostedSession = { session, view, socket, cwd: request.cwd, since: Date.now() };
     this.sessions.set(id, hosted);
     this.options.onActivity?.();
-    logger.info({ session: id, cwd: request.cwd }, 'MCP session attached');
+    // `resumed`: this client comes from a daemon that went away.
+    logger.info({ session: id, cwd: request.cwd, resumed: resume && true }, 'MCP session attached');
 
     // The reply goes out before any MCP message: the client starts speaking
     // MCP only once it has read it.
@@ -173,7 +176,7 @@ export class SessionHost {
     hosted.view.close();
     hosted.socket.destroy();
     await hosted.session.close();
-    this.options.services.logger.info({ session: id }, 'MCP session detached');
+    this.options.services.logger.info({ session: id, cwd: hosted.cwd }, 'MCP session detached');
     this.options.onActivity?.();
     if (this.retiring && this.sessions.size === 0) this.options.onRetire?.();
   }
