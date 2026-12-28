@@ -92,7 +92,7 @@ async function runViaDaemon(): Promise<boolean> {
   }
 
   logger.info({ session: result.session }, 'Attached to the shared daemon');
-  void result.closed.then(() => {
+  void result.closed.then(async () => {
     logger.info('Daemon connection closed');
     await flushedWithin(process.stdout, LAST_ANSWERS_MS);
     process.exit(0);
@@ -244,8 +244,11 @@ async function main() {
   if (process.stdin.isTTY) {
     logger.info('Waiting for an MCP client on stdin. This program is started by one; see --help');
   }
-  if (!remainingArgs.includes('--clear-cache') && (await refuseOwnProxy(process.stdin, process.stdout))) {
-    logger.error('Not started: servers.json lists the proxy itself');
+  const refusal = remainingArgs.includes('--clear-cache')
+    ? undefined
+    : await refuseOwnProxy(process.stdin, process.stdout);
+  if (refusal) {
+    logger.warn({ reason: refusal }, 'Not started');
     process.exit(0);
   }
   const mode = process.env.MCP_PROXY_BACKEND_MODE ?? config()?.backendMode ?? 'local';

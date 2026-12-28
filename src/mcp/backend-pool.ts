@@ -3,7 +3,7 @@ import { homedir } from 'os';
 import { resolve } from 'path';
 import { DEFAULT_INHERITED_ENV_VARS } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { Logger } from 'pino';
-import { CONFIG_CHAIN_ENV, extendedConfigChain } from '../config/config-chain.js';
+import { CONFIG_CHAIN_ENV, extendedConfigChain, proxiesDirectlyAbove } from '../config/config-chain.js';
 import { matchesIgnorePattern, type ConfigResult } from '../config/loader.js';
 import { unknownServer } from '../search/nearest.js';
 import type { MCPServerConfig, ServerStatus } from '../types/index.js';
@@ -138,6 +138,9 @@ export function backendSpec(
     hardMaxConnectionAgeSeconds: run.hardMaxConnectionAgeSeconds,
     authErrorPatterns: run.authErrorPatterns,
     authRetryTools: run.authRetryTools,
+    // A proxy among these servers refuses to run below itself, so what runs
+    // for a proxy is not what an ordinary client needs.
+    below: remote ? undefined : proxiesDirectlyAbove(client.env),
     scope: share === 'session' ? client.id : share === 'project' ? client.cwd : undefined,
   });
   const id = createHash('sha256').update(identity).digest('hex').slice(0, 12);

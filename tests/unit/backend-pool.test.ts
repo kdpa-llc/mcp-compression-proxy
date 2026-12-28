@@ -88,7 +88,7 @@ describe('backendSpec', () => {
 
   it("takes safe defaults from the client, not the process, when nothing is inherited", () => {
     // Set for every server, whatever it inherits: a proxy tells by it that it started itself.
-    const MCP_PROXY_CONFIG_CHAIN = expect.stringMatching(/^[0-9a-f]{16}$/);
+    const MCP_PROXY_CONFIG_CHAIN = expect.any(String);
     const { config } = backendSpec(
       { ...git, inheritEnv: false, env: { MODE: 'x' } },
       configOf([]),
@@ -104,10 +104,14 @@ describe('backendSpec', () => {
   });
 
   it('shares a server between a client and one that runs under a proxy itself', () => {
-    const above = client({ env: { ...env, MCP_PROXY_CONFIG_CHAIN: '0123456789abcdef' } });
-    const { id, config } = backendSpec(git, configOf([]), above);
-    expect(id).toBe(backendSpec(git, configOf([]), client()).id);
-    expect(config.env?.MCP_PROXY_CONFIG_CHAIN).toMatch(/^0123456789abcdef,[0-9a-f]{16}$/);
+    const below = (MCP_PROXY_CONFIG_CHAIN: string) =>
+      backendSpec(git, configOf([]), client({ env: { ...env, MCP_PROXY_CONFIG_CHAIN } }));
+    const { id } = backendSpec(git, configOf([]), client());
+    const agent = below('0123456789abcdef,-');
+    expect(agent.id).toBe(id);
+    expect(agent.config.env?.MCP_PROXY_CONFIG_CHAIN).toMatch(/^0123456789abcdef,-(,|$)/);
+    // For a proxy, the same server may refuse to run.
+    expect(below('0123456789abcdef').id).not.toBe(id);
   });
 
   it('shares a remote server by URL and headers, wherever its clients run', () => {

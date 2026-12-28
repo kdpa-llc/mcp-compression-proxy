@@ -1,6 +1,12 @@
 import type { Readable, Writable } from 'stream';
-import { existingConfigFiles, isInConfigChain } from '../config/config-chain.js';
-import type { ConfigContext } from '../config/loader.js';
+import {
+  CONFIG_CHAIN_ENV,
+  endlessStart,
+  existingConfigFiles,
+  isBelowProxy,
+  withOtherClient,
+  type ChainContext,
+} from '../config/config-chain.js';
 import { LineSplitter } from '../utils/line-splitter.js';
 import { SERVER_NAME } from '../version.js';
 
@@ -36,22 +42,23 @@ function firstLine(input: Readable): Promise<string | undefined> {
 }
 
 /**
- * Turn away a proxy that runs this one as a server of the configuration both
- * read. It would start this one's servers again, itself included, and so on
+ * Turn away a client whose servers would start this proxy again, and so on
  * without end. Easily done: a client's own config, copied into servers.json,
  * names the proxy as well.
  *
  * An agent that a server started may use the same configuration again; it is
- * another client, and is served. Resolves true when there is no one to serve.
+ * another client, and is served, which the servers started for it are told
+ * through `env`. Resolves to why there is nothing to start, if that is so.
  */
 export async function refuseOwnProxy(
   input: Readable,
   output: Writable,
-  context: ConfigContext = {}
-): Promise<boolean> {
-  if (!isInConfigChain(context)) return false;
+  context: ChainContext = { env: process.env }
+): Promise<string | undefined> {
+  const { env } = context;
+  if (!isBelowProxy(env)) return undefined;
   const line = await firstLine(input);
-  if (line === undefined) return true;
+  if (line === undefined) return 'the client left without a word';
 
   let request: { id?: unknown; params?: { clientInfo?: { name?: unknown } } } | null = null;
   try {
@@ -59,12 +66,19 @@ export async function refuseOwnProxy(
   } catch {
     // Not for us to answer: the server reports what it cannot read.
   }
-  if (request?.params?.clientInfo?.name !== SERVER_NAME) return false;
+  const clientIsProxy = request?.params?.clientInfo?.name === SERVER_NAME;
+  const endless = endlessStart(context, clientIsProxy);
+  if (!endless) {
+    if (!clientIsProxy) env[CONFIG_CHAIN_ENV] = withOtherClient(env)[CONFIG_CHAIN_ENV];
+    return undefined;
+  }
 
+  const files = existingConfigFiles(context).join(' or ');
   const message =
-    'This entry starts the proxy itself, which would start all servers again without end. ' +
-    `Remove it from ${existingConfigFiles(context).join(' or ')}`;
-  const answer = { jsonrpc: '2.0', id: request.id, error: { code: -32600, message } };
+    endless === 'own'
+      ? `This entry starts the proxy itself. The servers in ${files} run already, and each start would lead to the next. Remove the entry, or give that proxy other servers`
+      : `One of the servers in ${files} starts the proxy again, and that one the next. Remove it, or give it other servers`;
+  const answer = { jsonrpc: '2.0', id: request?.id ?? null, error: { code: -32600, message } };
   await new Promise<void>((resolve) => output.write(`${JSON.stringify(answer)}\n`, () => resolve()));
-  return true;
+  return message;
 }
