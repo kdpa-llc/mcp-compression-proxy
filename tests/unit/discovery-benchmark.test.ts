@@ -163,8 +163,8 @@ describe('measuring a way of finding tools', () => {
 
 describe('a router in another process', () => {
   const routers: RouterProcess[] = [];
-  const start = async (answerWithinMs?: number) => {
-    const router = new RouterProcess(process.execPath, [FAKE_ROUTER], answerWithinMs);
+  const start = async () => {
+    const router = new RouterProcess(process.execPath, [FAKE_ROUTER]);
     routers.push(router);
     await router.load(small);
     return router;
@@ -200,7 +200,10 @@ describe('a router in another process', () => {
     await expect(router.search('email')).rejects.toThrow('something other than JSON');
 
     await expect((await start()).search('stop')).rejects.toThrow('stopped with code 3');
-    await expect((await start(300)).search('hang')).rejects.toThrow('did not answer retrieve in time');
+    // Limited only now: on a busy machine it may take long to start.
+    const hanging = await start();
+    hanging.answerWithinMs = 300;
+    await expect(hanging.search('hang')).rejects.toThrow('did not answer retrieve in time');
   });
 
   it('says when it cannot be started', async () => {
