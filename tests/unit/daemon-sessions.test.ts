@@ -16,13 +16,16 @@ import fs, {
 } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { text } from 'stream/consumers';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { ToolListChangedNotificationSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { attachToDaemon } from '../../src/daemon/bridge.js';
 import { connectToDaemon } from '../../src/daemon/connect.js';
 import { claimPidFile, launchDaemon, removeDaemonFiles } from '../../src/daemon/launcher.js';
-import { ATTACH_PROTOCOL, INPUT_ENDED, isAttachRequest, readLine, stringEnv } from '../../src/daemon/protocol.js';
+import { ATTACH_PROTOCOL, isAttachRequest, readLine, stringEnv, type Resume } from '../../src/daemon/protocol.js';
+import { Relay } from '../../src/daemon/relay.js';
 import { SessionHost } from '../../src/daemon/session-host.js';
+import { ProxySession } from '../../src/proxy/session.js';
 import { StreamClientTransport } from '../helpers/stream-transport.js';
 import { daemonFixture } from '../helpers/daemon-fixture.js';
 import { processTree } from '../helpers/process-tree.js';
@@ -117,17 +120,13 @@ describe('attachToDaemon', () => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
-  function bridgeOptions(socketPath: string, overrides: Record<string, unknown> = {}) {
-    return {
-      socketPath,
-      version: '1.0.0',
-      cwd: '/work',
-      env: { A: 'b' },
-      input: new PassThrough(),
-      output: new PassThrough(),
-      ...overrides,
-    };
-  }
+  const at = (socketPath: string, timeoutMs?: number) => ({
+    socketPath,
+    version: '1.0.0',
+    cwd: '/work',
+    env: { A: 'b' },
+    timeoutMs,
+  });
 
   async function daemonAt(reply: (line: string, socket: net.Socket) => void) {
     const dir = tempDir();
@@ -140,44 +139,39 @@ describe('attachToDaemon', () => {
   it('reports a missing daemon', async () => {
     const dir = tempDir();
     dirs.push(dir);
-    const result = await attachToDaemon(bridgeOptions(join(dir, 'none.sock')));
+    const result = await attachToDaemon(at(join(dir, 'none.sock')));
     expect(result).toMatchObject({ attached: false, reason: expect.stringContaining('ENOENT') });
   });
 
-  it('sends the attach request and relays both ways once attached', async () => {
+  it('sends the attach request and hands over the connection once attached', async () => {
     let received: unknown;
     const socketPath = await daemonAt((line, socket) => {
       received = JSON.parse(line);
       socket.write('{"type":"attached","session":"s1"}\nearly');
-      socket.on('data', (data) => {
-        socket.write(`echo:${data}`);
-        if (String(data).includes(INPUT_ENDED)) socket.end();
-      });
+      socket.once('data', (data) => socket.end(`echo:${data}`));
       socket.resume();
     });
-    const options = bridgeOptions(socketPath);
-    const output: string[] = [];
-    options.output.on('data', (chunk: Buffer) => output.push(chunk.toString()));
-
-    const result = await attachToDaemon(options);
-    expect(result).toMatchObject({ attached: true, session: 's1' });
-    expect(received).toEqual({ type: 'attach', protocol: ATTACH_PROTOCOL, version: '1.0.0', cwd: '/work', env: { A: 'b' } });
-
-    options.input.write('ping');
-    await tick();
-    expect(output.join('')).toBe('earlyecho:ping');
-
-    // The connection stays open for what the daemon still has to say.
-    options.input.end();
-    if (result.attached) await result.closed;
-    expect(output.join('')).toBe(`earlyecho:pingecho:\n{"jsonrpc":"2.0","method":"${INPUT_ENDED}"}\n`);
+    const result = await attachToDaemon({ ...at(socketPath), resume: { shown: { mock: 'digest' } } });
+    if (!result.attached) throw new Error(result.reason);
+    expect(result.session).toBe('s1');
+    expect(received).toEqual({
+      type: 'attach',
+      protocol: ATTACH_PROTOCOL,
+      version: '1.0.0',
+      cwd: '/work',
+      env: { A: 'b' },
+      resume: { shown: { mock: 'digest' } },
+    });
+    expect(result.rest.toString()).toBe('early');
+    result.stream.write('ping');
+    expect(await text(result.stream)).toBe('echo:ping');
   });
 
   it('passes on a refusal, and rejects an unreadable reply or none in time', async () => {
     const refusing = await daemonAt((_line, socket) =>
       socket.end('{"type":"refused","code":"version-mismatch","message":"old","daemonVersion":"0.9","stopping":true}\n')
     );
-    expect(await attachToDaemon(bridgeOptions(refusing))).toEqual({
+    expect(await attachToDaemon(at(refusing))).toEqual({
       attached: false,
       reason: 'old',
       code: 'version-mismatch',
@@ -185,13 +179,13 @@ describe('attachToDaemon', () => {
     });
 
     const garbled = await daemonAt((_line, socket) => socket.write('not json\n'));
-    expect(await attachToDaemon(bridgeOptions(garbled))).toMatchObject({
+    expect(await attachToDaemon(at(garbled))).toMatchObject({
       attached: false,
       reason: 'The daemon sent an unreadable reply',
     });
 
     const silent = await daemonAt(() => undefined);
-    expect(await attachToDaemon(bridgeOptions(silent, { timeoutMs: 20 }))).toMatchObject({
+    expect(await attachToDaemon(at(silent, 20))).toMatchObject({
       attached: false,
       reason: 'No reply within 20ms',
     });
@@ -214,14 +208,7 @@ describe('connectToDaemon', () => {
       servers.push(
         await fakeDaemon(socketPath, (_line, socket) => socket.write('{"type":"attached","session":"s"}\n'))
       );
-    const options = {
-      socketPath,
-      version: '1',
-      cwd: '/',
-      env: {},
-      input: new PassThrough(),
-      output: new PassThrough(),
-    };
+    const options = { socketPath, version: '1', cwd: '/', env: {} };
     return { socketPath, accept, options };
   }
 
@@ -246,6 +233,11 @@ describe('connectToDaemon', () => {
     expect(await connectToDaemon({ ...other.options, launch: async () => false })).toEqual({
       attached: false,
       reason: 'The daemon did not start; see its log',
+    });
+    const failing = async () => Promise.reject(new Error('spawn EAGAIN'));
+    expect(await connectToDaemon({ ...other.options, launch: failing })).toEqual({
+      attached: false,
+      reason: 'The daemon did not start; spawn EAGAIN',
     });
     expect(await connectToDaemon(other.options)).toMatchObject({ attached: false });
   });
@@ -368,6 +360,14 @@ describe('the PID file', () => {
     expect(named()).toBe('60');
     rmSync(lock);
     expect(await claiming).toBe(true);
+
+    // Gone by the time it is looked at.
+    writeFileSync(lock, '');
+    jest.spyOn(fs, 'statSync').mockImplementationOnce(() => {
+      rmSync(lock);
+      return undefined;
+    });
+    expect(await claimPidFile(pidFile, 61)).toBe(true);
 
     for (const left of [Date.now() - 60_000, Date.now() + 60_000]) {
       writeFileSync(lock, '');
@@ -494,6 +494,14 @@ describe('daemon launcher', () => {
     expect(spawnFn).toHaveBeenCalledTimes(1);
   });
 
+  it('only waits, without a script, for a daemon that others start', async () => {
+    const spawnFn = spawning('exit', () => undefined);
+    const waiting = launchDaemon({ ...options, daemonScript: undefined, spawnFn });
+    await answer();
+    expect(await waiting).toBe(true);
+    expect(spawnFn).not.toHaveBeenCalled();
+  });
+
   it('gives up on a daemon that never answers, and at once on one that is gone again', async () => {
     expect(await launchDaemon({ ...options, spawnFn: spawning('exit', () => undefined), timeoutMs: 200 })).toBe(false);
 
@@ -567,22 +575,22 @@ describe('SessionHost', () => {
     return { host, fixture: current, onRetire };
   }
 
-  async function connect(fixture: Fixture, version = '1.0.0') {
+  async function connect(fixture: Fixture, version = '1.0.0', resume?: Resume) {
     const toDaemon = new PassThrough();
     const fromDaemon = new PassThrough();
-    const result = await attachToDaemon({
-      socketPath: fixture.socketPath,
-      version,
-      cwd: fixture.project,
-      env: fixture.env,
-      input: toDaemon,
-      output: fromDaemon,
-    });
-    if (!result.attached) return { result, client: undefined };
+    const { socketPath, project: cwd, env } = fixture;
+    const result = await attachToDaemon({ socketPath, version, cwd, env, resume });
+    if (!result.attached) return { result };
+    const relay = new Relay(toDaemon, fromDaemon);
+    void relay.use(result.stream, result.rest);
     const client = new Client({ name: 'test', version: '1.0.0' }, { capabilities: {} });
+    const told = new Promise<void>((resolve) =>
+      client.setNotificationHandler(ToolListChangedNotificationSchema, () => resolve())
+    );
     await client.connect(new StreamClientTransport(fromDaemon, toDaemon));
     closers.push(() => client.close());
-    return { result, client };
+    /** `told` resolves when the client is asked to list its tools again. */
+    return { result, relay, client, told };
   }
 
   const pidOf = async (client: Client) =>
@@ -635,6 +643,39 @@ describe('SessionHost', () => {
     expect(onRetire).toHaveBeenCalledTimes(1);
   });
 
+  it('stays for its clients when one of another version has only lost its own daemon', async () => {
+    const { fixture, onRetire } = await hostOn();
+    const older = await connect(fixture, '0.9.0', {});
+    expect(older.result).toMatchObject({ attached: false, code: 'version-mismatch', stopping: false });
+    expect(onRetire).not.toHaveBeenCalled();
+    expect((await connect(fixture)).result.attached).toBe(true);
+  }, 20000);
+
+  it('takes on a client with what its last session had shown it', async () => {
+    const { fixture } = await hostOn();
+    const { client, relay } = await connect(fixture);
+    await client?.listTools();
+    const { shown } = relay?.resume as Resume;
+    expect(Object.keys(shown ?? {})).toEqual(['', 'mock']);
+
+    const announced = () =>
+      jest.mocked(fixture.logger.info).mock.calls.filter(([message]) => String(message).startsWith('The tools changed'));
+    const same = await connect(fixture, '1.0.0', { shown });
+    await same.client?.listTools();
+    expect(announced()).toEqual([]);
+    const other = await connect(fixture, '1.0.0', { shown: { ...shown, mock: 'other tools' } });
+    await other.told;
+    expect(announced()).toHaveLength(1);
+
+    jest.spyOn(ProxySession.prototype, 'resume').mockRejectedValueOnce(new Error('no tools'));
+    const failing = await connect(fixture, '1.0.0', { shown });
+    expect(fixture.logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ error: new Error('no tools') }),
+      'Could not look for changed tools'
+    );
+    expect((await failing.client?.listTools())?.tools).not.toEqual([]);
+  }, 20000);
+
   it('serves a message sent right behind the attach request', async () => {
     const { fixture } = await hostOn();
     const socket = net.createConnection({ path: fixture.socketPath });
@@ -662,8 +703,9 @@ describe('SessionHost', () => {
     let received = '';
     output.on('data', (chunk) => (received += String(chunk)));
     const { socketPath, project: cwd, env } = fixture;
-    const attached = await attachToDaemon({ socketPath, version: '1.0.0', cwd, env, input, output });
+    const attached = await attachToDaemon({ socketPath, version: '1.0.0', cwd, env });
     if (!attached.attached) throw new Error(attached.reason);
+    const closed = new Relay(input, output).use(attached.stream, attached.rest);
     const clientInfo = { name: 'script', version: '1' };
     const line = (message: Record<string, unknown>) => JSON.stringify({ jsonrpc: '2.0', ...message });
     const call = (id: number, wait: number) =>
@@ -673,7 +715,7 @@ describe('SessionHost', () => {
         `${line({ method: 'notifications/initialized' })}\n`
     );
     const answers = () => received.trim().split('\n').map((text) => JSON.parse(text) as { id: number });
-    return { input, closed: attached.closed, call, answers };
+    return { input, closed, call, answers };
   }
 
   it('answers all that a client asked before it closed its input, then lets it go', async () => {
@@ -704,7 +746,7 @@ describe('SessionHost', () => {
   it('hangs up on a message longer than it reads, instead of never answering again', async () => {
     const { host, fixture } = await hostOn(undefined, 100_000);
     const { input, closed } = await script(fixture);
-    input.write('x'.repeat(200_000));
+    input.write(`${'x'.repeat(200_000)}\n`);
     await closed;
     await tick(50);
     expect(host.size).toBe(0);

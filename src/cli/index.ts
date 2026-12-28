@@ -86,7 +86,7 @@ Usage:
                                         Install the mcp-cli skill for your agent
   mcp-cli doctor                       Check config and backend health
   mcp-cli daemon start                 Start the background daemon
-  mcp-cli daemon stop                  Stop the daemon
+  mcp-cli daemon stop                  Stop the daemon until a command or client needs it
   mcp-cli daemon restart               Restart the daemon
   mcp-cli daemon status                Show daemon status
   mcp-cli daemon logs [-n N] [-f]      Show daemon logs (default: last 50)
@@ -145,8 +145,9 @@ async function stopDaemon(runtimePaths: DaemonRuntimePaths): Promise<boolean> {
   // A PID alone is not proof this is our daemon: if it died without cleaning
   // up, the OS may have recycled the number for an unrelated process, and
   // signalling that would kill something we do not own. Only trust the PID
-  // when the daemon also answers on its socket.
-  if (!(await isDaemonRunning(runtimePaths.socketPath))) {
+  // when the daemon also answers on its socket. One that a client has started
+  // this moment does so shortly.
+  if (!isAlive(pid) || !(await launchDaemon({ ...runtimePaths, timeoutMs: 5000 }))) {
     await removeDaemonFiles(pid, runtimePaths);
     console.log('Daemon was not running (stale PID file cleaned up).');
     return false;

@@ -1,6 +1,7 @@
 import { testProcessEnv } from '../helpers/test-process-env.js';
 import { describe, it, expect, beforeAll, afterAll } from '@jest/globals';
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
+import { once } from 'events';
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync, existsSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -197,5 +198,26 @@ describe('mcp-cli daemon lifecycle', () => {
     expect(result.stdout).toContain('not running');
     expect(result.stderr).not.toContain('ERR_INVALID_ARG_TYPE');
     expect(existsSync(join(dir, 'daemon.pid'))).toBe(false);
+  }, 30000);
+
+  it('stops a daemon that was started this moment and does not answer yet', async () => {
+    const dir = join(testHome, '.mcp-compression-proxy');
+    const script = join(testHome, 'slow-daemon.cjs');
+    writeFileSync(
+      script,
+      `require('fs').writeFileSync(${JSON.stringify(join(dir, 'daemon.pid'))}, String(process.pid));
+      console.log('claimed');
+      const answer = (socket) => socket.once('data', (data) =>
+        socket.end(JSON.stringify({ id: JSON.parse(data).id, result: { running: true } }) + '\\n'));
+      setTimeout(() => require('net').createServer(answer).listen(${JSON.stringify(join(dir, 'daemon.sock'))}), 1500);`
+    );
+    const daemon = spawn(process.execPath, [script], { stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      await once(daemon.stdout, 'data');
+      const result = await runCli(['daemon', 'stop']);
+      expect(result.stdout).toContain(`Daemon stopped (PID ${daemon.pid})`);
+    } finally {
+      daemon.kill('SIGKILL');
+    }
   }, 30000);
 });

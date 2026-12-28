@@ -19,7 +19,9 @@ and tool catalog) and shared services; `src/index.ts` only wires a session to
 stdio, or attaches to the daemon with `backendMode: "daemon"`. The daemon
 (`src/cli/daemon.ts`) hosts one session per attached proxy
 (`src/daemon/session-host.ts`) and answers mcp-cli from the view of the shell
-each request came from (`src/daemon/cli-requests.ts`). Backend connections are
+each request came from (`src/daemon/cli-requests.ts`). On the client's side
+`src/daemon/connector.ts` finds a session, and another one when the daemon goes
+away, and `src/daemon/relay.ts` passes the messages on. Backend connections are
 pooled in `src/mcp/backend-pool.ts`, keyed by what a backend runs rather than
 its name, over `src/mcp/client-manager.ts`; the shared, exclusion-filtered tool
 list is `src/mcp/tool-catalog.ts`; compression state,
@@ -51,7 +53,7 @@ missing build fails them with `MODULE_NOT_FOUND`.
 
 | Location | Covers |
 |---|---|
-| `tests/unit/` | modules in isolation, 61 suites |
+| `tests/unit/` | modules in isolation, 63 suites |
 | `tests/integration/` | spawns the built binaries over stdio |
 | `tests/e2e/` | full workflows against mocked clients |
 | `tests/e2e-real/` | real Ollama, and real Needle when `NEEDLE_PYTHON` is set; excluded from the default run |
@@ -147,6 +149,12 @@ synced automatically; `tests/unit/version.test.ts` fails CI if it drifts.
   with it. Start it only through `launchDaemon`, which has a shell start it and
   exit. Clients that lose a daemon all start one at the same moment, so change
   its PID file only through `claimPidFile` and `removeDaemonFiles`.
+- **A client outlives its daemon.** MCP clients do not restart a server that
+  exits, so the connector stays and moves to the next daemon. Whatever a session
+  comes to know must reach the one after it: `Relay` replays what the client had
+  said, `Resume` carries the rest. Only what runs nothing (`REPEATABLE`) is asked
+  again; a tool call never is. A client that waits for nothing starts no daemon,
+  or `daemon stop` would be undone at once.
 - **A backend's identity is what it runs, not its name.** `backendSpec`
   hashes command, args, cwd, environment (less `VOLATILE_ENV`), URL, headers
   and lifecycle settings; anything that changes a backend's behaviour must be

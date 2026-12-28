@@ -37,17 +37,23 @@ export class LineSplitter {
    * to the caller; undefined, keeping the chunk, when it completes none.
    */
   take(chunk: Buffer | string): { line: string; rest: Buffer } | undefined {
+    const found = this.takeBytes(chunk);
+    return found && { line: found.line.toString('utf-8', 0, found.line.length - 1), rest: found.rest };
+  }
+
+  /** The same with the line as it came: not decoded, and with its newline. */
+  takeBytes(chunk: Buffer | string): { line: Buffer; rest: Buffer } | undefined {
     const bytes = toBuffer(chunk);
-    const newline = bytes.indexOf(0x0a);
-    if (newline === -1) {
+    const end = bytes.indexOf(0x0a) + 1;
+    if (end === 0) {
       if (bytes.length > 0) this.pending.push(bytes);
       this.pendingBytes += bytes.length;
       return undefined;
     }
-    const line = Buffer.concat([...this.pending, bytes.subarray(0, newline)]).toString('utf-8');
+    const line = Buffer.concat([...this.pending, bytes.subarray(0, end)]);
     this.pending = [];
     this.pendingBytes = 0;
-    return { line, rest: bytes.subarray(newline + 1) };
+    return { line, rest: bytes.subarray(end) };
   }
 }
 

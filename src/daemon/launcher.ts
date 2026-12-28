@@ -142,10 +142,10 @@ async function startOrphan(
  * Start a daemon in the background and wait until it answers on its socket.
  * Resolves false if it gives up, or does not answer within the timeout. Safe
  * to race: if another daemon wins the PID file, this one exits and the other
- * answers instead.
+ * answers instead. Without a script it only waits for one that others start.
  */
 export async function launchDaemon(options: {
-  daemonScript: string;
+  daemonScript?: string;
   socketPath: string;
   pidFile: string;
   env?: NodeJS.ProcessEnv;
@@ -164,7 +164,7 @@ export async function launchDaemon(options: {
       claimed = started;
     } else if (claimed) {
       return false; // it gave up, and its log says why
-    } else if (!started) {
+    } else if (options.daemonScript && !started) {
       started = true;
       await startOrphan(options.daemonScript, {
         env: options.env ?? process.env,
