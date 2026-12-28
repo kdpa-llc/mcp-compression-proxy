@@ -663,7 +663,7 @@ describe('SessionHost', () => {
     const { client, relay } = await connect(fixture);
     await client?.listTools();
     const { shown } = relay?.resume as Resume;
-    expect(Object.keys(shown ?? {})).toEqual(['', 'mock']);
+    expect(Object.keys(shown ?? {}).sort()).toEqual(['', 'mock']);
 
     const announced = () =>
       jest.mocked(fixture.logger.debug).mock.calls.filter(([message]) => String(message).startsWith('The tools changed'));
