@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.6.0](https://github.com/kdpa-llc/mcp-compression-proxy/compare/v1.5.0...v1.6.0) (2026-12-28)
+
+### Features
+
+* easier first setup, and call arguments that are no longer lost ([#88](https://github.com/kdpa-llc/mcp-compression-proxy/issues/88)) ([0f643d2](https://github.com/kdpa-llc/mcp-compression-proxy/commit/0f643d2ef228d23f1bab60c045746db3277fcc77))
+
 ## [1.5.0](https://github.com/kdpa-llc/mcp-compression-proxy/compare/v1.4.0...v1.5.0) (2026-12-28)
 
 ### Features
