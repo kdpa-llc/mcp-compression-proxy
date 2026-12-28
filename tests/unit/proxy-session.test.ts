@@ -928,6 +928,22 @@ describe('ProxySession', () => {
       expect(invalid.isError).toBe(true);
     });
 
+    it('marks a script as failed that a step has stopped, and says how far it came', async () => {
+      const { call } = await start({
+        respond: (_server, name) => ({ content: [{ type: 'text', text: name }], isError: name === 'fetch' }),
+      });
+      const [fetch, read] = [
+        { id: 'a', server: 'web', tool: 'fetch' },
+        { id: 'b', server: 'fs', tool: 'read_file' },
+      ];
+      const stopped = await call(`${P}run_script`, { steps: [read, fetch, { ...read, id: 'c' }] });
+      expect(stopped.isError).toBe(true);
+      expect(JSON.parse(textOf(stopped))).toMatchObject({ stoppedAt: 'a', steps: [{ output: 'read_file' }, { id: 'a' }] });
+
+      const finished = await call(`${P}run_script`, { steps: [{ ...fetch, continueOnError: true }, read] });
+      expect(finished.isError).toBeUndefined();
+    });
+
     it('runs a script whose steps name a tool the way it is listed', async () => {
       const { call } = await start({
         respond: (server, name) => ({ content: [{ type: 'text', text: `${name} of ${server}` }] }),

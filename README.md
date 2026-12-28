@@ -328,7 +328,7 @@ Scripts can run up to 20 sequential MCP calls. A later step may use a prior JSON
 }
 ```
 
-Scripts stop on the first failed step, and `mcp-cli script` then exits with 1, unless that step sets `continueOnError`. References substitute exact values; they do not transform data.
+Scripts stop on the first failed step, unless that step sets `continueOnError`. `mcp-cli script` then exits with 1, and `run_script` marks its answer as an error. References substitute exact values; they do not transform data.
 
 ## 🔧 Configuration
 

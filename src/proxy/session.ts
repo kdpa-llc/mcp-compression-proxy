@@ -1068,7 +1068,7 @@ export class ProxySession {
           reader: this.reader(),
         }
       );
-      return text(JSON.stringify(result));
+      return text(JSON.stringify(result), result.stoppedAt !== undefined);
     } catch (error) {
       return thrown(error);
     }
