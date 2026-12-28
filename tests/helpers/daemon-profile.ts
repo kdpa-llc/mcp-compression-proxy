@@ -36,6 +36,7 @@ export function daemonProfile(config: Record<string, unknown> = {}, env: NodeJS.
   const flags = ['--config', configFile, '--daemon-dir', state];
   const full = { ...testProcessEnv(root), LOG_LEVEL: 'info', ...env } as Record<string, string>;
   const clients: Client[] = [];
+  const logs: string[] = [];
 
   const profile = {
     root,
@@ -55,10 +56,15 @@ export function daemonProfile(config: Record<string, unknown> = {}, env: NodeJS.
     daemonPid: (): number => Number(readFileSync(join(state, 'daemon.pid'), 'utf-8')),
     async connect(client = new Client({ name: 'profile-test', version: '1.0.0' })): Promise<Client> {
       const [command, ...args] = profile.proxy;
-      clients.push(client);
-      await client.connect(new StdioClientTransport({ command, args, env: full, stderr: 'ignore' }));
+      const transport = new StdioClientTransport({ command, args, env: full, stderr: 'pipe' });
+      const number = clients.push(client) - 1;
+      logs[number] = '';
+      transport.stderr?.on('data', (chunk: Buffer) => (logs[number] += chunk.toString()));
+      await client.connect(transport);
       return client;
     },
+    /** How often the proxy of each client has noticed that its daemon was gone. */
+    losses: () => logs.map((log) => log.split('Daemon connection closed').length - 1),
     cli: (...args: string[]) => execFile(process.execPath, [dist('cli/index.js'), ...flags, ...args], { env: full }),
     /** Run an mcp-cli command to its end and return what it printed. */
     run: (...args: string[]) =>

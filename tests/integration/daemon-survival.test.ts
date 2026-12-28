@@ -88,11 +88,15 @@ describe('the PID that a killed daemon has left behind', () => {
 });
 
 describe('the clients of a daemon that goes away', () => {
-  /** Kill the daemon; resolves to its process id. */
+  /** Kill the daemon; resolves to its process id once its clients have noticed. */
   async function killDaemon(): Promise<number> {
     const daemon = profile.daemonPid();
+    const before = profile.losses();
     process.kill(daemon, 'SIGKILL');
     await until(() => !isAlive(daemon), 'the daemon to be gone');
+    // Linux says so while its last threads still hold the sockets. What a client
+    // sends then goes down with it, and nobody can tell whether it has run.
+    await until(() => profile.losses().every((times, client) => times > before[client]), 'its clients to notice');
     return daemon;
   }
 
@@ -170,14 +174,17 @@ describe('the clients of a daemon that goes away', () => {
       const ask = (id: number, method: string) =>
         proxy.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params: { name: 'mock__tool_000' } })}\n`);
       const answers = createInterface({ input: proxy.stdout });
-      const answered = once(answers, 'line');
+      const answered = async () => JSON.parse(((await once(answers, 'line')) as string[])[0]).id;
       ask(1, 'tools/call');
-      await answered;
+      expect(await answered()).toBe(1);
       await killDaemon();
+      await until(() => log.includes('Daemon connection closed'), 'the proxy to notice');
       // As long as a daemon that is there holds the PID file, no other one starts.
       writeFileSync(join(profile.root, 'st/daemon.pid'), String(another.pid));
       ask(2, 'tools/call');
-      await until(() => log.includes('Daemon connection closed'), 'the proxy to notice');
+      // The proxy answers this one itself, while the call before it waits.
+      ask(3, 'ping');
+      expect(await answered()).toBe(3);
 
       leave(proxy);
       expect(await settledWithin(exited, 4000)).toBe(true);
